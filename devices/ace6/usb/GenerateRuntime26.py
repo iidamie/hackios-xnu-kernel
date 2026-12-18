@@ -6,7 +6,7 @@ import re
 import runpy
 
 
-def add_console_snapshot(service):
+def add_console_snapshot(service, direct_return):
     marker = "STATIC VOID CommandPacket(UINTN Bytes)"
     if service.count(marker) != 1:
         raise ValueError("USB service command handler marker changed")
@@ -16,11 +16,13 @@ STATIC UINT8 RuntimeLog[ACE6_XUSB_MAX_TRANSFER];
 /* Consumed by the bulk IN completion handler under the USB worker lock. */
 STATIC BOOLEAN RuntimeStopReplyPending;
 ''' + marker)
+    if direct_return:
+        service = add_direct_return(service, marker)
 
     marker = '  if(AsciiStrCmp(Cmd,"upload")==0&&BlobValid)'
     if service.count(marker) != 1:
         raise ValueError("USB service upload marker changed")
-    return service.replace(marker, '''
+    service = service.replace(marker, '''
     if (AsciiStrCmp(Cmd, "oem hold-return") == 0) {
         if (hakios_ace6_hold_timed_return()) Reply("OKAY", "timer held");
         else Reply("FAIL", "timer already expired");
@@ -48,6 +50,21 @@ STATIC BOOLEAN RuntimeStopReplyPending;
         return;
     }
 ''' + marker)
+    if direct_return:
+        start = '        BlobBytes = frames ? ace6_desktop_frame_snapshot(RuntimeLog, sizeof(RuntimeLog)) :'
+        replacement = '        if (DirectExitText) {\n            BlobBytes = DirectExitLength;\n            CopyMem(RuntimeLog, DirectExitText, BlobBytes);\n        } else BlobBytes = frames ? ace6_desktop_frame_snapshot(RuntimeLog, sizeof(RuntimeLog)) :'
+        if start not in service:
+            raise ValueError("USB snapshot length marker changed")
+        service = service.replace(start, replacement, 1)
+    return service
+
+
+def add_direct_return(service, command):
+    service = service.replace(command, 'static const char *DirectExitText;\nstatic uint32_t DirectExitLength;\nextern bool ace6_ufs_log_received(void);\n' + command, 1)
+    marker = 'Cmd[Bytes]=0;UINT64 Requested;'
+    if marker not in service:
+        raise ValueError("USB service command packet format changed")
+    return service.replace(marker, marker + '\n  if (DirectExitText && AsciiStrCmp(Cmd, "oem log-tail") && AsciiStrCmp(Cmd, "upload") &&\n      AsciiStrCmp(Cmd, "getvar:ram-crc32") && AsciiStrCmp(Cmd, "getvar:ram-bytes") &&\n      AsciiStrCmp(Cmd, "getvar:gpu-batch-stage")) {\n      Reply("FAIL", "exit log only");\n      return;\n  }\n  if (AsciiStrCmp(Cmd, "oem ufs-log-received") == 0) {\n      Reply(ace6_ufs_log_received() ? "OKAY" : "FAIL", "");\n      return;\n  }', 1)
 
 
 def add_ipa_mailbox(service):
@@ -111,7 +128,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--console-snapshot", action="store_true",
                         help="Enable console capture when linking RuntimeLog26.inc")
+    parser.add_argument("--direct-return", action="store_true",
+                        help="Use the Direct Metal return log service")
     args = parser.parse_args()
+    if args.direct_return and not args.console_snapshot:
+        parser.error("--direct-return requires --console-snapshot")
     usb = Path(__file__).resolve().parent
     firmware = usb.parent / "uefi/files/ace6UsbPkg/Include"
     for generator in ("GenerateDwc3.py", "GenerateService.py"):
@@ -137,7 +158,7 @@ def main():
     }
 ''' + marker)
     if args.console_snapshot:
-        service = add_console_snapshot(service)
+        service = add_console_snapshot(service, args.direct_return)
         service = add_ipa_mailbox(service)
 
     inputs = [

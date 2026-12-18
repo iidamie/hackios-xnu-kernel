@@ -1,0 +1,47 @@
+/* WCN7850 uses a separate LinuxKPI and QMI instance from common's ath11k. */
+#ifndef ACE6_K90_NAMESPACE_H
+#define ACE6_K90_NAMESPACE_H
+#define lx_prepare ace6_lx_prepare
+#define lx_ring_report ace6_lx_ring_report
+#define lx_start ace6_lx_start
+#define lx_stop ace6_lx_stop
+#define lx_transmit ace6_lx_transmit
+#define lx_os_alloc ace6_lx_os_alloc
+#define lx_os_firmware ace6_lx_os_firmware
+#define lx_os_free ace6_lx_os_free
+#define lx_os_irq_attach ace6_lx_os_irq_attach
+#define lx_os_irq_count ace6_lx_os_irq_count
+#define lx_os_irq_detach_all ace6_lx_os_irq_detach_all
+#define lx_os_irq_disable ace6_lx_os_irq_disable
+#define lx_os_irq_enable ace6_lx_os_irq_enable
+#define lx_os_irq_msi ace6_lx_os_irq_msi
+#define lx_os_lock ace6_lx_os_lock
+#define lx_os_map_registers ace6_lx_os_map_registers
+#define lx_os_nanoseconds ace6_lx_os_nanoseconds
+#define lx_os_net_attach ace6_lx_os_net_attach
+#define lx_os_net_input ace6_lx_os_net_input
+#define lx_os_net_link ace6_lx_os_net_link
+#define lx_os_network ace6_lx_os_network
+#define lx_os_option ace6_lx_os_option
+#define lx_os_panic ace6_lx_os_panic
+#define lx_os_print ace6_lx_os_print
+#define lx_os_radio_address ace6_lx_os_radio_address
+#define lx_os_radio_memory ace6_lx_os_radio_memory
+#define lx_os_random ace6_lx_os_random
+#define lx_os_rproc_boot ace6_lx_os_rproc_boot
+#define lx_os_sleep ace6_lx_os_sleep
+#define lx_os_station ace6_lx_os_station
+#define lx_os_station_lost ace6_lx_os_station_lost
+#define lx_os_tell ace6_lx_os_tell
+#define lx_os_thread ace6_lx_os_thread
+#define lx_os_thread_self ace6_lx_os_thread_self
+#define lx_os_unlock ace6_lx_os_unlock
+#define lx_os_wakeup ace6_lx_os_wakeup
+#define qmi_add_lookup ace6_qmi_add_lookup
+#define qmi_handle_init ace6_qmi_handle_init
+#define qmi_handle_release ace6_qmi_handle_release
+#define qmi_response_type_v01_ei ace6_qmi_response_type_v01_ei
+#define qmi_send_request ace6_qmi_send_request
+#define qmi_txn_cancel ace6_qmi_txn_cancel
+#define qmi_txn_init ace6_qmi_txn_init
+#endif

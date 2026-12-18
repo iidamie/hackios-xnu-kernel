@@ -1,8 +1,0 @@
-{
-  "k90-board": ["iola1999/hackios-redmi-k90-annibale", "6356a5a01bd401c6b66f2792350189247134e3cb", "tools/k90auto"],
-  "k90-kernel": ["iola1999/hackios-xnu-kernel", "80ace494a74bba8ea6f76c5cafd75cf1da564b60", "xnu/files", "tools/userland-driver"],
-  "k90-userland": ["iola1999/hackios-xnu-userland", "51595b4ae0d0dd581d6006370e5013ff966d9711", "tools/mesa", "userland/src/gfx", "userland/src/inject"],
-  "k90-metal-reflection": ["iola1999/hackios-xnu-kernel", "7a5f113838d48cbfb7b39284238eff1dfbd7651c", "tools/userland-driver"],
-  "k90-air-reflection": ["iola1999/hackios-xnu-userland", "3b33f37545ece83102a58a774d26643a8dde10ba", "tools/mesa/air"],
-  "plq110-direct": ["SUlTlUS/hackios-oneplus-ace6-plq110", "89072c191cee1c3472084d6248ee64d522401175", "tools/ace6/mac/ram", "tools/ace6/mac/local", "devices/ace6/xnu26"]
-}

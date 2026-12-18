@@ -38,6 +38,13 @@
 !/xnu-deps/
 !/prebuilt/
 !/wifi/
+!/xnu26/
+!/common/
+!/ios26-work/
+/ios26-work/*
+!/ios26-work/*.sh
+!/ios26-work/*.py
+
 
 __pycache__/
 *~

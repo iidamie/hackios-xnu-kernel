@@ -1,0 +1,23 @@
+/dts-v1/;
+
+/ {
+	name = "ace6";
+	description = "OnePlus Ace 6 (PLQ110)";
+	soc = "sm8750";
+	features = "buttons-ace6", "touch-s3910", "usb-dwc3-ace6", "gpu-a830";
+
+	backlight {
+		type = "soft";
+	};
+
+	loader {
+		// V66 GOP reports 1272 x 2800, with 1272 pixels per scanline.
+		fb-base = <0xfc800000>;
+	};
+
+	uefi {
+		fd-base = <0xa7000000>;
+		fd-size = <0x400000>;
+		header-version = <4>;
+	};
+};

@@ -7,10 +7,9 @@ import subprocess
 import tempfile
 import uuid
 import zlib
-from prepare_ufs import stage
 
 HERE = Path(__file__).resolve().parent
-PLQ = HERE.parents[3]/'references/plq110-direct/devices/ace6/xnu26'
+SOURCE = HERE.parents[2] / 'xnu26/files/ace6/ufs'
 BLOCK = 4096
 
 
@@ -107,10 +106,9 @@ def fixture(count, case):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        stage(PLQ, work)
         binary = work/'test'
         subprocess.run(['cc', '-O1', '-std=gnu11', '-Wall', '-Werror', '-fsanitize=undefined',
-                        '-fno-sanitize-recover=all', '-I', work, HERE/'mock-ufs.c', '-o', binary], check=True)
+                        '-fno-sanitize-recover=all', '-I', SOURCE, HERE/'mock-ufs.c', '-o', binary], check=True)
         n = 0
         layouts = ([], ['contiguous'], ['scatter'], ['wide'], ['wide-scatter'])
         for count, queue, layout in product((32, 128), ([], ['mutex']), layouts):

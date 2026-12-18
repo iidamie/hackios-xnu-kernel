@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-port=$repo/ios26-work/common-ace6
+port=$repo/common
 mkdir -p "${1:?usage: build-23g90-resident.sh OUTPUT_DIR}"
 out=$(realpath "$1")
 ios=${IOS:-/root/hakios26-23g90}

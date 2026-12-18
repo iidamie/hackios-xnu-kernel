@@ -1,0 +1,19 @@
+/dts-v1/;
+
+/ {
+	name = "sm8750";
+	description = "Qualcomm Snapdragon 8 Elite (SM8750 Sun)";
+
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x3fc00000>;
+		gic-dist = <0x16000000>;
+		gic-redist = <0x16080000>;
+		gic-redist-size = <0x200000>;
+		gic-redist-stride = <0x40000>;
+		cores = <8>;
+		core-shift = <8>;
+		core-mpidrs = <0x0 0x100 0x200 0x300 0x400 0x500 0x10000 0x10100>;
+		psci = "smc";
+	};
+};

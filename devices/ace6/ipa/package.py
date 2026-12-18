@@ -1,18 +1,14 @@
-"""Stage the K90 TrollStore build on the Ace 6 RAM auxiliary volume."""
+"""Stage the Ace 6 TrollStore component on the Ace 6 RAM auxiliary volume."""
 import hashlib
 import os
 from pathlib import Path
 import plistlib
 import shutil
 import subprocess
-import tarfile
 
 
 SOURCE = Path(__file__).resolve().parent
-REFERENCE = SOURCE.parents[3] / 'references/k90-board/TrollStore'
-REMOTE = 'https://github.com/iola1999/TrollStore.git'
-REVISION = '0aa937c4a0cf3a0cf043f099f7bb5c2c67dae964'
-BUILD_PATHS = ('build_k90.sh', 'LICENSE', 'PrivateSDK', 'RootHelper', 'TrollStore', 'Shared')
+TROLLSTORE = SOURCE.parents[3] / 'TrollStore'
 APP = 'Applications/TrollStore.app'
 HELPER = 'bin/trollstorehelper'
 LABEL = 'org.hakios.ace6.trollstore'
@@ -45,25 +41,11 @@ def add_job(jobs):
         StandardOutPath='/dev/console', StandardErrorPath='/dev/console')
 
 
-def checkout(tmp):
-    repo = REFERENCE
-    if not (repo / '.git').exists():
-        repo = tmp / 'trollstore-git'
-        subprocess.run(['git', 'init', '-q', repo], check=True)
-        subprocess.run(['git', '-C', repo, 'fetch', '--depth=1', REMOTE, REVISION], check=True)
-    # Read the Git objects so the build ignores working-tree edits and line endings.
-    archive = tmp / 'trollstore.tar'
-    subprocess.run(['git', '-C', repo, 'archive', '-o', archive, REVISION, *BUILD_PATHS], check=True)
-    src = tmp / 'trollstore-src'
-    src.mkdir()
-    with tarfile.open(archive) as tar:
-        tar.extractall(src, filter='data')
-    subprocess.run(['git', 'apply', '--whitespace=nowarn', SOURCE / 'ace6.patch'], cwd=src, check=True)
-    return src
-
-
 def stage(tree, tmp):
-    src = checkout(tmp)
+    src = TROLLSTORE
+    revision = subprocess.check_output(['git', '-C', src, 'rev-parse', 'HEAD'], text=True).strip()
+    if not (src / 'build_k90.sh').is_file():
+        raise ValueError('Initialize the TrollStore submodule before building the installer')
     tools = Path('/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin')
     defaults = {
         'DARWIN_SDK': '/root/hakios26-sdk/iPhoneOS26.5.sdk',
@@ -96,7 +78,6 @@ def stage(tree, tmp):
                     '-Wl,-adhoc_codesign', SOURCE / 'usb-inbox.c', '-o', inbox], check=True)
     files = (tree / HELPER, inbox, *(path for path in sorted((tree / APP).rglob('*')) if path.is_file()))
     return {
-        'revision': REVISION,
-        'ace6_patch_sha256': hashlib.sha256((SOURCE / 'ace6.patch').read_bytes()).hexdigest(),
+        'revision': revision,
         'files': {path.relative_to(tree).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
     }

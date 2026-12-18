@@ -11,7 +11,7 @@ import re
 import runpy
 
 HERE = Path(__file__).resolve().parent
-K90_TOOLS = HERE.parents[4] / 'references/k90-board/tools/k90auto'
+K90_TOOLS = HERE / 'analysis-tools'
 K90 = runpy.run_path(str(K90_TOOLS / 'frame-split.py'))
 K90_HITCH = runpy.run_path(str(K90_TOOLS / 'hitch.py'))
 K90_UI = runpy.run_path(str(K90_TOOLS / 'ui-fps.py'))

@@ -13,7 +13,7 @@ import sys
 
 
 GPU = Path(__file__).resolve().parent
-PORT = GPU.parents[2] / "ios26-work/common-ace6"
+PORT = GPU.parents[2] / "common"
 KERNEL = "mach.development.bcm2837"
 UNITS = (
     "native_client_iokit.cpp", "native_client_boot.cpp", "native_client_core.cpp",

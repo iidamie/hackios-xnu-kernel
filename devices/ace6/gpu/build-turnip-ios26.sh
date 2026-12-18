@@ -154,7 +154,7 @@ flags=(-target arm64e-apple-ios26.0 -isysroot "$sdk" --ld-path="$ld" -Wl,-adhoc_
     '-DACE6_TURNIP_SERVICE="Ace6NativeVmDiagnosticService"' \
     "$gpu/turnip-enum-probe.cpp" -o "$out/turnip-enum-probe"
 "$clang_dir/clang" "${flags[@]}" -framework CoreFoundation -framework IOSurface \
-    "$gpu/../../../ios26-work/common-ace6/userland/userland/src/surf_test.c" \
+    "$gpu/../../../common/userland/userland/src/surf_test.c" \
     -o "$out/surf_test"
 "$clang_dir/clang" "${flags[@]}" -fobjc-arc -framework Foundation -framework Metal \
     "$gpu/metal-abi-probe.m" -o "$out/metal-abi-probe"

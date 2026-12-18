@@ -4,8 +4,7 @@ import re
 import runpy
 import subprocess
 
-DECODER = (Path(__file__).resolve().parents[5] /
-           'references/plq110-direct/tools/ace6/mac/local/ramoops_decode.py')
+DECODER = Path(__file__).resolve().parent / 'analysis-tools/ramoops_decode.py'
 
 
 def check_console(adb):

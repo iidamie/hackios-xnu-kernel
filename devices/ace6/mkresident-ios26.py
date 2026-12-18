@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
-port = Path(__file__).resolve().parents[2] / 'ios26-work/common-ace6'
+port = Path(__file__).resolve().parents[2] / 'common'
 spec = importlib.util.spec_from_file_location('mkimage26', port / 'darwin/tools/mkimage26.py')
 common = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(common)

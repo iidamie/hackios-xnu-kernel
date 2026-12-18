@@ -15,7 +15,7 @@ import tempfile
 
 
 WORK = Path(__file__).resolve().parents[3] / "ios26-work"
-COMMON = WORK / "common-ace6"
+COMMON = WORK.parent / "common"
 APFS_TOOLS = COMMON / "tools/apfs"
 PATCHES = Path(__file__).resolve().parent / "patches"
 sys.path.insert(0, str(APFS_TOOLS))

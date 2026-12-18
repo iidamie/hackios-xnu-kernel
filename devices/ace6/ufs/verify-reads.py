@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import zlib
 
 INSPECT = Path(__file__).resolve().parents[4] / 'references/plq110-direct/tools/ace6/mac/local/gpt_inspect.py'
-APFS = Path(__file__).resolve().parents[3] / 'ios26-work/common-ace6/tools/apfs/apfs.py'
+APFS = Path(__file__).resolve().parents[3] / 'common/tools/apfs/apfs.py'
 BLOCK = 4096
 SAMPLE = 32
 

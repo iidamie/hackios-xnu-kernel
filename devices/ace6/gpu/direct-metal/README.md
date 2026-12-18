@@ -7,20 +7,20 @@
 在 `UniXNU-Ace6` 的 WSL 工作区根目录运行以下命令。输出目录必须是新的，已有的系统卷会被复用。
 
 ```bash
-bash hakios/devices/ace6/gpu/direct-metal/build.sh hakios/ios26-work/ace6-23g90-resident/desktop-expanded-direct-metal-local
+bash tools/build-direct-metal.sh out/desktop-expanded-direct-metal
 ```
 
-脚本沿用此工作区的 common 23G90 XNU 编译数据库、链接输入、SDK 26.5、Darwin 链接器、Meson 虚拟环境、23G90 解包目录、`device-info/gpu-android-v1/firmware` 和 v126 USB RAM stage1。`sources.py` 按 `sources.json` 获取缺失的社区源码并核对现有检出。`DIRECT_BUILD` 默认为 `/root/ace6-direct26/k90`，`DIRECT_BASE` 默认为 `desktop-expanded-direct-metal-system-02`。换用新基础卷目录时会重新生成 APFS，需要额外的工作空间。基础目录里的 XNUP 仅供基础卷构建，使用输出目录的 XNUP 和它清单中 `resident_root` 指向的系统卷。
+脚本沿用此工作区的 common 23G90 XNU 编译数据库、链接输入、SDK 26.5、Darwin 链接器、Meson 虚拟环境、23G90 解包目录、`device-info/gpu-android-v1/firmware` 和本地构建的 USB RAM stage1。构建读取主仓库固定的内核、用户态和 TrollStore 子模块。`DIRECT_BUILD` 默认为 `/root/ace6-direct26/k90`，`DIRECT_BASE` 默认为 `desktop-expanded-direct-metal-system-02`。换用新基础卷目录时会重新生成 APFS，需要额外的工作空间。基础目录里的 XNUP 仅供基础卷构建，使用输出目录的 XNUP 和它清单中 `resident_root` 指向的系统卷。
 
 `ACE6_DIRECT_METAL=1` 会在 common RAM 构建中开启 `METAL=1`。打包时会核对原版 23G90 的 MPSCore、MPSImage、MPSFunctions、RenderBox 的 default 和 archive、QuartzCore 和 PortraitFilters 的 default 与 portrait_filters 共八个库，并把每个摘要写入 `system_metallib_sha256`。旧根卷缺少 MPSImage 时 SpringBoard 会在 `MPSDeviceComputePipelineState.mm:156` 触发断言。
 
-在 UFS Data 候选包上增加 `package.py --ipa-installer` 可启用 K90 TrollStore。应用、helper 和 launchd 作业随 RAM 辅助卷部署，应用容器由 UFS Data 保存。[Ace 6 IPA 侧载](../../ipa/README.md)
+在 UFS Data 候选包上增加 `package.py --ipa-installer` 可启用 Ace 6 TrollStore 子模块。应用、helper 和 launchd 作业随 RAM 辅助卷部署，应用容器由 UFS Data 保存。[Ace 6 IPA 侧载](../../ipa/README.md)
 
 ## 移植边界
 
 - 参考 [PLQ110 的内核适配](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/ram/launchd_kernel.py) 和 [用户态打包](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/ios_volumes.py)。复用 [K90](https://github.com/iola1999/hackios-redmi-k90-annibale/tree/6356a5a01bd401c6b66f2792350189247134e3cb) 锁定的 [内核和 Metal](https://github.com/iola1999/hackios-xnu-kernel/tree/80ace494a74bba8ea6f76c5cafd75cf1da564b60) 及 [AIR 和 DRM](https://github.com/iola1999/hackios-xnu-userland/tree/51595b4ae0d0dd581d6006370e5013ff966d9711)。
 - `AnnibaleMetalDevice` 通过 `libannibaleair.dylib` 使用 AIR、NIR、IR3、Gallium freedreno 和 annibale-drm。`AnnibaleGPU` 管理 A830 BO、GPU 映射、上下文、HFI 和 HWSCHED。`gpu=0` 关闭 common 旧入口，`adreno8=23` 选择 K90 服务，`metal=1 metal_native=1` 发布插件。Mesa 的 Vulkan 驱动列表为空。
-- Data-16 接入 K90 的可拼接函数反射。启动时 Metal 从 AIR 的 `air.stitching_info` 填充 Core Image 需要的参数和返回类型。构建分别锁定 Metal 和 AIR 提交，打包时核对两份反射头文件一致，并检查驱动导入及 AIR 库导出。离线验证覆盖 23G90 的三份 Core Image 可拼接着色器库，其中 1,019 个函数能构造反射，4 项涉及 imageblock 参数，仍需扩展解析。参见 [K90 的 Metal 实现](https://github.com/iola1999/hackios-xnu-kernel/commit/7a5f113838d48cbfb7b39284238eff1dfbd7651c) 和 [AIR 实现](https://github.com/iola1999/hackios-xnu-userland/commit/3b33f37545ece83102a58a774d26643a8dde10ba)。
+- Data-16 接入 K90 的可拼接函数反射。启动时 Metal 从 AIR 的 `air.stitching_info` 填充 Core Image 需要的参数和返回类型。用户态提交固定 Metal 和 AIR 的源码，打包时核对两份反射头文件一致，并检查驱动导入及 AIR 库导出。离线验证覆盖 23G90 的三份 Core Image 可拼接着色器库，其中 1,019 个函数能构造反射，4 项涉及 imageblock 参数，仍需扩展解析。参见 [K90 的 Metal 实现](https://github.com/iola1999/hackios-xnu-kernel/commit/7a5f113838d48cbfb7b39284238eff1dfbd7651c) 和 [AIR 实现](https://github.com/iola1999/hackios-xnu-userland/commit/3b33f37545ece83102a58a774d26643a8dde10ba)。
 - 同机型的进程注册范围为 SpringBoard、backboardd、iconservicesagent 和 MercuryPosterExtension。23G90 构建版本检查保留。库路径使用 `/hakios/lib`，输入和键盘继续使用 common 的 RAM 初始化。`fw/` 下的四个固件按来源摘要核对且不压缩。保留现有 8 核、38 位 VA、8.75 GiB 连续 RAM 窗口、2 GiB 压缩池和 S3910。GPU 与触控共享 common 的 RSC 锁。Direct Metal 构建由一个 CPU 工作线程独占 SCMI 调频通道。
 - 第七轮按 PLQ110 的 `os_ios15_package.py` 使用 1272×2800 和 455 ppi，面板几何取自 GOP。`fb_flip=2` 请求双缓冲，K90 会检查实际流水线和 DT 的 43 MiB splash 范围。`fb_dcs=0` 避免发送未验证的面板命令。120 Hz 是配置目标。
 - 沿用 K90 的四笔在途上限。GPU 服务就绪后按 `annibale_cpufreq.c` 每 50 ms 调用一次非阻塞空闲检查，实际调频由 `adreno8_hfi.c` 根据负载、温度和触控决定。每 20 次检查通过 USB 日志记录一次频率、GPU 温度、交换数与 common 内存计数。
@@ -33,7 +33,7 @@ bash hakios/devices/ace6/gpu/direct-metal/build.sh hakios/ios26-work/ace6-23g90-
 
 `DirectSchedule.inc` 在 XNU 的空闲核选择和上次执行核提示两处生效。普通分时线程基础优先级 32–47 优先选空闲的 CPU6–7，20 及以下优先 CPU0–5。候选受推荐核与迁移避让掩码约束。绑定线程、实时线程、平台已有偏好、目标簇忙或热限制生效时沿用原调度路径。八核均可参与负载分配。
 
-在 WSL 中构建内核后运行 `python3 -B hakios/devices/ace6/gpu/direct-metal/test-cpu.py`，复用固定 K90 版本的 CPUCP、时钟和 TSENS 模拟器，直接编译本次构建的暂存源码。`--profile` 的 CSV 均以 XNU 的微秒时钟与帧时间线对齐。
+运行 `python3 -B hackios-xnu-kernel/devices/ace6/gpu/direct-metal/test-cpu.py`，用 CPUCP、时钟和 TSENS 模拟器编译正式驱动源码。`--profile` 的 CSV 均以 XNU 的微秒时钟与帧时间线对齐。
 
 - `cpu-cores.csv` 每约一秒记录八核分窗口利用率和偏好掩码。缺失的核心样本留空。
 - `cpu-samples.csv` 每簇记录采样时最近一轮最忙核的利用率、请求与固件回读档位、有效上限、温度和拒绝状态。回读表示 SCMI 档位对应的 kHz。回读失败或温度未知时留空。
@@ -42,7 +42,7 @@ bash hakios/devices/ace6/gpu/direct-metal/build.sh hakios/ios26-work/ace6-23g90-
 
 ## 日志与退出
 
-Direct Metal 构建从同机型 PLQ110 的 `plq110-input.c` 和 `plq110-s3910-runtime.inc` 提取按键、触控 SPMI 事务和 S3910 短延迟。锁内用绝对时钟轮询，超时 2 ms。已有稀疏检出需包含 `devices/ace6/xnu26`。参见 [osios15 和 osios16 实机记录](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/HANDOFF.md#L440)。
+Direct Metal 的触控和按键源码保存在 `xnu26/files/bsd/dev/board`。其中 SPMI 事务和 S3910 短延迟沿用 PLQ110 实现，锁内用绝对时钟轮询，超时 2 ms。参见 [osios15 和 osios16 实机记录](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/HANDOFF.md#L440)。
 
 亮屏时同时短按电源键与任一音量键，然后松开。两键须在约 120 毫秒内按下，组合按住 500 毫秒会交回系统的长按处理。驱动把短按组合转换为发往 SpringBoard 的 HID Snapshot 按键。第十五轮在 23G90 上验证了两组按键，用户已打开相册核对截图画面。
 

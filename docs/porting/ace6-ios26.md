@@ -80,7 +80,7 @@ make ios26-check IPSW="/path/to/iPhone18,1_26.6.2_23G90_Restore.ipsw" IOS26_SDK=
 
 ## 首轮 RAM 启动候选
 
-移植源码位于 `ios26-work/common-ace6/` 的 `ace6-23g90` 分支，提交为 `ca5b639`。内核由 UniXNU 工具链中的 Clang 24 和 cctools `ld64-956.6` 在 WSL 原生文件系统上构建。Clang 通过了内核模式的 `__ptrauth` 语法检查。iPhoneOS 26.5 SDK 位于 `/root/hakios26-sdk/iPhoneOS26.5.sdk`，使用带 TAPI 的 `ld64-951.9` 额外验证了 arm64e 程序可以链接 SDK 的 `libSystem.tbd`。
+移植源码位于 `common/` 的 `ace6-23g90` 分支，提交为 `ca5b639`。内核由 UniXNU 工具链中的 Clang 24 和 cctools `ld64-956.6` 在 WSL 原生文件系统上构建。Clang 通过了内核模式的 `__ptrauth` 语法检查。iPhoneOS 26.5 SDK 位于 `/root/hakios26-sdk/iPhoneOS26.5.sdk`，使用带 TAPI 的 `ld64-951.9` 额外验证了 arm64e 程序可以链接 SDK 的 `libSystem.tbd`。
 
 完整 23G90 IPSW 位于 `ios26-work/inputs/`。解包目录为 WSL 的 `/root/hakios26-23g90`，包括 `rootfs/`、`cryptex/os/`、`cryptex/app/`、`var.skel` 以及 `DeviceTree.bin`。当前 64 MiB XNUP 传输区用于 4 MiB 最小 APFS 根。完整 23G90 用户态需要独立的 RAM 根装载路径。
 

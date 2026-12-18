@@ -80,7 +80,7 @@ system-03 的 APFS 为 11,275,714,560 字节，共 2,752,860 个 4 KiB 块。离
 
 ## 23G90 原生 arm64e 切根实测
 
-root-06 在启动 launchd.darwin 时报告找不到 libSystem.B.dylib。common 的 native_cryptexes() 将共享缓存放在 /private/preboot/Cryptexes/OS，旧 RAM 根挂上 /private/preboot 后遮住了缓存。打包时仅为 --ufs-root 编译带有 [native-preboot.patch](native-preboot.patch) 的辅助盘 init。它在合并 System 上创建临时挂载点 /private/ramboot，切根后绑定 /private/ramboot/hakios 到 /hakios，再通过系统链接读取 dyld 缓存头。
+root-06 在启动 launchd.darwin 时报告找不到 libSystem.B.dylib。common 的 native_cryptexes() 将共享缓存放在 /private/preboot/Cryptexes/OS，旧 RAM 根挂上 /private/preboot 后遮住了缓存。打包时仅为 --ufs-root 编译源自 Ace 6 用户态仓库的辅助盘 init。它在合并 System 上创建临时挂载点 /private/ramboot，切根后绑定 /private/ramboot/hakios 到 /hakios，再通过系统链接读取 dyld 缓存头。
 
 desktop-expanded-direct-metal-ufs-root-07 复用同一份 System 和 Boot。对应的 hardware-desktop-expanded-direct-metal-ufs-root-07/runtime-log-004.txt 记录了只读挂载、镜像 ID、切根成功和缓存读取。USB 帧覆盖锁屏、主屏和设置页。最后一次采样累计 89,089 个请求、2,025,332,736 字节、0 个错误。SpringBoard 和 backboardd 均有 Metal 提交。nearbyd 和 cameracaptured 有崩溃记录。主机在 152 秒主动停止，Android 随后在 A 槽启动完成。退出阶段只收到停止确认，缺少控制器交还日志。
 
@@ -103,13 +103,13 @@ python3 -B "$metal/package.py" --profile --ramlog --ufs-root --ufs-data "$deploy
   --base "$base" "$resident/ufs-data-local"
 ```
 
-打包器核对 post-reboot.json、proposed-head.bin、当前部署收据和 darwin-var-empty-apfs-512m.gz 中首块的 SHA-256。System 更新后使用 ufs-deployment-current.json，首次部署只有 ufs-deployment-01.json。更新收据中的 System 摘要必须来自整卷回读，Data 仍使用首次部署记录。容器 UUID 在后续提交中保持稳定。内核在 System 验证后核对 GPT 表 CRC、三个分区类型与邻接关系、Data 范围、NXSB 校验和、容量及 UUID 的 CRC。满足条件时注册 0600 的块设备 /dev/ufs_darwin_var。辅助盘的 [native-data.patch](native-data.patch) 直接挂载预制卷。单独使用 --ufs-root 时 /private/var 使用 RAMFS。
+打包器核对 post-reboot.json、proposed-head.bin、当前部署收据和 darwin-var-empty-apfs-512m.gz 中首块的 SHA-256。System 更新后使用 ufs-deployment-current.json，首次部署只有 ufs-deployment-01.json。更新收据中的 System 摘要必须来自整卷回读，Data 仍使用首次部署记录。容器 UUID 在后续提交中保持稳定。内核在 System 验证后核对 GPT 表 CRC、三个分区类型与邻接关系、Data 范围、NXSB 校验和、容量及 UUID 的 CRC。满足条件时注册 0600 的块设备 /dev/ufs_darwin_var。辅助盘的 init 直接挂载预制卷。单独使用 --ufs-root 时 /private/var 使用 RAMFS。
 
 写命令取自 [K90 的 UFSHCI 实现](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/dev/annibale/annibale_ufshc_rw.inc)。WRITE(10) 使用 FUA，按 4 KiB 对齐，每次最多 128 KiB。构造 CDB 前与提交前均检查范围。Data 写入或同步出错后本次启动停写。System 始终只读。
 
 data-08 首次挂载记录 reused=0 marker=1，手势测试到主屏和设置页。主机在 157.1 秒收到停止确认，215 秒内未取得退出日志，之后确认 Android A 槽启动完成。回读检查点 XID 从 1 增至 10453。Data 已分配 750501888 字节，USB 采到的累计写入为 23419670528 字节。两者分别表示卷内分配和驱动发送的总量。
 
-从 data-09 起，[apfs-return.patch](apfs-return.patch) 对构建副本应用 [K90 apfs_data_flush](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/miscfs/apfs/apfs_vfsops_write.inc#L668) 的退出顺序。每个可写 APFS 挂载点获取一次忙引用，同步脏页、提交一次并释放引用，避免用户态持续修改时反复遍历。last_apfs.direct_bytes 统计经 APFS 直接设备接口提交的字节，last_io.bytes 统计整个 Data 块设备的写入。exit_sync 为 null 表示未捕获退出同步结果。
+从 data-09 起，APFS 源码采用了 [K90 apfs_data_flush](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/miscfs/apfs/apfs_vfsops_write.inc#L668) 的退出顺序。每个可写 APFS 挂载点获取一次忙引用，同步脏页、提交一次并释放引用，避免用户态持续修改时反复遍历。last_apfs.direct_bytes 统计经 APFS 直接设备接口提交的字节，last_io.bytes 统计整个 Data 块设备的写入。exit_sync 为 null 表示未捕获退出同步结果。
 
 返回 Android 后复用上面的 verify-reads.py 命令。除整卷核对 System 外，还会校验 Data 最新检查点、块零副本、活动映射及卷对象树中的 /.hakios-var-moved。复挂时应同时看到 reused=1 和上一轮的 committed_xid 等于本轮 initial_xid。
 

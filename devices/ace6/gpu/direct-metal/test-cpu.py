@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """Run the staged governor and placement code against K90's simulated CPUCP and TSENS."""
 import ast
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-from sources import kernel_source
-
-BUILD = Path(os.environ.get('DIRECT_BUILD', '/root/ace6-direct26/k90'))
-SRC = Path(os.environ.get('ACE6_KERNEL_BUILD', BUILD / 'kernel')) / 'src'
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parents[3] / "xnu26/files"
 
 
 def fixture():
-    script = kernel_source('tools/tests/test-annibale-cpufreq.py')
+    script = (HERE / 'analysis-tools/test-annibale-cpufreq.py').read_text()
     parts = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(script).body
              if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)}
     head = parts['head'].replace('cpus[2]', 'cpus[8]').replace('idle_ns[2]', 'idle_ns[8]')

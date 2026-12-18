@@ -5,7 +5,7 @@ import plistlib
 import sys
 
 
-COMMON = Path(__file__).resolve().parents[2] / 'ios26-work/common-ace6'
+COMMON = Path(__file__).resolve().parents[2] / 'common'
 REL = 'var/mobile/Library/Preferences/com.apple.keyboard.preferences.plist'
 KEY = 'DidShowContinuousPathIntroduction'
 

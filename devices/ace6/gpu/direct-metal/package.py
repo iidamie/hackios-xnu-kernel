@@ -16,13 +16,15 @@ import sys
 import tempfile
 import zlib
 
-from sources import check_sources
-
 HERE = Path(__file__).resolve().parent
 BOARD = HERE.parents[1]
+KERNEL = BOARD.parents[1]
+PROJECT = KERNEL.parent
+USERLAND = PROJECT / 'hackios-xnu-userland/userland/src'
+RUNTIME = USERLAND / 'ace6'
 P = runpy.run_path(str(HERE.parent / 'package-turnip-ios26.py'))
 RESIDENT = P['WORK'] / 'ace6-23g90-resident'
-FW = HERE.parents[4] / 'device-info/gpu-android-v1/firmware'
+FW = Path(os.environ.get('ACE6_DEVICE_INFO', PROJECT / 'device-info')) / 'gpu-android-v1/firmware'
 METAL = 'lib/AnnibaleMetal.bundle/AnnibaleMetal'
 LIBS = ('lib/libannibaleair.dylib', 'lib/libannibalemetal.dylib',
         'lib/libannibale-sbmetal-experiment.dylib', METAL)
@@ -245,64 +247,18 @@ def stage_job_cache(system, tree, tap_args=None, wifi_jobs=None, wifi_test=False
 
 def build_ufs_init(tmp, dest, shader_cache=False, extended_cache=False, presentation_perf=False,
                    full_perf=False, wifi=False):
-    # Native Cryptexes live on System. Only the combined-volume branch needs
-    # a different outgoing mount point. Keep common's source tree intact.
     common = P['COMMON']
     mini = common / 'lib/libmini'
-    init = tmp / 'init.c'
-    shutil.copyfile(common / 'init/init.c', init)
-    for name in ('native-preboot.patch', 'native-data.patch'):
-        subprocess.run(['patch', '--batch', '--fuzz=0', init, '-i', BOARD / 'ufs' / name], check=True)
-    if full_perf:
-        text = init.read_text()
-        marker = '\tif (sysctlbyname("kern.maxvnodes", NULL, NULL, &vnodes, sizeof(vnodes)) == 0) {'
-        require(text.count(marker) == 1, 'common vnode configuration changed')
-        init.write_text(text.replace(marker, '''\tint current = 0;
-\tsize_t current_len = sizeof(current);
-\tif (sysctlbyname("kern.maxvnodes", &current, &current_len, NULL, 0) == 0 && current >= vnodes) {
-\t\tprintf("init: kernel vnode target %d\\n", current);
-\t\treturn;
-\t}
-''' + marker))
-    if shader_cache:
-        text = init.read_text()
-        header = '#include "mini.h"\n'
-        mounted = '\t\t\tprintf("ace6-ufs: Data mounted reused=%d marker=1\\n", reused);\n'
-        require(text.count(header) == text.count(mounted) == 1, 'Data restore entry point changed')
-        cache = '\t\t\tace6_prepare_shader_cache();\n'
-        if presentation_perf:
-            # K90 G42 adds this preference only when the volume has no existing copy.
-            edr = '/private/var/preferences/com.apple.libEDR.plist'
-            preference = plistlib.dumps({'MinEDRScalingFactorLimit': 1.0}, fmt=plistlib.FMT_BINARY)
-            values = ', '.join(str(byte) for byte in preference)
-            cache += (f'\t\t\tint edr_fd = open("{edr}", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);\n'
-                      '\t\t\tif (edr_fd >= 0) {\n'
-                      f'\t\t\t\tstatic const unsigned char prefer_sdr[] = {{ {values} }};\n'
-                      '\t\t\t\tint seeded = write(edr_fd, prefer_sdr, sizeof(prefer_sdr)) == sizeof(prefer_sdr);\n'
-                      '\t\t\t\tclose(edr_fd);\n'
-                      f'\t\t\t\tif (!seeded) unlink("{edr}");\n'
-                      '\t\t\t\tprintf("ace6-display: seeded SDR headroom preference=%d\\n", seeded);\n'
-                      '\t\t\t}\n')
-        init.write_text(text.replace(header, header + '#include "ShaderCacheInit.inc"\n').replace(
-            mounted, mounted + cache))
-    if wifi:
-        # K90's InterfaceNamer policy makes configd provision the new interface.
-        text = init.read_text()
-        mounted = '\t\t\tprintf("ace6-ufs: Data mounted reused=%d marker=1\\n", reused);\n'
-        require(text.count(mounted) == 1, 'Data restore entry point changed')
-        directory = '/private/var/preferences/SystemConfiguration'
-        policy = directory + '/com.apple.InterfaceNamer.control.plist'
-        contents = ', '.join(map(str, plistlib.dumps({'ConfigureNewInterfaces': True}, fmt=plistlib.FMT_BINARY)))
-        init.write_text(text.replace(mounted, mounted + f'''\t\t\tmkdir("{directory}", 0755);
-\t\t\tint wifi_fd = open("{policy}", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-\t\t\tif (wifi_fd >= 0) {{
-\t\t\t\tstatic const unsigned char wifi_policy[] = {{ {contents} }};
-\t\t\t\tint stored = write(wifi_fd, wifi_policy, sizeof(wifi_policy)) == sizeof(wifi_policy);
-\t\t\t\tclose(wifi_fd);
-\t\t\t\tif (!stored) unlink("{policy}");
-\t\t\t\tprintf("ace6-wifi: InterfaceNamer policy seeded=%d\\n", stored);
-\t\t\t}}
-'''))
+    init = RUNTIME / 'init.c'
+    definitions = [
+        '-D' + name for enabled, name in (
+            (shader_cache, 'ACE6_SHADER_CACHE'),
+            (extended_cache, 'ACE6_EXTENDED_SHADER_CACHE'),
+            (presentation_perf, 'ACE6_PRESENTATION_PERF'),
+            (full_perf, 'ACE6_FULL_PERFORMANCE'),
+            (wifi, 'ACE6_WIFI'),
+        ) if enabled
+    ]
     clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
     sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
     ld = os.environ.get('ROOT_LD', '/opt/unixnu-linux/CommandLineTools/usr/bin/ld')
@@ -311,8 +267,7 @@ def build_ufs_init(tmp, dest, shader_cache=False, extended_cache=False, presenta
         obj = tmp / (source.stem + '.o')
         subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os',
                         '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-I', mini,
-                        *(['-DACE6_EXTENDED_SHADER_CACHE'] if extended_cache else []),
-                        '-I', common / 'init', '-I', HERE, '-c', source, '-o', obj], check=True)
+                        *definitions, '-I', common, '-I', common / 'init', '-c', source, '-o', obj], check=True)
         objects.append(obj)
     subprocess.run([ld, '-static', '-arch', 'arm64e', '-platform_version', 'ios', '26.5', '26.5',
                     '-e', '_start', '-adhoc_codesign', '-no_fixup_chains', '-pagezero_size',
@@ -321,36 +276,13 @@ def build_ufs_init(tmp, dest, shader_cache=False, extended_cache=False, presenta
 
 def build_input_bridge(tmp, dest, script_timeline, trace_screenshot):
     source = P['COMMON'] / 'userland/userland/src'
-    inject = tmp / 'inject26.c'
-    shutil.copyfile(source / inject.name, inject)
-    if script_timeline:
-        subprocess.run(['patch', '--batch', '--fuzz=0', inject, '-i',
-                        HERE / 'script-touch-timeline.patch'], check=True)
-    text = inject.read_text()
-    screenshot = '#include "ScreenshotSurface.inc"\n'
-    setup = '\t\tspringboard_fixes();\n\t\tace6_install_screenshot();'
-    if trace_screenshot:
-        screenshot += '#include "ScreenshotTrace.inc"\n'
-        setup += '\n\t\tace6_trace_screenshot();'
-    substitutions = {
-        'extern uint32_t IOSurfaceGetID(void *surface);': '#include <IOSurface/IOSurfaceRef.h>',
-        '__attribute__((constructor))\nstatic void\nhakios26_init':
-            screenshot + '\n__attribute__((constructor))\nstatic void\nhakios26_init',
-        '\t\tspringboard_fixes();': setup,
-        '#define HID_USAGE_VOLUME_UP': '#include "ScreenshotChord.h"\n\n'
-                                      '#define HID_USAGE_SNAPSHOT              0x65\n'
-                                      '#define HID_USAGE_VOLUME_UP',
-        'HID_USAGE_VOLUME_DOWN : 0;': 'HID_USAGE_VOLUME_DOWN : t->finger == ACE6_BUTTON_SNAPSHOT ? HID_USAGE_SNAPSHOT : 0;',
-        '\tIOHIDVirtualServiceClientDispatchEvent(buttons, event);':
-            '\tBoolean sent = IOHIDVirtualServiceClientDispatchEvent(buttons, event);\n'
-            '\tif (usage == HID_USAGE_SNAPSHOT && t->type == HAKIOS_BUTTON_UP) {\n'
-            '\t\tsay("hakios: input: screenshot HID release %s\\n", sent ? "dispatched" : "failed");\n'
-            '\t}',
-    }
-    for old, new in substitutions.items():
-        require(text.count(old) == 1, f'input bridge marker changed: {old}')
-        text = text.replace(old, new)
-    inject.write_text(text)
+    inject = RUNTIME / 'inject26.c'
+    definitions = [
+        '-D' + name for enabled, name in (
+            (script_timeline, 'ACE6_SCRIPT_TIMELINE'),
+            (trace_screenshot, 'ACE6_TRACE_SCREENSHOT'),
+        ) if enabled
+    ]
     clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
     sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
     ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
@@ -358,7 +290,7 @@ def build_input_bridge(tmp, dest, script_timeline, trace_screenshot):
     subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os', '-fblocks',
                     '-dynamiclib', f'-fuse-ld={ld}', '-Wl,-adhoc_codesign', '-I', source, '-I', BOARD / 'input', '-I', HERE,
                     '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'IOSurface',
-                    '-lobjc', '-install_name', '/hakios/lib/libhakios26.dylib',
+                    '-lobjc', '-install_name', '/hakios/lib/libhakios26.dylib', *definitions,
                     *(f'-Wl,-U,_IOMobileFramebuffer{name}' for name in swaps), inject, '-o', dest], check=True)
 
 
@@ -366,22 +298,12 @@ def build_screenshot_log(tmp, dest):
     clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
     sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
     ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
-    upstream = HERE.parents[4] / 'references/k90-userland/userland/src/inject/oslogwatch.c'
-    source = tmp / 'screenshot-oslog.c'
-    log_source = upstream.read_text()
-    sink = '\t(void)sysctlbyname("kern.annibale.say", NULL, NULL, (void *)text, strlen(text) + 1);'
-    require(log_source.count(sink) == 1, 'K90 log forwarding entry point changed')
-    source.write_text(log_source.replace('#include <os/log.h>', '#include <os/log.h>\n#include <fcntl.h>\n#include <unistd.h>')
-                      .replace(sink, '\tint console = open("/dev/console", O_WRONLY | O_NOCTTY);\n'
-                                     '\tif (console >= 0) {\n'
-                                     '\t\tdprintf(console, "ace6-screenshot: %s: %s\\n", getprogname(), text);\n'
-                                     '\t\tclose(console);\n\t}') +
-                      '\n#include "ScreenshotDisplayTrace.inc"\n')
+    source = RUNTIME / 'screenshot-oslog.c'
     subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os', '-fblocks',
                     '-dynamiclib', f'-fuse-ld={ld}', '-Wl,-adhoc_codesign',
                     '-DOSLOG_MASK_PRIVATE', '-DOSLOG_LINES=256',
                     '-DOSLOG_MATCH=":Snapshotting]|:Capture]|:Screenshot]|Snapshot button triggering|screen capture|ScreenCapture|Render server|RenderDisplay|display snapshot|render_display|CASRender|CARenderServer|[com.apple.QuartzCore:|[com.apple.CoreAnimation:"',
-                    '-I', HERE, '-framework', 'CoreFoundation', '-lobjc',
+                    '-framework', 'CoreFoundation', '-lobjc',
                     '-install_name', '/hakios/lib/' + dest.name, source, '-o', dest], check=True)
 
 
@@ -412,61 +334,30 @@ def kernel_tap_arguments(script):
 
 def build_kernel_touch(tmp, dest, qualify=False):
     source = P['COMMON'] / 'userland/userland/src'
-    player = tmp / 'rwtouch.c'
-    shutil.copyfile(source / player.name, player)
-    subprocess.run(['patch', '--batch', '--fuzz=0', player, '-i', HERE / 'kernel-touch.patch'], check=True)
+    player = RUNTIME / 'rwtouch.c'
     clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
     sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
     ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
     build = [clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os',
              f'-fuse-ld={ld}', '-Wl,-adhoc_codesign']
     if qualify:
-        text = player.read_text()
-        done = '    puts("performance-touch: taps: the script is done");\n'
-        require(text.count(done) == 1, 'missing gesture completion')
-        player.write_text(text.replace(done, done + '''    fflush(stdout);
-    button(HAKIOS_BUTTON_LOCK, 80);
-    sleep(4);
-    button(HAKIOS_BUTTON_LOCK, 80);
-    sleep(2);
-    execl("/hakios/sbin/performance-qualification", "/hakios/sbin/performance-qualification", (char *)NULL);
-    perror("performance-qualification: exec");
-    puts("ace6-qual: done io=0 vm=0");
-    return 1;
-'''))
-        subprocess.run([*build, '-Wall', '-Werror', HERE / 'PerformanceQualification.c',
+        build.append('-DACE6_QUALIFY_PERFORMANCE')
+        subprocess.run([*build, '-Wall', '-Werror', RUNTIME / 'PerformanceQualification.c',
                         '-o', dest.parent / 'performance-qualification'], check=True)
     subprocess.run([*build, '-I', source, player, '-o', dest], check=True)
 
 
 def build_shader_cache_registration(tmp, dest, extended_cache=False, presentation_perf=False,
                                     pipeline_cache=False):
-    upstream = HERE.parents[4] / 'references/k90-userland/userland/src/inject'
-    for path in upstream.glob('sb_metal*'):
-        if path.is_file():
-            (tmp / path.name).write_text(path.read_text().replace('/annibale/lib/', '/hakios/lib/'))
-    source = tmp / 'sb_metal_experiment.m'
-    sequence = tmp / 'sb_metal_registration_sequence.inc'
-    sequence.write_text(sequence.read_text().replace('"/hakios/lib/libannibale-sb26.dylib"', 'NULL'))
-    text = source.read_text()
-    entry = '__attribute__((constructor)) static void install(void)'
-    call = '        run_sequence(getprogname(),'
-    require(text.count(entry) == text.count(call) == 1, 'PLQ110 Metal registration changed')
-    widget_cache = ('        if (!strcmp(getprogname(), "WidgetRenderer_Default")) {\n'
-                    '            if ([build isEqual:@"23G90"]) ace6_select_shader_cache(getprogname());\n'
-                    '            return;\n'
-                    '        }\n') if extended_cache else ''
-    source.write_text(text.replace(entry, '#include "ShaderCacheEnv.inc"\n' + entry).replace(call,
-        widget_cache + '        if (metal_target(getprogname()) && [build isEqual:@"23G90"])\n'
-        '            ace6_select_shader_cache(getprogname());\n' + call).replace(
-        'getenv("ANNIBALE_SB_METAL")', '(getenv("ANNIBALE_SB_METAL") ?: "1")'))
+    source = USERLAND / 'shader-registration/sb_metal_experiment.m'
     clang = Path(os.environ.get('CC_IOS', '/opt/unixnu-linux/llvm/bin/clang'))
     sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
     ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
     subprocess.run([clang, '-target', 'arm64e-apple-ios26.0', '-isysroot', sdk, '-Os',
                     f'-fuse-ld={ld}', '-Wl,-adhoc_codesign', '-fno-objc-arc', '-fblocks',
                     '-framework', 'Foundation', '-framework', 'IOKit', '-framework', 'Metal',
-                    '-framework', 'UIKit', '-lobjc', '-I', HERE, '-dynamiclib',
+                    '-framework', 'UIKit', '-lobjc', '-I', RUNTIME, '-dynamiclib',
+                    *(['-DACE6_EXTENDED_SHADER_CACHE'] if extended_cache else []),
                     *(['-DACE6_PRIVATE_AIR_CACHE'] if presentation_perf else []),
                     *(['-DACE6_PRIVATE_PIPELINE_CACHE'] if pipeline_cache else []),
                     '-install_name', '/hakios/' + LIBS[2], source, '-o', dest], check=True)
@@ -495,11 +386,7 @@ def wifi_firmware(directory, qdss_required):
 
 
 def stage_wifi_config(tree, tmp):
-    source = tmp / 'net_test.m'
-    text = (P['COMMON'] / 'userland/userland/src/net_test.m').read_text()
-    gate = 'strcmp(word, "wifi=1") == 0'
-    require(text.count(gate) == 1, 'common Wi-Fi configuration gate changed')
-    source.write_text(text.replace(gate, 'strcmp(word, "ace6_wifi=1") == 0'))
+    source = RUNTIME / 'net_test.m'
     clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
     sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
     ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
@@ -509,11 +396,7 @@ def stage_wifi_config(tree, tmp):
                     f'--ld-path={ld}', '-Wl,-adhoc_codesign', '-fobjc-arc', '-framework', 'Foundation',
                     '-framework', 'SystemConfiguration', '-framework', 'Network', source, '-o', target], check=True)
     settings = 'lib/libace6-wifi-settings.dylib'
-    # The resident System predates Common's statusbar library with the bounded CoreBluetooth barrier.
-    barrier = tmp / 'cb_barrier.c'
-    shutil.copyfile(P['COMMON'] / 'darwin/userland/cb_barrier.c', barrier)
-    subprocess.run(['patch', '--batch', '--fuzz=0', barrier, '-i',
-                    BOARD / 'wifi/common-cb-barrier.patch'], check=True)
+    barrier = RUNTIME / 'cb_barrier.c'
     subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os', '-dynamiclib',
                     f'--ld-path={ld}', '-Wl,-adhoc_codesign', '-fblocks', '-framework', 'CoreFoundation',
                     '-lobjc', '-install_name', '/hakios/' + settings,
@@ -713,9 +596,12 @@ def main():
     # Preserve a workspace junction in the relative path consumed by Windows.
     base, out = args.base.absolute(), args.out.resolve()
     require(not out.exists(), f'refusing to overwrite {out}')
-    sources = check_sources()
+    sources = {
+        name: subprocess.check_output(['git', '-C', PROJECT / name, 'rev-parse', 'HEAD'], text=True).strip()
+        for name in ('hackios-xnu-kernel', 'hackios-xnu-userland', 'TrollStore')
+    }
     reflection = 'air_metal_reflection.h'
-    abi = sha(args.build / 'metal-src' / reflection)
+    abi = sha(USERLAND / 'metal' / reflection)
     require(abi == sha(args.build / 'mesa-26.2.5/src/compiler/air' / reflection), 'AIR reflection ABI mismatch')
     if presentation_perf:
         for name in (LIBS[1], METAL):

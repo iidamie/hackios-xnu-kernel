@@ -11,7 +11,7 @@ import stat
 import sys
 
 BOARD = Path(__file__).resolve().parents[1]
-COMMON = BOARD.parents[1] / 'ios26-work/common-ace6'
+COMMON = BOARD.parents[1] / 'common'
 sys.path[:0] = [str(BOARD), str(COMMON / 'tools/apfs')]
 from apfs import Container, ROOT_DIR_INO_NUM, pick_volume, walk
 from system_resources import CACHE_PATH, JOB_PATHS, WALLPAPER_DEFAULT, system_entries
