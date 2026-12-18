@@ -1,0 +1,13 @@
+# shellcheck shell=bash
+# Ace 6 RAM bring-up uses Oryon's architectural pointer authentication.
+export XNU_ARCH=${XNU_ARCH:-arm64e}
+export XNU_SDK_VERSION=${XNU_SDK_VERSION:-26.5}
+# Upstream Clang's -mkernel disables the arm64e user ABI defaults.
+export XNU_CPU_FLAGS="${XNU_CPU_FLAGS--march=armv8.3-a -D__ARM_ARCH_8_2__=1 -fptrauth-intrinsics -fptrauth-calls -fptrauth-returns}"
+export KCONFIG_FRAGMENTS=${KCONFIG_FRAGMENTS:-"bringup ace6-usb"}
+# Apple open-source releases paired with the 26.x build.
+export XNU_AVAILABILITY_COMMIT=149b1777f3e8c2133042d8e188f72e3adf6a7110
+export XNU_DISPATCH_COMMIT=701f4d1a24ae9c6863901bbbb22624b7d1b87321
+export XNU_PTHREAD_COMMIT=1f4f5265b319111142f1bf3a27d4484ef5a98314
+# shellcheck source=build.config.arm64
+. "$HAKIOS/build.config.arm64"

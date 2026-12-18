@@ -1,0 +1,3 @@
+# shellcheck shell=bash
+. "$HAKIOS/build.config.loader"
+export LOADER_CFLAGS="$LOADER_CFLAGS -DACE6_RAMBOOT=1 -DPAYLOAD_BASE=ACE6_RAM_PAYLOAD_BASE -DPAYLOAD_MAX_SIZE=ACE6_RAM_PAYLOAD_SIZE -Wno-unused-function"
