@@ -7,7 +7,7 @@
  *   - picks a block of free RAM to be XNU's [physBase, physBase + memSize)
  *   - copies the Mach-O segments there, builds an Apple-format device tree
  *     and a boot_args structure behind the kernel
- *   - exits boot services, turns the MMU off and jumps to the kernel entry
+ *   - keeps UEFI resident, turns the MMU off and jumps to the kernel entry
  */
 #include "efi.h"
 /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py). LOADER_IDENTITY (build.sh) names
@@ -25,6 +25,14 @@
  * says what each is for.
  */
 #include "src/conventions.h"      /* what the boot shim, the packer and the kernel agree on with the loader */
+#ifdef ACE6_RAMBOOT
+#include "ace6-ram-handoff.h"
+_Static_assert(ACE6_RAM_ROOT_OFFSET == RESIDENT_RD_OFFSET, "Ace 6 resident root offset");
+_Static_assert(ACE6_RAM_ROOT_RESERVE >= RESIDENT_RD_RESERVE, "Ace 6 XNU memory reserve");
+_Static_assert(ACE6_RAM_PAYLOAD_BASE == PAYLOAD_BASE && ACE6_RAM_PAYLOAD_SIZE == PAYLOAD_MAX_SIZE,
+    "Ace 6 payload reservation");
+static uint64_t ace6_verified_payload_bytes;
+#endif
 #include "src/xnu.h"              /* the kernel's own structures the loader fills in or reads */
 #include "src/base.c"             /* the loader's globals, memory and strings */
 #include "src/console.c"          /* what the loader says, on the screen and into its log; the caches */
@@ -59,6 +67,35 @@
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
+
+#ifdef ACE6_RAMBOOT
+static const struct ace6_ram_handoff *
+ace6_handoff(efi_handle image)
+{
+	static const efi_guid loaded_image_guid =
+	    { 0x5b1b31a1, 0x9562, 0x11d2, { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
+	/* EFI_LOADED_IMAGE_PROTOCOL through LoadOptions. */
+	struct loaded_image {
+		uint32_t revision;
+		void *parent, *system_table, *device, *file_path, *reserved;
+		uint32_t options_size;
+		const struct ace6_ram_handoff *options;
+	} *loaded = NULL;
+
+	if (EFI_ERROR(BS->handle_protocol(image, &loaded_image_guid, (void **)&loaded)) || loaded == NULL ||
+	    loaded->options_size != sizeof(struct ace6_ram_handoff) || loaded->options == NULL) {
+		return NULL;
+	}
+	const struct ace6_ram_handoff *handoff = loaded->options;
+	if (handoff->magic != ACE6_RAM_HANDOFF_MAGIC || handoff->size != sizeof(*handoff) ||
+	    handoff->report_log == NULL || handoff->payload_bytes < sizeof(struct payload_header) ||
+	    handoff->payload_bytes > PAYLOAD_MAX_SIZE || handoff->root_bytes > ACE6_RAM_ROOT_LIMIT ||
+	    (handoff->root_bytes & (PAGE_SIZE_MAX - 1)) != 0) {
+		return NULL;
+	}
+	return handoff;
+}
+#endif
 
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
@@ -99,6 +136,29 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	print("platform %s\n", PLAT->name);
 
+#ifdef ACE6_RAMBOOT
+	const struct ace6_ram_handoff *handoff = ace6_handoff(image);
+	if (handoff == NULL) {
+		return 0x8000000000000002ULL;    /* EFI_INVALID_PARAMETER */
+	}
+	const struct payload_header *header = (const void *)PAYLOAD_BASE;
+	int started = 0;
+	if (PLAT != &platform_ace6 || SCREEN.width != 1272 || SCREEN.height != 2800 || SCREEN.stride != 5088) {
+		print("Ace 6: unexpected firmware framebuffer\n");
+	} else if ((uint64_t)header->size + sizeof(*header) != handoff->payload_bytes || !parse_payload(&pi, 0) ||
+	    pi.usb_mode || pi.forced_base || pi.resident != NULL || pi.resident_rd != handoff->root_bytes ||
+	    (pi.ramdisk == NULL && handoff->root_bytes == 0) || pi.kernel == NULL ||
+	    pi.kernel_size < sizeof(struct mach_header_64) ||
+	    (((const struct mach_header_64 *)pi.kernel)->cpusubtype & 0x00ffffff) != 2) {
+		print("Ace 6: expected an arm64e kernel and a verified RAM root\n");
+	} else {
+		ace6_verified_payload_bytes = handoff->payload_bytes;
+		started = run_kernel(0, 0);
+	}
+	compose_logs(NULL, 0);
+	handoff->report_log(staged_data, staged_len);
+	return started ? 0 : 0x8000000000000003ULL;   /* EFI_UNSUPPORTED */
+#else
 	install_exception_hook();
 	wdt_arm();
 
@@ -129,4 +189,5 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 	reboot();
 	return 0;
+#endif
 }

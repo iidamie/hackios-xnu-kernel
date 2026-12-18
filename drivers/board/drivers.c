@@ -33,6 +33,9 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_ace6_usb_probe_init(void);
+extern void hakios_ace6_usb_init(void);
+extern void hakios_ace6_gpu_inputs_init(void);
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -40,7 +43,9 @@ touch_controller_init(void)
 {
 	int32_t asked = 0;
 
-	if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
+	if (hakios_board_has(HAKIOS_HAS_TOUCH_S3910)) {
+		hakios_ace6_s3910_init();
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
 		if (CONFIG_TOUCH_FTS) {
 			hakios_fts_init();
 		} else {
@@ -95,7 +100,11 @@ hakios_drivers_init(void)
 		hakios_prof_start();  /* boot-arg hakios_prof=NAME: a sampling profiler */
 	}
 	if (CONFIG_QCOM_BUTTONS) {
-		hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
+		if (hakios_board_has(HAKIOS_HAS_BUTTONS_ACE6)) {
+			hakios_ace6_buttons_init();
+		} else {
+			hakios_buttons_init();  /* boot-arg buttons=1: the power and volume keys */
+		}
 	}
 	if (CONFIG_QCOM_RTC) {
 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
@@ -107,8 +116,35 @@ hakios_drivers_init(void)
 		hakios_ufs_init();  /* the phone's storage, read only */
 	}
 	hakios_net_init();             /* en0, if something carries its frames */
+	uint32_t ace6_cp_mode = 0;
+	bool early_usb = CONFIG_ACE6_USB_RUNTIME && CONFIG_ACE6_GPU_INPUTS &&
+	    hakios_board_has(HAKIOS_HAS_GPU_A830) &&
+	    PE_parse_boot_argn("ace6_gpu_cp", &ace6_cp_mode, sizeof(ace6_cp_mode)) &&
+	    (ace6_cp_mode == 3 || ace6_cp_mode == 4);
+#ifdef HAKIOS_ACE6_GPU_COMMON_LOADER
+	uint32_t native_client = 0;
+	early_usb = CONFIG_ACE6_USB_RUNTIME && CONFIG_ACE6_GPU_INPUTS &&
+	    hakios_board_has(HAKIOS_HAS_GPU_A830) &&
+	    PE_parse_boot_argn("ace6_gpu_client", &native_client, sizeof(native_client)) &&
+	    (native_client == 16 || native_client == 18);
+#endif
+	if (early_usb) {
+		if (CONFIG_ACE6_USB_PROBE) {
+			hakios_ace6_usb_probe_init();
+		}
+		hakios_ace6_usb_init();        /* start the diagnostic channel before synchronous GPU probes */
+	}
 	if (CONFIG_ADRENO_A6XX) {
 		hakios_adreno_init();  /* boot-arg adreno=N: the GPU */
+	}
+	if (CONFIG_ACE6_GPU_INPUTS) {
+		hakios_ace6_gpu_inputs_init();  /* optional Ace 6 GPU input, power and clock probes */
+	}
+	if (!early_usb && CONFIG_ACE6_USB_PROBE) {
+		hakios_ace6_usb_probe_init();  /* boot-arg ace6_usb_probe=1 */
+	}
+	if (!early_usb && CONFIG_ACE6_USB_RUNTIME) {
+		hakios_ace6_usb_init();        /* boot-arg ace6_usb=1 */
 	}
 	if (CONFIG_BACKLIGHT) {
 		hakios_backlight_init();  /* boot-arg backlight=N: the panel's light, hw.backlight.* */

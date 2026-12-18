@@ -17,6 +17,14 @@
 #define PSCI_AFFINITY_INFO 0xC4000004u      /* (MPIDR, 0): 0 = that core is on, 1 = off, 2 = being started */
 #define PSCI_NOT_SUPPORTED (-1)
 
+/* Keep the secondary entry and bootcpu probe in the signing core's TTBR1 regime. */
+#define SECONDARY_TCR_ASM(t1sz) \
+        "  movz x15, #0x3514\n" \
+        "  movk x15, #(0x8080 + " #t1sz "), lsl #16\n" \
+        "  movk x15, #0x0004, lsl #32\n" \
+        "  msr tcr_el1, x15\n"
+#define SECONDARY_TCR(t1sz) SECONDARY_TCR_ASM(t1sz)
+
 /* each alone in a cache line: one core reads them with its caches off */
 static struct {
 	uint64_t entry, boot_args, probe_keys_pa, probe_slot_pa;
@@ -72,10 +80,7 @@ __asm__ (
         "  msr sctlr_el1, x9\n"
         "  isb\n"
         "  .arch_extension pauth\n"
-        "  movz x15, #0x3514\n"
-        "  movk x15, #0x809a, lsl #16\n"
-        "  movk x15, #0x0004, lsl #32\n"       /* the TCR the kernel's first core was given */
-        "  msr tcr_el1, x15\n"
+        SECONDARY_TCR(KERNEL_T1SZ_BOOT)
         "  adrp x11, other_cpu_start\n"
         "  add  x11, x11, :lo12:other_cpu_start\n"
         "  ldr x11, [x11, #16]\n"               /* probe_keys_pa: physical pac_std_keys */
@@ -162,10 +167,7 @@ __asm__ (
          */
         "  .arch_extension pauth\n"
         "  ldr x11, [x0, #16]\n"               /* probe_keys_pa: physical pac_std_keys */
-        "  movz x15, #0x3514\n"
-        "  movk x15, #0x809a, lsl #16\n"
-        "  movk x15, #0x0004, lsl #32\n"       /* x15 = 0x00000004809a3514 = loader's final TCR */
-        "  msr tcr_el1, x15\n"
+        SECONDARY_TCR(KERNEL_T1SZ_BOOT)
         /* no keys (a kernel without __pac_keys, a core without pointer authentication, whose key
          * registers do not exist): nothing to put in place */
         "  cbz x11, 1f\n"

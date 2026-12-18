@@ -68,6 +68,10 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_BUTTONS_ACE6 = 1u << 23,    /* Ace 6 PON and PM8550 GPIO6 wiring */
+	HAKIOS_HAS_TOUCH_S3910 = 1u << 24,     /* Ace 6 Synaptics S3910 on software SPI */
+	HAKIOS_HAS_USB_DWC3_ACE6 = 1u << 25,    /* Ace 6 DWC3 firmware handoff */
+	HAKIOS_HAS_GPU_A830 = 1u << 26,         /* Ace 6 Adreno 830 board inputs */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

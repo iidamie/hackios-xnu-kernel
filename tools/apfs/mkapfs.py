@@ -25,9 +25,11 @@ image clean: tools/apfs/check-image.sh).  Hard links are not made: a name is a f
 import argparse
 import concurrent.futures
 import hashlib
+import itertools
 import os
 import stat
 import struct
+import tempfile
 import unicodedata
 import zlib
 
@@ -330,9 +332,10 @@ class Volume:
         forks = iter(())
         if self.compress:
             # compressed by as many processes as there are processors, taken in the files' order
-            pool = concurrent.futures.ProcessPoolExecutor()
-            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
-                             chunksize=16)
+            workers = os.environ.get('APFS_WORKERS')
+            pool = concurrent.futures.ProcessPoolExecutor(max_workers=int(workers) if workers else None)
+            paths = (n.source for n in files if n.size > 0 and not self.is_plain(n))
+            forks = compress_in_order(pool, paths)
         for node in files:
             if node.size == 0:
                 continue
@@ -478,6 +481,12 @@ class Volume:
             start, n = self.extents[sid]
             recs.append((jkey(start, J_EXTENT), struct.pack('<QQI', n | (KIND_NEW << 60), sid, 1)))
         return recs
+
+
+def compress_in_order(pool, paths):
+    # Keep completed forks bounded while earlier large files are still compressing.
+    while batch := list(itertools.islice(paths, 32)):
+        yield from pool.map(compressed_fork, batch)
 
 
 def compressed_fork(path):
@@ -910,30 +919,29 @@ def main():
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
     args = ap.parse_args()
     vols = []
-    spool = open(args.output + '.spool', 'w+b') if args.compress else None
-    for i, spec in enumerate(args.volumes):
-        name, _, rest = spec.partition('=')
-        parts = rest.split(',')
-        root = read_tree(parts[0])
-        for opt in parts[1:]:
-            k, _, val = opt.partition('=')
-            if k == 'manifest':
-                apply_manifest(root, val)
-        vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
-    c = Container(vols, args.slack, os.path.basename(args.output))
-    c.layout()
-    # written beside it and put in its place when whole: a run that stops half way leaves the image of the
-    # run before (or none), never one cut short under the name the loader is given
+    spool = tempfile.TemporaryFile(dir=os.environ.get('APFS_SPOOL_DIR', os.path.dirname(args.output) or '.')) \
+        if args.compress else None
     partial = args.output + '.tmp'
     try:
+        for i, spec in enumerate(args.volumes):
+            name, _, rest = spec.partition('=')
+            parts = rest.split(',')
+            root = read_tree(parts[0])
+            for opt in parts[1:]:
+                k, _, val = opt.partition('=')
+                if k == 'manifest':
+                    apply_manifest(root, val)
+            vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
+        c = Container(vols, args.slack, os.path.basename(args.output))
+        c.layout()
+        # Publish the image only after it is complete.
         free = c.write(partial)
         os.replace(partial, args.output)
     finally:
         if os.path.lexists(partial):
             os.unlink(partial)
-    if spool is not None:
-        spool.close()
-        os.unlink(args.output + '.spool')
+        if spool is not None:
+            spool.close()
     for v in vols:
         print('mkapfs.py: volume %d "%s": %d files, %d directories, %d symbolic links, %d blocks of data%s' % (
             v.index, v.name, v.counts['files'], v.counts['dirs'], v.counts['symlinks'], v.data_blocks,

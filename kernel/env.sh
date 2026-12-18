@@ -29,7 +29,7 @@ export THEOS
 export XNU_SRC=${XNU_SRC:-$(cd "$HAKIOS/.." && pwd)/${UPSTREAM_TAG%%.*}-hakios}
 export XNUDEPS=${XNUDEPS:-$XNU_SRC-deps}
 export PATH=$XNUDEPS/host/bin:$PATH
-export XNU_SDK_PATH=$XNUDEPS/sdk/iPhoneOS16.5.xnu.sdk
+export XNU_SDK_PATH=$XNUDEPS/sdk/iPhoneOS${XNU_SDK_VERSION}.xnu.sdk
 export XNU_SDK_VERSION
 export XNU_PLATFORM_PATH=$XNUDEPS/sdk/Platforms/iPhoneOS.platform
 # (XNU_ARCH: arm64, without pointer authentication, from the build's configuration)

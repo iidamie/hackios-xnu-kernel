@@ -51,6 +51,20 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 	return status;
 }
 
+/* Publish the trampoline inputs even when XNU starts on the UEFI core. */
+static void
+prepare_cpu_handoff(uint64_t entry, uint64_t boot_args_pa)
+{
+	other_cpu_start.entry = entry;
+	other_cpu_start.boot_args = boot_args_pa;
+	other_cpu_start.probe_keys_pa = g_probe_keys_pa;
+	psci_by_hvc = PLAT->psci_hvc;
+	memset((void *)secondary_probe, 0, sizeof(secondary_probe));
+	clean_dcache((uint64_t)(uintptr_t)&other_cpu_start, (uint64_t)(uintptr_t)&other_cpu_start + sizeof(other_cpu_start));
+	clean_dcache((uint64_t)(uintptr_t)&psci_by_hvc, (uint64_t)(uintptr_t)&psci_by_hvc + sizeof(psci_by_hvc));
+	clean_dcache((uint64_t)(uintptr_t)secondary_probe, (uint64_t)(uintptr_t)secondary_probe + sizeof(secondary_probe));
+}
+
 /*
  * Run the kernel on the core with that MPIDR and wait until it is back. Returns 0 when it has
  * been and gone (the caller goes on as after loader_return_stub), a negative number if the
@@ -60,8 +74,7 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
  * `budget` is how many seconds it has said it will run.
  */
 static int64_t
-run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
-    uint64_t budget)
+run_on_other_cpu(uint64_t mpidr, const struct kernel_live *live, uint64_t slide, uint64_t budget)
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
@@ -69,26 +82,16 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 
 	running_live = live;
 	running_slide = slide;
-	other_cpu_start.entry = entry;
-	other_cpu_start.boot_args = boot_args_pa;
-	other_cpu_start.probe_keys_pa = g_probe_keys_pa;                 /* hakios probe inputs */
 	other_cpu_probe_key0 = other_cpu_probe_key1 = other_cpu_probe_autia = 0;
 	other_cpu_stage = 0;
 	other_cpu_done = 0;
-	psci_by_hvc = PLAT->psci_hvc;
 	/* that core starts with its caches off: all it reads must be in memory, not in this core's cache */
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_probe_key0, (uint64_t)(uintptr_t)&other_cpu_probe_key0 + 8);
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_probe_key1, (uint64_t)(uintptr_t)&other_cpu_probe_key1 + 8);
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_probe_autia, (uint64_t)(uintptr_t)&other_cpu_probe_autia + 8);
-	clean_dcache((uint64_t)(uintptr_t)&other_cpu_start, (uint64_t)(uintptr_t)&other_cpu_start + sizeof(other_cpu_start));
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_stage, (uint64_t)(uintptr_t)&other_cpu_stage + 8);
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
-	clean_dcache((uint64_t)(uintptr_t)&psci_by_hvc, (uint64_t)(uintptr_t)&psci_by_hvc + 8);
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_entry + 0x1000);
-	for (int k = 0; k < 8; k++) {
-		secondary_probe[k] = 0;
-	}
-	clean_dcache((uint64_t)(uintptr_t)secondary_probe, (uint64_t)(uintptr_t)secondary_probe + sizeof(secondary_probe));
 	/* what the kernel's other cores read with their caches off on the way in (secondary_cpu_entry) */
 	clean_dcache((uint64_t)(uintptr_t)&secondary_cpu_entry, (uint64_t)(uintptr_t)&secondary_cpu_entry + 0x100);
 	clean_dcache((uint64_t)(uintptr_t)&g_probe_keys_pa, (uint64_t)(uintptr_t)&g_probe_keys_pa + 8);

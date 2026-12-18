@@ -8,6 +8,7 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
 
   --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
           and /usr/bin; the rest of the system is left out
+  --native-arm64e  keep the IPSW's original Mach-O files and signed dyld cache files for a native PAC kernel
   (default) the files select-system.py chooses (the rules of 16.5's image), applied to iOS 26/27
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
           tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
@@ -28,6 +29,7 @@ System/Library/xpc/launchd.plist; without it /System/Library/LaunchDaemons leads
 as on 16.5 (enough for the restore-mode boot of the first probes, not for a normal one).
 
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
+RAM_ROOT_LIMIT=BYTES: size limit for a board with a separate resident-root transport (default: 0xffffffff).
 """
 import importlib.util
 import os
@@ -203,6 +205,7 @@ def trim_loctable(src, dst):
 
 
 PRUNE = False
+NATIVE_ARM64E = False
 
 
 def is_arm64e_macho(path):
@@ -277,12 +280,52 @@ def selection(minimal):
         for dp, dn, fns in os.walk(base):
             for fn in fns:
                 full = os.path.join(dp, fn)
-                if os.path.islink(full) or not os.path.isfile(full) or fn.endswith(A2S):
+                if os.path.islink(full) or not os.path.isfile(full) or fn == '.done' or fn.endswith(A2S):
                     continue
                 rel = full[len(base) + 1:]
                 if not rel.startswith(skip):
                     chosen.append((prefix + rel, full))
     return chosen
+
+
+def native_cryptexes():
+    """Use the preboot paths referenced by the original system's Cryptex links."""
+    preboot = os.path.join(WORK, 'private/preboot/Cryptexes')
+    os.makedirs(preboot, exist_ok=True)
+    for name in ('OS', 'App'):
+        base = os.path.join(I, 'cryptex', name.lower())
+        current = os.path.join(WORK, 'System/Cryptexes', name)
+        target = os.path.join(preboot, name)
+        if os.path.isdir(current) and not os.path.islink(current):
+            os.rename(current, target)
+        else:
+            os.makedirs(target)
+        if os.path.islink(current):
+            os.unlink(current)
+        os.symlink(os.path.relpath(target, os.path.dirname(current)), current)
+        for folder, dirs, files in os.walk(base):
+            for entry in dirs + files:
+                source = os.path.join(folder, entry)
+                if os.path.islink(source):
+                    dest = os.path.join(target, os.path.relpath(source, base))
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    if not os.path.lexists(dest):
+                        os.symlink(os.readlink(source), dest)
+
+    # dyld falls back to this path when ignition has no Preboot volume to mount.
+    cache = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
+    target = os.path.join(preboot, 'OS/System/Library/Caches/com.apple.dyld')
+    if not os.path.lexists(cache):
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        os.symlink(os.path.relpath(target, os.path.dirname(cache)), cache)
+
+    exclave = os.path.join(I, 'cryptex/exclave')
+    if os.path.isfile(os.path.join(exclave, '.done')):
+        target = os.path.join(preboot, 'ExclaveOS')
+        shutil.copytree(exclave, target, symlinks=True, ignore=shutil.ignore_patterns('.done'))
+        link = os.path.join(WORK, 'System/Cryptexes/ExclaveOS')
+        if not os.path.lexists(link):
+            os.symlink(os.path.relpath(target, os.path.dirname(link)), link)
 
 
 def english_lprojs():
@@ -348,7 +391,7 @@ def place(item):
         os.remove(dst)
     if PRUNE and rel.endswith('.loctable') and trim_loctable(src, dst):
         return 0
-    if is_arm64e_macho(src):
+    if not NATIVE_ARM64E and is_arm64e_macho(src):
         r = subprocess.run([PACSTRIP, 'macho', src, dst], capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f'pacstrip {rel}: {r.stderr.strip()}')
@@ -556,16 +599,19 @@ def write_job_cache(jobs):
 
 
 def main():
-    global PRUNE, METAL
+    global PRUNE, METAL, CACHE, NATIVE_ARM64E
     minimal = '--min' in sys.argv
     PRUNE = '--prune' in sys.argv
     METAL = '--metal' in sys.argv
+    NATIVE_ARM64E = '--native-arm64e' in sys.argv
+    if NATIVE_ARM64E:
+        CACHE = I + '/dyld'
     out = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)
     if os.environ.get('WALLPAPER', 'stock') != 'stock':
         wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
-    if not os.access(PACSTRIP, os.X_OK):                            # (and so does a missing pacstrip)
+    if not NATIVE_ARM64E and not os.access(PACSTRIP, os.X_OK):       # (and so does a missing pacstrip)
         sys.exit(f'mkimage26: no pacstrip at {PACSTRIP} (darwin/userland/env.sh builds it; or PACSTRIP=FILE)')
     if os.path.exists(WORK):
         shutil.rmtree(WORK)
@@ -652,9 +698,11 @@ def main():
         package_prefix()
         modem_firmware()
     for name in sorted(os.listdir(CACHE)):
-        if name.endswith(('.symbols', '.atlas')):
+        if name.endswith(('.symbols', '.a2s')) or (not NATIVE_ARM64E and name.endswith('.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
+    if NATIVE_ARM64E and not minimal:
+        native_cryptexes()
     # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at
     # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
     # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part
@@ -677,7 +725,10 @@ def main():
     print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
-    if os.path.getsize(out[0]) > 0xffffffff:
+    limit = int(os.environ.get('RAM_ROOT_LIMIT', '0xffffffff'), 0)
+    if os.path.getsize(out[0]) > limit:
+        if 'RAM_ROOT_LIMIT' in os.environ:
+            raise SystemExit(f'System image exceeds the resident root limit of {limit} bytes')
         if not METAL:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
         # (--metal: an image for the flash, which has no such limit)

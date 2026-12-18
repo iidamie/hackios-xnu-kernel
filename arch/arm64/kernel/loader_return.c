@@ -42,6 +42,9 @@
 extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
 #endif
+#if defined(GENERIC_PSCI_SMP)
+extern void psci_system_reset(void);
+#endif
 
 void loader_log_putc(char c);
 void loader_return(void);
@@ -60,6 +63,12 @@ extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
+extern void hakios_ace6_buttons_stop(void);
+extern bool hakios_ace6_gpu_probe_prepare_return(void);
+extern void hakios_ace6_usb_stop(void);
+extern bool hakios_ace6_usb_quiesce(void);
+extern void hakios_ace6_s3910_stop(void);
+extern void hakios_ace6_s3910_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
@@ -158,7 +167,7 @@ static bool
 loader_keep_wanted(const char *line)
 {
 	static const char *const prefixes[] = { "dtouch: ", "dgpu: ", "hakios26: ", "exec: ", "hakios: crash ", "hakios:   x0 ",
-		"hakios:   frame " };
+		"hakios:   frame ", "memory: ", "memory short: ", "ace6-touch: ", "ACE6 XNU TOUCH READY" };
 	static unsigned dyld_lines;
 
 	/* boot-arg keep_words="a,b": any line containing one of them (e.g. the wallpaper's: keep_words=oster,allpaper) */
@@ -587,11 +596,27 @@ loader_log_append_msgbuf(void)
 	}
 }
 
+static void
+loader_reset_unquiesced(void)
+{
+	(void) ml_set_interrupts_enabled(FALSE);
+#if defined(GENERIC_PSCI_SMP)
+	psci_system_reset();
+#endif
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+}
+
 void
 loader_return(void)
 {
 	static bool quiescing;
 
+	/* Close admission while the probe thread and any active mapping can still be running. */
+	if (!hakios_ace6_gpu_probe_prepare_return()) {
+		loader_reset_unquiesced();
+	}
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
 	/*
@@ -608,6 +633,9 @@ loader_return(void)
 	 * the hardware half put away under it.
 	 */
 	(void) ml_set_interrupts_enabled(FALSE);
+	if (!hakios_ace6_usb_quiesce()) {
+		loader_reset_unquiesced();
+	}
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
 		loader_jump(0, 0);
@@ -627,6 +655,7 @@ loader_return(void)
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
+	hakios_ace6_s3910_quiesce();   /* restore the S3910 session, if it was enabled */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
@@ -670,6 +699,9 @@ loader_checkpoint(uint64_t n)
 	loader_live.crumb = n;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (loader_stub_slot[2] == n) {
+		if (!hakios_ace6_gpu_probe_prepare_return()) {
+			loader_reset_unquiesced();
+		}
 		loader_jump(2, n);
 	}
 }
@@ -687,9 +719,14 @@ loader_checkpoint(uint64_t n)
 static void
 loader_return_test(void *as_panic)
 {
+	char line[64];
+
 	if (as_panic != (void *)1) {
 		panic("return_panic: the panic that was asked for, on cpu %d", cpu_number());
 	}
+	/* An xcall runs with interrupts masked. Write straight to the return log. */
+	snprintf(line, sizeof(line), "loader_return: timed exit on cpu %d\n", cpu_number());
+	loader_log_line(line);
 	loader_return();
 }
 
@@ -747,6 +784,9 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	if (!as_panic) {
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		hakios_ace6_buttons_stop();
+		hakios_ace6_usb_stop();
+		hakios_ace6_s3910_stop();
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		hakios_adsp_stop();            /* and the audio DSP */
@@ -762,6 +802,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 
 		if (!PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu_number() != boot_cpu) {
 			cpu = (uint32_t)boot_cpu;
+			printf("loader_return: forwarding from cpu %d to cpu %u\n", cpu_number(), cpu);
 			if (cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
 				for (;;) {
 					delay_for_interval(1000, NSEC_PER_MSEC);
@@ -769,10 +810,12 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 			}
 		}
 	}
-	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
-	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
-		for (;;) {
-			delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
+	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number()) {
+		printf("loader_return: test xcall from cpu %d to cpu %u\n", cpu_number(), cpu);
+		if (cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
+			for (;;) {
+				delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
+			}
 		}
 	}
 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
@@ -817,6 +860,8 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 			loader_log_putc(*c);
 		}
 		hakios_var_save_on_return();
+		hakios_ace6_buttons_stop();
+		hakios_ace6_s3910_stop();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();

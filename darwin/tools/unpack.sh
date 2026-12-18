@@ -4,12 +4,14 @@
 #   DIR/rootfs/          the system volume (BuildManifest: OS)
 #   DIR/cryptex/os/      the OS cryptex, with the dyld shared cache (Cryptex1,SystemOS)
 #   DIR/cryptex/app/     the App cryptex (Cryptex1,AppOS)
+#   DIR/cryptex/exclave/ the ExclaveOS cryptex on devices that provide it (Ap,ExclaveOS)
 #   DIR/dyld             a link to the shared cache's directory in cryptex/os
 #   DIR/var.skel         the template of /private/var, with owners and modes (mkvarskel.py)
 #   DIR/DeviceTree.bin   the iPhone's device tree, decoded: arch/arm64/boot/build.sh takes its identity from it
 #   DIR/BuildManifest.plist
 #
 #   darwin/tools/unpack.sh IPSW [DIR]       DIR: the directory of the IPSW
+#   IPSW_DEVICE_CLASS=v53ap darwin/tools/unpack.sh IPSW DIR  selects a full erase identity
 #
 # Nothing of Apple's is downloaded but what decrypts the IPSW's own images: an encrypted one (.aea, iOS 18
 # and later) is opened with the key Apple's server gives for it, as `ipsw fw aea` asks. Each image is
@@ -41,13 +43,23 @@ UNZBM=$WORK/unzbm
 cc -O2 -w -o "$UNZBM" "$REPO/kernel/deps/build/lzbitmap/unzbm.c" "$REPO/kernel/deps/build/lzbitmap/libzbitmap.c"
 
 unzip -o -q "$IPSW" BuildManifest.plist -d "$OUT"
-# NAME PATH, for the images and the device tree of the IPSW's first build identity
-python3 - "$OUT/BuildManifest.plist" > "$WORK/parts" <<'PY'
+# NAME PATH, for the images and the device tree of the chosen build identity
+python3 - "$OUT/BuildManifest.plist" "${IPSW_DEVICE_CLASS:-}" > "$WORK/parts" <<'PY'
 import plistlib, sys
 manifest = plistlib.load(open(sys.argv[1], 'rb'))
-identity = manifest['BuildIdentities'][0]['Manifest']
+identities = manifest['BuildIdentities']
+if sys.argv[2]:
+    identities = [
+        identity for identity in identities
+        if identity['Info'].get('DeviceClass') == sys.argv[2]
+        and identity['Info'].get('Variant') == 'Customer Erase Install (IPSW)'
+    ]
+    if len(identities) != 1:
+        sys.exit(f'unpack.sh: expected one full erase identity for {sys.argv[2]}, got {len(identities)}')
+identity = identities[0]['Manifest']
 print('version', manifest['ProductVersion'], manifest['ProductBuildVersion'])
 for key, name in (('OS', 'rootfs'), ('Cryptex1,SystemOS', 'cryptex/os'), ('Cryptex1,AppOS', 'cryptex/app'),
+                  ('Ap,ExclaveOS', 'cryptex/exclave'),
                   ('DeviceTree', 'devicetree')):
     if key in identity:
         print(name, identity[key]['Info']['Path'])
@@ -147,7 +159,7 @@ unpack() { # unpack NAME PATH-IN-IPSW
 
 while read -r name path; do
 	case "$name" in
-	rootfs | cryptex/os | cryptex/app) unpack "$name" "$path" ;;
+	rootfs | cryptex/os | cryptex/app | cryptex/exclave) unpack "$name" "$path" ;;
 	devicetree)
 		unzip -o -q -j "$IPSW" "$path" -d "$WORK"
 		ipsw img4 im4p extract "$WORK/$(basename "$path")" -o "$OUT/DeviceTree.bin" > /dev/null 2>&1

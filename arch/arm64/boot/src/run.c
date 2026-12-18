@@ -102,7 +102,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		return 0;
 	}
 	print("kernel va %x..%x entry %x\n", vm_lo, vm_hi, entry_va);
-	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET || entry_va == 0) {
+	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET ||
+	    vm_lo >= KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET + BASE_ALIGN || entry_va == 0) {
 		print("unexpected kernel layout\n");
 		return 0;
 	}
@@ -110,6 +111,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		return 0;
 	}
 
+#ifdef ACE6_RAMBOOT
+	if (!ace6_wifi_reserve_dma(pi.cmdline)) return 0;
+#endif
 	uint64_t phys_base = win_base;
 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
@@ -213,7 +217,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			int core = c[8] - '0';
+			if (!PLAT->core_mpidrs || core < PLAT->cores) {
+				kernel_mpidr = platform_core_mpidr(PLAT, core);
+			}
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -482,6 +489,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
+#ifdef ACE6_RAMBOOT
+	if (ace6_verified_payload_bytes != 0) {
+		const uint64_t staging[] = {
+			ACE6_RAM_PAYLOAD_BASE, ACE6_RAM_PAYLOAD_SIZE, ace6_verified_payload_bytes,
+		};
+		dt_prop(&w, "hakios,ace6-xnup-reservation", staging, sizeof(staging));
+	}
+#endif
 	dt_prop_u32(&w, "debug-enabled", 1);
 	/*
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
@@ -653,20 +668,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = platform_core_index(plat, kernel_mpidr);
 
-	if (more_cores) {
+	if (more_cores && boot_core >= 0) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
-				int64_t state;
-
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+				if (core < 0 || core >= plat->cores) {
 					continue;
 				}
-				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
-				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+				uint64_t mpidr = platform_core_mpidr(plat, core);
+				if (mpidr == this_mpidr) {
+					continue;
+				}
+				int64_t state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
+				if (state == 1 || (!plat->core_mpidrs && state == PSCI_NOT_SUPPORTED)) {
 					cpu_mpidr[cpu_count++] = mpidr;
 				} else if (state >= 0) {
 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
@@ -697,7 +713,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
 		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
 		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		int core = platform_core_index(plat, cpu_mpidr[i]);
+		if (core >= 0 && (plat->small_cores & (1u << (core & 31)))) {
 			dt_prop_u32(&w, "small-core", 1);
 			dt_prop_u32(&w, "cluster-type", 'E');
 		} else {
@@ -761,6 +778,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
 	print("jumping to %x\n", entry_va + slide);
+	prepare_cpu_handoff(entry_va + slide, ba_pa);
 	flush_log();
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
@@ -794,7 +812,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			jump_to_kernel((uint64_t)(uintptr_t)&loader_return_stub, 0);
 		}
 		if (kernel_mpidr != this_mpidr) {
-			int64_t status = run_on_other_cpu(kernel_mpidr, entry_va + slide, ba_pa, kernel_live, slide, kernel_budget);
+			int64_t status = run_on_other_cpu(kernel_mpidr, kernel_live, slide, kernel_budget);
 
 			wdt_set_ms(WDT_BITE_MS);
 			if (status != 0) {
@@ -860,7 +878,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	for (int i = 1; i < cpu_count; i++) {
 		int64_t state = psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
 
-		if (state != 1 && state != PSCI_NOT_SUPPORTED) {
+		if (state == 1 && plat->core_mpidrs) {
+			print("core %x is off after return (PSCI AFFINITY_INFO)\n", cpu_mpidr[i]);
+		} else if (state != 1 && (plat->core_mpidrs || state != PSCI_NOT_SUPPORTED)) {
 			print("THE KERNEL LEFT CORE %x RUNNING (the firmware says %d): restart before running another\n", cpu_mpidr[i],
 			    (uint64_t)state);
 			cores_left_on = 1;

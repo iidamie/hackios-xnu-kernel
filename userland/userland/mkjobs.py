@@ -266,6 +266,8 @@ src = f'{src_root}/System/Library/LaunchDaemons'
 # Safari's daemons are in the App cryptex) -- is looked for where fetch.sh unpacked that cryptex, beside
 # the root filesystem; the images have it at the same place (build.sh).
 CRYPTEXES = {'/System/Cryptexes/OS/': 'cryptex', '/System/Cryptexes/App/': 'cryptex-app'}
+if os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(src_root)), 'cryptex/os')):
+    CRYPTEXES = {'/System/Cryptexes/OS/': 'cryptex/os', '/System/Cryptexes/App/': 'cryptex/app'}
 
 
 def volume_paths(listing, _cache={}):

@@ -15,6 +15,7 @@ struct platform {
 	int uefi_charger;                /* the firmware has Qualcomm's charger protocols: the battery is read through them */
 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
+	const uint32_t *core_mpidrs;      /* explicit affinities, in core order, when core_shift is insufficient */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
@@ -39,3 +40,23 @@ struct platform {
  * (bsd/dev/board/board.c).
  */
 #include "platforms.h"
+
+static uint64_t
+platform_core_mpidr(const struct platform *platform, int core)
+{
+	return platform->core_mpidrs ? platform->core_mpidrs[core] : (uint64_t)core << platform->core_shift;
+}
+
+static int
+platform_core_index(const struct platform *platform, uint64_t mpidr)
+{
+	if (!platform->core_mpidrs) {
+		return (int)(mpidr >> platform->core_shift);
+	}
+	for (int core = 0; core < platform->cores; core++) {
+		if (platform->core_mpidrs[core] == mpidr) {
+			return core;
+		}
+	}
+	return -1;
+}

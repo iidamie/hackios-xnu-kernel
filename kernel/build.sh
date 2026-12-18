@@ -71,20 +71,31 @@ update "$XNU_SRC/bsd/dev/board/board_table.h" < "$XNUDEPS/boards/board_table.h"
 # ... and the kernel's configuration, of KCONFIG_FRAGMENTS (build.config.arm64): which drivers are started
 update "$XNU_SRC/bsd/dev/board/kconfig.h" < "$XNUDEPS/boards/kconfig.h"
 
+# The Ace 6 probe may use private firmware input. Stage it after assembly,
+# in an ignored build file, and replace it with a stub on ordinary builds.
+GMU_PROBE="$XNU_SRC/bsd/dev/board/ace6_gmu_probe_generated.inc"
+if [ -n "${ACE6_GMU_PROBE_INCLUDE:-}" ]; then
+	update "$GMU_PROBE" < "$ACE6_GMU_PROBE_INCLUDE"
+else
+	printf '%s\n' '#define ACE6_GMU_PROBE_HAS_FIRMWARE 0' | update "$GMU_PROBE"
+fi
+
 # --- 2. the dependency directory --------------------------------------------------------------
 # Apple's open sources and the host tools (mig, tcsh, unifdef): a darwin-renoir checkout has them
 # fetched and built already; without one they are fetched and built once, beside the tree
 RD=$DARWIN_RENOIR/xnu-deps
-if [ ! -x "$RD/host/bin/migcom" ] || [ ! -x "$RD/host/bin/tcsh" ] || [ ! -d "$RD/libdispatch" ]; then
+if [ -n "${XNU_DISPATCH_COMMIT:-}" ] || [ -n "${XNU_PTHREAD_COMMIT:-}" ] ||
+   [ -n "${XNU_AVAILABILITY_COMMIT:-}" ] || [ ! -x "$RD/host/bin/migcom" ] ||
+   [ ! -x "$RD/host/bin/tcsh" ] || [ ! -d "$RD/libdispatch" ]; then
 	RD=$XNUDEPS/stage1
 	"$BD/stage1.sh" "$RD"
 fi
 # The Mach-O tools: Xcode's on macOS (TOOLCHAIN=apple), theos' cctools (TOOLCHAIN=cctools), or LLVM's beside
 # the clang the kernel is compiled with (TOOLCHAIN=llvm: ld64.lld and its fellows in XNU_CLANG_DIR). Linux
 # defaults to theos when present, else LLVM. DARWIN_SDK selects the SDK.
-CCTOOLS=$THEOS/toolchain/linux/iphone/bin
+CCTOOLS=${CCTOOLS:-$THEOS/toolchain/linux/iphone/bin}
 if [ "$HOST_OS" != Darwin ]; then
-	DARWIN_SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}
+	DARWIN_SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS${XNU_SDK_VERSION}.sdk}
 fi
 if [ -z "${TOOLCHAIN:-}" ]; then
 	if [ -x "$CCTOOLS/ld" ]; then
@@ -93,7 +104,7 @@ if [ -z "${TOOLCHAIN:-}" ]; then
 		TOOLCHAIN=llvm
 	fi
 fi
-[ -d "$DARWIN_SDK/usr/include" ] || die "no iPhoneOS16.5.sdk at $DARWIN_SDK (theos' sdks/, or DARWIN_SDK=DIR)"
+[ -d "$DARWIN_SDK/usr/include" ] || die "no iPhoneOS SDK headers at $DARWIN_SDK (set DARWIN_SDK=DIR)"
 mkdir -p "$XNUDEPS/host/bin" "$XNUDEPS/build/firehose" "$XNUDEPS/build/pthread" "$XNUDEPS/sdk/Platforms/iPhoneOS.platform"
 cd "$XNUDEPS"
 for d in AvailabilityVersions libdispatch libpthread; do link "$RD/$d" "$d"; done

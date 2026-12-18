@@ -212,6 +212,29 @@ config ADRENO_A6XX
 	  The GPU's clocks, GMU, zap shader and rings, and the service Darwin's Metal stand-in draws through
 	  (board/adreno.c, the board's "gpu-a660", gpu=1).
 
+config ACE6_GPU_INPUTS
+	bool "Ace 6 Adreno 830 board input probe"
+	default y
+	help
+	  Read the firmware CMD DB and the accessible SMEM socinfo ranges
+	  on Ace 6 when booted with ace6_gpu_inputs=1. Use ace6_gpu_survey=1
+	  to sample RPMh, GCC and the clock-gated GPUCC configuration.
+	  Use ace6_gpu_clock=1 to acquire and release the GPU GPLL0 votes.
+	  Use ace6_gpu_rails=1 to test the MX/CX RPMh requests, held until reset.
+
+config ACE6_USB_PROBE
+	bool "Ace 6 USB controller handoff probe"
+	default y
+	help
+	  Read the inherited GCC, PHY, DWC3 and SMMU state on Ace 6
+	  when booted with ace6_usb_probe=1.
+
+config ACE6_USB_RUNTIME
+	bool "Ace 6 DWC3 USB2 RAM diagnostics"
+	help
+	  Enable the USB2 diagnostic worker with ace6_usb=1 and a verified
+	  Ace 6 RAM loader handoff. The Ace 6 build supplies the DWC3 sources.
+
 config WIFI_WCN6750
 	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP"
 	default y

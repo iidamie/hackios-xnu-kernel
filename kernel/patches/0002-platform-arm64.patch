@@ -405,6 +405,13 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
+@@ -15270,4 +15285,6 @@
+ 
+ 	return KERN_SUCCESS;
+ }
+ #endif /* DEVELOPMENT || DEBUG */
++
++#include "ace6_zap_window.inc"
 diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 --- a/osfmk/arm/pmap/pmap.h
 +++ b/osfmk/arm/pmap/pmap.h
@@ -1574,6 +1581,29 @@ diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
  
  #define SCTLR_PAC_KEYS_ENABLED    (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
  #endif /* defined(HAS_APPLE_PAC) */
+@@ -1136,17 +1162,22 @@
+ #if HAS_ARM_INDEPENDENT_TNSZ
++#if defined(ARM_LARGE_MEMORY) && defined(ARM64_BOARD_CONFIG_BCM2837)
++/* Ace 6 uses a 42-bit kernel VA while retaining its 38-bit user VA. */
++#define T1SZ_BOOT 22ULL
++#else
+ #ifdef __ARM_16K_PG__
+ #if __ARM64_PMAP_KERN_SUBPAGE_L1__
+ #define T1SZ_BOOT 25ULL
+ #else /* !__ARM64_PMAP_KERN_SUBPAGE_L1__ */
+ #define T1SZ_BOOT 17ULL
+ #endif /* !__ARM64_PMAP_KERN_SUBPAGE_L1__ */
+ #else /* __ARM_16K_PG__ */
+ #if __ARM64_PMAP_KERN_SUBPAGE_L1__
+ #define T1SZ_BOOT 26ULL
+ #else /* __ARM64_PMAP_KERN_SUBPAGE_L1__ */
+ #define T1SZ_BOOT 25ULL
+ #endif /*__ARM64_PMAP_KERN_SUBPAGE_L1__*/
+ #endif /* __ARM_16K_PG__ */
++#endif /* Ace 6 large-memory profile */
+ #else /* HAS_ARM_INDEPENDENT_TNSZ */
+ #define T1SZ_BOOT T0SZ_BOOT
+ #endif /* HAS_ARM_INDEPENDENT_TNSZ */
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
@@ -2393,3 +2423,36 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
  #define BOOT_LINE_LENGTH 1024
  
  /*
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -265,6 +265,11 @@
+ 	}
+ }
+ 
++/* Older Apple Clang headers use the type discriminator for kernel calls. */
++#ifndef ptrauth_function_pointer_type_discriminator
++#define ptrauth_function_pointer_type_discriminator(type) ptrauth_type_discriminator(type)
++#endif
++
+ static unsigned int
+ cpu_broadcast_xcall_internal(unsigned int signal,
+     uint32_t *synch,
+@@ -301,7 +306,7 @@
+ 		}
+ 
+ 		if ((target_cpu_datap == NULL) ||
+-		    KERN_SUCCESS != cpu_signal(target_cpu_datap, signal, ptrauth_nop_cast(void*, ptrauth_auth_and_resign(func, ptrauth_key_function_pointer, ptrauth_type_discriminator(broadcastFunc), ptrauth_key_function_pointer, target_cpu_datap)), parm)) {
++		    KERN_SUCCESS != cpu_signal(target_cpu_datap, signal, ptrauth_nop_cast(void*, ptrauth_auth_and_resign(func, ptrauth_key_function_pointer, ptrauth_function_pointer_type_discriminator(broadcastFunc), ptrauth_key_function_pointer, target_cpu_datap)), parm)) {
+ 			failsig++;
+ 		}
+ 	}
+@@ -394,7 +399,7 @@
+ 		panic("cpu_xcall_internal: cpu %d not initialized", cpu_number);
+ 	}
+ 
+-	return cpu_signal(target_cpu_datap, signal, ptrauth_nop_cast(void*, ptrauth_auth_and_resign(func, ptrauth_key_function_pointer, ptrauth_type_discriminator(broadcastFunc), ptrauth_key_function_pointer, target_cpu_datap)), param);
++	return cpu_signal(target_cpu_datap, signal, ptrauth_nop_cast(void*, ptrauth_auth_and_resign(func, ptrauth_key_function_pointer, ptrauth_function_pointer_type_discriminator(broadcastFunc), ptrauth_key_function_pointer, target_cpu_datap)), param);
+ }
+ 
+ kern_return_t

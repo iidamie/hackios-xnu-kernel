@@ -87,9 +87,8 @@ pac_enable(void)
  * loader runs under the firmware's TCR, whose T1SZ and TBI differ from the kernel's, so a pointer
  * signed here would not authenticate once the kernel installs its own TCR -- the first such
  * authentication faults (FPAC) before the kernel prints a line.  Match the kernel's TTBR1 fields
- * before signing.  The values here are not guesses: they are read straight out of the TCR_EL1 that
- * the kernel's common_start loads (disassembled from this build's mach.*: movk-assembled
- * 0x0008_0022_a51a_251a), so T1SZ=26, TBI1=0, TBID1=0.
+ * before signing.  In common_start the standard kernel loads 0x0008_0022_a51a_251a
+ * and the Ace 6 large-memory kernel loads 0x0008_0022_a516_251a (T1SZ=22).
  *
  * TBI1/TBID1 fix the placement of the PAC field in a TTBR1 (kernel) pointer.  With TBI1=1 the top
  * byte is ignored and the IA PAC sits only in [54:T1SZ]; with TBI1=0 the top byte is part of the
@@ -112,7 +111,7 @@ pac_match_kernel_tcr(void)
 	__asm__ volatile("mrs %0, TCR_EL1" : "=r"(tcr));
 	was = tcr;
 	tcr &= ~(0x3FULL << 16);     /* T1SZ */
-	tcr |= (26ULL << 16);        /* T1SZ_BOOT */
+	tcr |= (KERNEL_T1SZ_BOOT << 16);
 	tcr &= ~(1ULL << 38);        /* TBI1=0:  kernel does not define CONFIG_KERNEL_TBI */
 	tcr &= ~(1ULL << 52);        /* TBID1=0: std-PAC kernel (TBID1 is HAS_APPLE_PAC only) */
 	__asm__ volatile("msr TCR_EL1, %0\n\tisb" : : "r"(tcr));
@@ -394,7 +393,7 @@ kernel_pac_setup(const uint8_t *file, uint32_t file_size, const struct mach_head
 	 * pacia/autia on this CPU.  xpaci-strip is also shown to see the PAC field width.
 	 */
 	{
-		uint64_t v = 0xfffffff007004000ULL;     /* a canonical kernel code VA (TTBR1 high half) */
+		uint64_t v = imgbase;
 		uint64_t mod = 0x2abe;
 		uint64_t s = v, stripped = 0, a;
 		__asm__ volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(s) : "r"(mod));

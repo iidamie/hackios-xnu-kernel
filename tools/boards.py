@@ -89,7 +89,8 @@ SOC_SCHEMA = {
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
                  'gic_redist_size': (U64, False), 'gic_redist_stride': (U64, False), 'uart': (U64, False),
                  'ufs': (U64, False),
-                 'cores': (int, True), 'core_shift': (int, True), 'small_cores': (int, False),
+                 'cores': (int, True), 'core_shift': (int, True), 'core_mpidrs': ([int], False),
+                 'small_cores': (int, False),
                  'psci': (('smc', 'hvc'), True), 'timeout_scale': (int, False)},
     'clocks': {'gcc': (int, True), 'gcc_disp_ahb_cbcr': (int, False), 'dispcc': (int, False),
                'dispcc_mdss_gdscr': (int, False), 'dispcc_mdss_ahb_cbcr': (int, False),
@@ -882,6 +883,11 @@ def load(problems=None):
         if isinstance(cores, int) and not 1 <= cores <= 8:
             # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and HAKIOS's boards have eight)
             problems.add(rel, f'soc.dtsi [platform]: cores is {cores}: one to eight')
+        mpidrs = soc.get('platform', {}).get('core_mpidrs')
+        if isinstance(mpidrs, list) and (len(mpidrs) != cores
+                                        or any(type(mpidr) is not int or not 0 <= mpidr <= 0xffffff for mpidr in mpidrs)
+                                        or len(set(mpidrs)) != len(mpidrs)):
+            problems.add(rel, 'soc.dtsi [platform]: core-mpidrs needs one unique 24-bit affinity per core')
         groups = soc.get('cpufreq', {}).get('domain_cores', [])
         if groups and (not 1 <= len(groups) <= 4 or any(not 1 <= n <= 255 for n in groups)):
             problems.add(rel, 'soc.dtsi [cpufreq]: domain_cores is one to four groups of at least one core')
@@ -1268,6 +1274,9 @@ def platforms_text(socs, boards):
         for key in ('gic_redist_size', 'gic_redist_stride', 'uart', 'ufs'):
             if key in platform:
                 fields.append(f'.{key} = {platform[key]:#010x}')
+        if 'core_mpidrs' in platform:
+            mpidrs = ', '.join(f'{mpidr:#x}' for mpidr in platform['core_mpidrs'])
+            fields.append(f'.core_mpidrs = (const uint32_t[]){{ {mpidrs} }}')
         fields += [f'.psci_hvc = {int(platform["psci"] == "hvc")}',
                    f'.log_other_cpu = {int(loader.get("log_other_cpu", False))}',
                    f'.uefi_charger = {int(loader.get("uefi_charger", False))}',

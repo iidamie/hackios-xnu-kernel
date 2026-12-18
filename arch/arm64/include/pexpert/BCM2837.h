@@ -39,6 +39,14 @@
 #define __ARM64_PMAP_SUBPAGE_L1__ 1
 
 /*
+ * Ace 6's expanded RAM profile uses XNU's large physical aperture. Keep the
+ * smaller user VA, while giving the kernel its own 42-bit translation range.
+ */
+#if defined(ARM_LARGE_MEMORY)
+#define HAS_ARM_INDEPENDENT_TNSZ  1
+#endif
+
+/*
  * Pointer authentication.  These cores are standard ARMv8.3+/ARMv9 ones, not Apple silicon: the
  * signing instructions are the architectural ones and the key registers (APIAKey_EL1 and the rest)
  * are shared by EL0 and EL1, so the kernel has to program them and switch them at the EL0 boundary

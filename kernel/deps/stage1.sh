@@ -41,6 +41,15 @@ fetch() {
 	git -C "$D/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
 }
 
+fetch_libraries() {
+	fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
+		"${XNU_AVAILABILITY_COMMIT:-5d9baee345b3bc72b26c71adc65f94f2d5e9ced2}"
+	fetch libdispatch https://github.com/apple-oss-distributions/libdispatch.git \
+		"${XNU_DISPATCH_COMMIT:-a641558f447659d90ad002ef0ee6f0212273fbfc}"
+	fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
+		"${XNU_PTHREAD_COMMIT:-a6c70ca0e544347a0377babf748f831577ec24f9}"
+}
+
 stage1_darwin() {
 	local sdk tool path name
 	for tool in git curl tar xz make cc clang flex bison m4 perl xcrun; do
@@ -49,12 +58,7 @@ stage1_darwin() {
 	sdk=$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path) || die "no iPhoneOS SDK in Xcode (xcode-select -p?)"
 	[ -d "$sdk/usr/include" ] || die "no iPhoneOS SDK headers in $sdk"
 
-	fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
-		5d9baee345b3bc72b26c71adc65f94f2d5e9ced2        # AvailabilityVersions-115.4
-	fetch libdispatch https://github.com/apple-oss-distributions/libdispatch.git \
-		a641558f447659d90ad002ef0ee6f0212273fbfc        # libdispatch-1415.100.11
-	fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
-		a6c70ca0e544347a0377babf748f831577ec24f9        # libpthread-514.100.2
+	fetch_libraries
 	mkdir -p "$D/host/bin"
 	for tool in mig migcom unifdef; do
 		path=$(/usr/bin/xcrun --sdk iphoneos --find "$tool") || die "Xcode does not provide $tool"
@@ -81,12 +85,7 @@ if [ "$(uname -s)" = Darwin ]; then
 	exit 0
 fi
 
-fetch AvailabilityVersions https://github.com/apple-oss-distributions/AvailabilityVersions.git \
-	5d9baee345b3bc72b26c71adc65f94f2d5e9ced2        # AvailabilityVersions-115.4
-fetch libdispatch https://github.com/apple-oss-distributions/libdispatch.git \
-	a641558f447659d90ad002ef0ee6f0212273fbfc        # libdispatch-1415.100.11
-fetch libpthread https://github.com/apple-oss-distributions/libpthread.git \
-	a6c70ca0e544347a0377babf748f831577ec24f9        # libpthread-514.100.2
+fetch_libraries
 fetch mm_bootstrap_cmds https://github.com/markmentovai/bootstrap_cmds \
 	f337e600741638896fb6056ce87c6479f74b89a3        # cross_platform/bootstrap_cmds-138
 fetch tcsh https://github.com/tcsh-org/tcsh.git b7db07931546178c4cb2542b5fc850c483628ed5
