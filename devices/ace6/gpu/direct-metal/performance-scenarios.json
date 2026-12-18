@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "initial_setup_gestures": 1,
+  "initial_setup_starts": [[0.5, 0.98]],
+  "start_tolerance": 0.08,
+  "scenes": [
+    {
+      "name": "desktop",
+      "labels": ["left", "right", "left", "right", "left", "right"],
+      "setup_gestures": 0,
+      "setup_starts": [],
+      "starts": [[0.85, 0.55], [0.15, 0.55], [0.85, 0.55], [0.15, 0.55], [0.85, 0.55], [0.15, 0.55]]
+    },
+    {
+      "name": "app-library",
+      "setup_gestures": 2,
+      "setup_starts": [[0.85, 0.55], [0.85, 0.55]],
+      "labels": ["up", "down", "up", "down", "up", "down"],
+      "starts": [[0.5, 0.78], [0.5, 0.35], [0.5, 0.78], [0.5, 0.35], [0.5, 0.78], [0.5, 0.35]]
+    },
+    {
+      "name": "notification-center",
+      "setup_gestures": 1,
+      "setup_starts": [[0.5, 0.98]],
+      "labels": ["pull", "close", "pull", "close", "pull", "close", "pull", "close"],
+      "starts": [[0.3, 0.01], [0.5, 0.98], [0.3, 0.01], [0.5, 0.98], [0.3, 0.01], [0.5, 0.98], [0.3, 0.01], [0.5, 0.98]]
+    },
+    {
+      "name": "control-center",
+      "setup_gestures": 0,
+      "setup_starts": [],
+      "labels": ["pull", "close", "pull", "close", "pull", "close", "pull", "close"],
+      "starts": [[0.9, 0.01], [0.5, 0.98], [0.9, 0.01], [0.5, 0.98], [0.9, 0.01], [0.5, 0.98], [0.9, 0.01], [0.5, 0.98]]
+    }
+  ]
+}

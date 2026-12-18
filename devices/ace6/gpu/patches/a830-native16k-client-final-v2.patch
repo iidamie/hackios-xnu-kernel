@@ -1,0 +1,197 @@
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -42,7 +42,7 @@
+ struct PoolExtent {uint32_t page,pages;};
+ struct Pool {
+     IOBufferMemoryDescriptor *descriptor=nullptr;
+-    unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0;
++    unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0,native_page=4096;
+     PoolExtent free[PoolExtentCapacity];unsigned count=0,live=0;
+     bool write_combined=false;
+ } pool;
+@@ -101,6 +101,11 @@
+ }
+ }
+ size_t NativeAdrenoMemory::poolBytes() {return pool.bytes;}
++size_t NativeAdrenoMemory::poolAllocationBytes(size_t logical) {
++    size_t bytes=0;
++    return NativeAdrenoBackingBytes(logical,pool.native_page,&bytes)?bytes:0;
++}
++
+ size_t NativeAdrenoMemory::poolFreeBytes() {return pool.descriptor && pool.bytes>pool.used?pool.bytes-pool.used:0;}
+ uint64_t NativeAdrenoMemory::poolPhysical() {return pool.descriptor?pool.physical:0;}
+ /* Imports alive (importTask and importDevice objects not yet released), for the MEM row. */
+@@ -154,7 +159,7 @@
+         (void)descriptor->complete();descriptor->release();return kIOReturnUnsupported;
+     }
+     pool.descriptor=descriptor;pool.virt=virt;pool.physical=first;pool.bytes=bytes;pool.used=pool.peak=0;
+-    pool.free[0]={0,uint32_t(bytes>>12)};pool.count=1;pool.live=0;
++    pool.native_page=native_page;pool.free[0]={0,uint32_t(bytes>>12)};pool.count=1;pool.live=0;
+     poolShape();
+     native_adreno_pool_stats[0]=(uint32_t)(bytes>>20);
+     return kIOReturnSuccess;
+@@ -183,21 +188,34 @@
+ }
+ /* A BO from the pool: kIOReturnNoResources when the pool cannot take it (none, too small, no room: counted as fell back when the pool
+  * could have held it), else what the pooled allocation returned. The pool's free list and figures: under the Memory lock. */
++/* A CPU view maps whole native pages. Never lend two BOs parts of the same
++ * native page, even though the wire ABI and GPU leaves remain 4 KiB. */
+ IOReturn NativeAdrenoMemory::takePooled(size_t bytes,uint64_t limit)
+ {
+-    if(!pool.descriptor || bytes>pool.bytes)return kIOReturnNoResources;
++    size_t backing=0;
++    if(!pool.descriptor || !NativeAdrenoBackingBytes(bytes,pool.native_page,&backing) ||
++        backing>pool.bytes)return kIOReturnNoResources;
+     size_t offset=0;
+-    if(poolTake(bytes,&offset)) {
++    if(poolTake(backing,&offset)) {
+         const uint64_t physical=pool.physical+offset;
+-        if(physical>=limit || bytes>limit-physical) {poolGive(offset,bytes);}
+-        else {
+-            spans_=IONewData(NativeAdrenoPhysicalSpan,1);
+-            if(!spans_) {poolGive(offset,bytes);return kIOReturnNoMemory;}
+-            span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
+-            mapping_=pool.virt+offset;bytes_=bytes;pooled_=true;pool_offset_=offset;prepared_=true;unzeroed_=true;
+-            native_adreno_pool_stats[1]=native_adreno_pool_stats[1]+1;
+-            return kIOReturnSuccess;
+-        }
++        if((offset&(pool.native_page-1)) || physical>=limit || backing>limit-physical) {
++            poolGive(offset,backing);return kIOReturnNoResources;
++        }
++        spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++        if(!spans_) {poolGive(offset,backing);return kIOReturnNoMemory;}
++        if(pool.native_page>4096) {
++            cpu_spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++            if(!cpu_spans_) {
++                IODeleteData(spans_,NativeAdrenoPhysicalSpan,1);
++                poolGive(offset,backing);return kIOReturnNoMemory;
++            }
++            cpu_span_count_=cpu_span_capacity_=1;cpu_spans_[0]={0,physical,backing};
++        }
++        span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
++        mapping_=pool.virt+offset;bytes_=bytes;backing_bytes_=backing;
++        pooled_=true;pool_offset_=offset;prepared_=true;unzeroed_=true;
++        native_adreno_pool_stats[1]=native_adreno_pool_stats[1]+1;
++        return kIOReturnSuccess;
+     }
+     native_adreno_pool_stats[2]=native_adreno_pool_stats[2]+1;
+     return kIOReturnNoResources;
+@@ -205,11 +223,11 @@
+ IOReturn NativeAdrenoMemory::finishPooled()
+ {
+     if(!unzeroed_)return kIOReturnSuccess;
+-    bzero(mapping_,bytes_);
++    bzero(mapping_,backingBytes());
+     /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them. */
+     if(pool.write_combined)__asm__ volatile("dsb sy":::"memory");
+     else {
+-        const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoClean);
++        const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,backingBytes(),NativeAdrenoClean);
+         if(status)return status;
+     }
+     unzeroed_=false;
+@@ -433,7 +451,7 @@
+         descriptor_->release();descriptor_=nullptr;
+         native_adreno_trace_stage=34;
+     }
+-    if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;}
++    if(pooled_) {poolGive(pool_offset_,backingBytes());pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;}
+     if(cpu_spans_)IODeleteData(cpu_spans_,NativeAdrenoPhysicalSpan,cpu_span_capacity_);
+     cpu_spans_=nullptr;cpu_span_count_=cpu_span_capacity_=backing_bytes_=0;
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -123,6 +123,7 @@
+     /* Pool bytes not handed out (0 without a pool). Read under the Memory lock by an allocation that must leave part of the pool to the
+      * render server (NativeAdrenoUserClient::setReserve). */
+     static size_t poolFreeBytes();
++    static size_t poolAllocationBytes(size_t logical);
+     /* The pool's first physical byte (0 without a pool): its pages belong to pooled BOs alone. */
+     static uint64_t poolPhysical();
+     /* The status page's MEM row (ARCHITECTURE 8.4): pool MiB, pool MiB in use, live imports (task and device). */
+@@ -175,6 +176,10 @@
+     size_t backingBytes() const {return backing_bytes_?backing_bytes_:bytes_;}
+     size_t spanCount() const {return span_count_;}
+     const NativeAdrenoPhysicalSpan *spans() const {return spans_;}
++    /* CPU mapping descriptors cover whole native pages; GPU spans keep 4 KiB granularity. */
++    size_t cpuSpanCount() const {return cpu_span_count_?cpu_span_count_:span_count_;}
++    const NativeAdrenoPhysicalSpan *cpuSpans() const {return cpu_spans_?cpu_spans_:spans_;}
++    size_t cpuViewBytes() const {return backingBytes();}
+     void *mapping() const {return mapping_;}
+     /* Borrowed descriptor, never release independently or expose table pools
+      * through clientMemoryForType. Sharing requires a separate owner/task ABI. */
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -325,7 +325,9 @@
+          * (setReserve: every one but the render server) leaves keep_pool_ bytes of the pool free (read under the same lock, which every
+          * pool allocation and release holds). */
+         NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
+-        if(!keep_pool_ || NativeAdrenoMemory::poolFreeBytes()>=keep_pool_+(size_t)request->bytes) {
++        const size_t free_pool=NativeAdrenoMemory::poolFreeBytes();
++        const size_t needed=NativeAdrenoMemory::poolAllocationBytes((size_t)request->bytes);
++        if(needed && keep_pool_<=free_pool && needed<=free_pool-keep_pool_) {
+             status=entry->memory.allocatePooled((size_t)request->bytes,output_bits_);
+             if(!status && !zero_outside)status=zeroPooled(*entry,clock);
+         }
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -27,6 +27,7 @@
+ #include <kern/task.h>
+ #include "NativeAdrenoUserClient.h"
+ #include "NativeAdrenoPublish.h"
++#include "NativeAdrenoCpuView.h"
+ #include "NativeAdrenoMeter.h"
+ #include "Adreno830Status.h"
+ #include "A830Fence.h"
+@@ -665,13 +666,15 @@
+          * come scattered, one span per page: the descriptor takes them all, as many as the GPU's own table accepts. The descriptor
+          * does not retain the pages: the client must unmap before BoCpuUnmap/BoFree (dropViews forces it). */
+         enum {MaxSpans=65536};
+-        const size_t count=backing->spanCount();
+-        if(!count || count>MaxSpans)status=kIOReturnNoResources;
+-        else {
++        const NativeAdrenoPhysicalSpan *cpu_spans=nullptr;
++        size_t count=0,cpu_bytes=0;
++        status=Ace6NativeAdrenoCpuView(backing,&cpu_spans,&count,&cpu_bytes)?kIOReturnNotReady:kIOReturnSuccess;
++        if(!status && (!count || count>MaxSpans))status=kIOReturnNoResources;
++        if(!status) {
+             IOAddressRange *ranges=IONewData(IOAddressRange,count);
+             if(!ranges)status=kIOReturnNoMemory;
+             else {
+-                for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
++                for(size_t i=0;i<count;++i)ranges[i]={cpu_spans[i].physical,cpu_spans[i].bytes};
+                 IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)count,
+                     static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64),nullptr);
+                 IODeleteData(ranges,IOAddressRange,count);
+--- /dev/null
++++ b/NativeAdrenoCpuView.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef ACE6_NATIVE_ADRENO_CPU_VIEW_H
++#define ACE6_NATIVE_ADRENO_CPU_VIEW_H
++#include "NativeAdrenoMemory.h"
++/* Build a CPU mapping view over every native page owned by a BO.
++ * GPU spans intentionally keep the ABI's 4 KiB granularity. */
++static inline int Ace6NativeAdrenoCpuView(const NativeAdrenoMemory *memory,
++ const NativeAdrenoPhysicalSpan **spans,size_t *count,size_t *bytes)
++{
++ if(spans)*spans=nullptr;
++ if(count)*count=0;
++ if(bytes)*bytes=0;
++ if(!memory||!spans||!count||!bytes||!memory->backed()||!memory->mapping()||
++  memory->quarantined()||memory->imported()||memory->scanout()||
++  !memory->bytes()||(memory->bytes()&4095))return -1;
++ const size_t n=memory->cpuSpanCount(),total=memory->cpuViewBytes();
++ const auto *p=memory->cpuSpans();
++ if(!n||!p||!total||(total&16383))return -1;
++ size_t covered=0;
++ for(size_t i=0;i<n;++i){
++  if(p[i].offset!=covered||!p[i].bytes||(p[i].physical&16383)||
++   (p[i].bytes&16383)||p[i].physical>UINT64_MAX-p[i].bytes||
++   covered>total||p[i].bytes>total-covered)return -1;
++  covered+=p[i].bytes;
++ }
++ if(covered!=total||memory->bytes()>total)return -1;
++ *spans=p;*count=n;*bytes=total;return 0;
++}
++#endif

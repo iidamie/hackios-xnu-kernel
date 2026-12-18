@@ -1,0 +1,8 @@
+{
+  "output": "drivers/input/hakios.ace6_buttons.c",
+  "output_sha256": "be12a6ea796c31002023c9c657b8e4ee63b764680a886cbb0b5de7565dd14b0c",
+  "inputs": {
+    "input/Ace6Buttons.h": "a8efe7d1aa12b6502c2634fa81efa653be2111dd8842074088d04ba7ec721a61",
+    "input/XnuButtons.inc": "988ecf56b970f574bfb5f2f511f919729509d5817de0d5a1eb5c11c437a89156"
+  }
+}

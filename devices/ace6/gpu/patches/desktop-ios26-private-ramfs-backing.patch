@@ -1,0 +1,35 @@
+--- a/bsd/miscfs/ramfs/ramfs.c
++++ b/bsd/miscfs/ramfs/ramfs.c
+@@ -250,12 +250,7 @@
+  * (hakios_prof: ufs_request, ccsha256, libdeflate the most of its kernel samples), the opening animation standing
+- * still for 210-320 ms (26.11). So the pages are pageable kernel memory now, as imageboot's RAM disks are: slabs of
+- * RAMFS_SLAB_PAGES pages (kmem_alloc KMA_PAGEABLE), each page of a slab given out on its own, a slab given back to
+- * the VM whole once none of its pages is in use. Cold pages go to the compressor like any process's. (A page given
+- * back stays in its slab till it is given out again, zeroed then: the VM's REUSABLE hint is refused on kernel_map --
+- * vm_map.c's "map->pmap != kernel_pmap" -- and a cold one costs the compressor what it holds, nothing for zeros.)
+- *
+- * A page of a slab can be compressed, so touching it can fault, and the fault can wait for memory: the mount lock
+- * may be held across that (it is not a spin lock), but the pageout daemon must never wait for the mount lock in
+- * turn -- ramfs_pageout only tries it (hakios_vm_privileged), and the page stays dirty for another round.
++ * still for 210-320 ms (26.11). Common moved the slabs to pageable memory to reclaim these cold pages.
++ * The Ace 6 experiment wires slabs in private kernel memory to leave shared address space for GPU mappings.
++ * Pages are handed out individually and zeroed on reuse. An empty slab is returned to the VM whole.
++ * The pageout daemon tries the mount lock and leaves the page dirty if the lock is held.
+  *
+  * wait=false: never wait for memory (the page-out path): a page never used of a slab (zero, untouched) or a slab
+@@ -344,9 +339,13 @@
+ 	if (page == NULL) {
+-		/* a slab more: its memory is the VM's to give when touched, zero */
++		/*
++		 * Wired private backing holds the file data. The vnode pager copies
++		 * it into UPL pages for task mappings.
++		 */
+ 		slab = wait ? kalloc_type(struct ramfs_slab, Z_WAITOK | Z_ZERO | Z_NOFAIL) : kalloc_type(struct ramfs_slab, Z_NOWAIT | Z_ZERO);
+ 		if (slab == NULL || kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE,
+-		    KMA_PAGEABLE | KMA_DATA_SHARED | (wait ? KMA_NONE : KMA_NOPAGEWAIT), VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
++		    KMA_KOBJECT | KMA_DATA | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT),
++		    VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
+ 			if (slab != NULL) {
+ 				kfree_type(struct ramfs_slab, slab);
+ 			}
+ 			return NULL;

@@ -1,0 +1,155 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1,4 +1,19 @@
+ #include "tu_frame_diagnostic.h"
++
++/* NativeAdreno v2 has a base wire profile and later optional extensions.
++ * Missing selectors are refused, never emulated or silently acknowledged.
++ * The base profile reports owned/imported coherence in DeviceInfo. The later
++ * profile has a separate ParamsOwnedCoherent flag; do not alias the two fields.
++ */
++#ifndef TU_DARWIN_ABI_HAS_PRIORITY
++#define TU_DARWIN_ABI_HAS_PRIORITY 1
++#endif
++#ifndef TU_DARWIN_ABI_HAS_NOTES
++#define TU_DARWIN_ABI_HAS_NOTES 1
++#endif
++#ifndef TU_DARWIN_ABI_HAS_OWNED_COHERENT
++#define TU_DARWIN_ABI_HAS_OWNED_COHERENT 1
++#endif
+ /*
+  * Native Darwin kernel backend for Turnip: talks to the NativeAdreno IOKit user client (NativeAdrenoABI.h, version 1).
+  * Modelled on tu_knl_kgsl.cc (no libdrm) and tu_knl_drm_msm.cc (the client chooses GPU addresses).
+@@ -137,8 +152,10 @@
+ }
+ 
+ /* The priority the driver was last given for this process (NativeAdrenoMethodSetPriority). */
++#if TU_DARWIN_ABI_HAS_PRIORITY
+ static NativeAdrenoAbiPriority dw_priority;
+ static bool dw_priority_known;
++#endif
+ 
+ static kern_return_t
+ dw_call(uint32_t method, const void *in, size_t in_size, void *out,
+@@ -220,6 +237,7 @@
+    dw.last_fence = 0;
+ 
+    /* Normal until Metal queues publish their current requests. An explicit environment override is also accepted. */
++#if TU_DARWIN_ABI_HAS_PRIORITY
+    {
+       const char *want = getenv("METAL2VULKAN_QUEUE_PRIORITY");
+       NativeAdrenoAbiPriority priority = {.foreground = 1, .background = 3};
+@@ -234,6 +252,7 @@
+       dw_priority_known = true;
+       (void)dw_call(NativeAdrenoMethodSetPriority, &priority, sizeof(priority), NULL, 0);
+    }
++#endif
+    return VK_SUCCESS;
+ }
+ 
+@@ -245,6 +264,7 @@
+ extern "C" __attribute__((visibility("default"))) bool
+ tu_darwin_set_priority(uint32_t foreground, uint32_t background)
+ {
++#if TU_DARWIN_ABI_HAS_PRIORITY
+    if ((foreground != UINT32_MAX && (foreground > 5 || foreground == 3)) ||
+        (background != UINT32_MAX && background > 5))
+       return false;
+@@ -261,6 +281,10 @@
+    }
+    pthread_mutex_unlock(&dw.lock);
+    return accepted;
++#else
++   (void)foreground; (void)background;
++   return false;
++#endif
+ }
+ 
+ /* A note for the kernel's log (NativeAdrenoMethodNote), from the host frontend: kind 1 a render pass, 2 a pipeline made or refused. The
+@@ -270,6 +294,7 @@
+ extern "C" __attribute__((visibility("default"))) bool
+ tu_darwin_note(uint32_t kind, const uint32_t *words, uint32_t count)
+ {
++#if TU_DARWIN_ABI_HAS_NOTES
+    if (!dw.open || count > NativeAdrenoNoteWords)
+       return false;
+    NativeAdrenoAbiNote note = {};
+@@ -277,6 +302,10 @@
+    note.count = count;
+    memcpy(note.words, words, count * sizeof(uint32_t));
+    return dw_call(NativeAdrenoMethodNote, &note, sizeof(note), NULL, 0) == KERN_SUCCESS;
++#else
++   (void)kind; (void)words; (void)count;
++   return false;
++#endif
+ }
+ 
+ extern "C" __attribute__((visibility("default"))) const char *tu_darwin_frame_build_id(void);
+@@ -1016,6 +1045,23 @@
+    return -1;
+ }
+ 
++/* The selected A830 base-v2 kernel uses DeviceInfo::CachedCoherent for
++ * owned BO CPU views too (NativeAdrenoPublish::clientMemoryForType). A false
++ * result requires write-combine; true requires copyback. Never fix this to
++ * one mode or infer it from an unrelated Params bit.
++ */
++static bool
++darwin_owned_coherent(uint32_t params_flags, uint32_t device_flags)
++{
++#if TU_DARWIN_ABI_HAS_OWNED_COHERENT
++   (void)device_flags;
++   return params_flags & NativeAdrenoParamsOwnedCoherent;
++#else
++   (void)params_flags;
++   return device_flags & NativeAdrenoDeviceCachedCoherent;
++#endif
++}
++
+ static VkResult
+ darwin_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
+@@ -1032,8 +1078,9 @@
+     * GPU sees CPU writes after a barrier, and memcpy/unaligned stores stay legal (device-memory mappings fault on those). */
+    /* With IO-coherent BOs (the kernel reports NativeAdrenoParamsOwnedCoherent) the GPU maps the pages write-back inner-shareable, so the CPU
+     * view is a write-back one too: a write-combined view of a page the GPU snoops and the kernel's cacheable alias would disagree. */
++   const bool owned_coherent = darwin_owned_coherent(dw.params.flags, dw.info.flags);
+    uint32_t options = (placed_addr ? 0 : kIOMapAnywhere) |
+-                      ((dw.params.flags & NativeAdrenoParamsOwnedCoherent) ? kIOMapCopybackCache : kIOMapWriteCombineCache);
++                      (owned_coherent ? kIOMapCopybackCache : kIOMapWriteCombineCache);
+    kr = IOConnectMapMemory64(dw.conn, reply.token, mach_task_self(), &address, &length, options);
+    if (kr != KERN_SUCCESS || !address || length < bo->size) {
+       NativeAdrenoAbiBoCpuUnmap undo = {.handle = bo->darwin_handle, .token = reply.token};
+diff --git a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -228,6 +228,14 @@
+ )
+ 
+ option(
++  'tu-darwin-abi-profile',
++  type : 'combo',
++  choices : ['extended-v2', 'base-v2'],
++  value : 'extended-v2',
++  description : 'NativeAdreno v2 optional selectors and owned-BO cache capability',
++)
++
++option(
+   'tu-darwin-abi-dir',
+   type : 'string',
+   value : '',
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -139,6 +139,10 @@
+ 
+ if freedreno_kmds.contains('darwin')
+   tu_flags += '-DTU_HAS_DARWIN'
++  if get_option('tu-darwin-abi-profile') == 'base-v2'
++    tu_flags += ['-DTU_DARWIN_ABI_HAS_PRIORITY=0', '-DTU_DARWIN_ABI_HAS_NOTES=0',
++                 '-DTU_DARWIN_ABI_HAS_OWNED_COHERENT=0']
++  endif
+   libtu_files += files('tu_knl_darwin.cc', 'tu_builtin_cache.cc')
+   tu_flags += '-DTU_BUILTIN_SOURCE_ID="' + get_option('tu-builtin-source-id') + '"'
+   if get_option('tu-builtin-pack-header') != ''

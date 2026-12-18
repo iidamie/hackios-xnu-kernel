@@ -1,0 +1,82 @@
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -46,6 +46,39 @@
+  * and Meson does not allow runtime to depend on WSI common. */
+ #include "vulkan/wsi/wsi_common_private.h"
+ 
++#ifdef __APPLE__
++#include <stdatomic.h>
++
++/* Keep the first loss for the process so the Metal bridge can recover it
++ * even after the console's RAM log wraps. The text is immutable once set. */
++static atomic_uint darwin_loss_state;
++static char darwin_loss_text[400];
++
++enum { DARWIN_LOSS_EMPTY, DARWIN_LOSS_WRITING, DARWIN_LOSS_READY };
++
++void
++vk_darwin_note_lost(const char *file, int line, const char *message)
++{
++   unsigned expected = DARWIN_LOSS_EMPTY;
++   if (!atomic_compare_exchange_strong_explicit(&darwin_loss_state, &expected,
++                                               DARWIN_LOSS_WRITING, memory_order_relaxed,
++                                               memory_order_relaxed))
++      return;
++
++   snprintf(darwin_loss_text, sizeof(darwin_loss_text), "%s:%d: %s", file, line, message);
++   atomic_store_explicit(&darwin_loss_state, DARWIN_LOSS_READY, memory_order_release);
++}
++
++__attribute__((visibility("default"))) const char *tu_darwin_lost_reason(void);
++
++const char *
++tu_darwin_lost_reason(void)
++{
++   return atomic_load_explicit(&darwin_loss_state, memory_order_acquire) == DARWIN_LOSS_READY
++      ? darwin_loss_text : "";
++}
++#endif
++
+ static enum vk_device_timeline_mode
+ get_timeline_mode(struct vk_physical_device *physical_device)
+ {
+@@ -436,6 +469,14 @@
+ 
+    va_list ap;
+    va_start(ap, msg);
++#ifdef __APPLE__
++   va_list loss_args;
++   char loss_message[256];
++   va_copy(loss_args, ap);
++   vsnprintf(loss_message, sizeof(loss_message), msg, loss_args);
++   va_end(loss_args);
++   vk_darwin_note_lost(file, line, loss_message);
++#endif
+    __vk_errorv(device, VK_ERROR_DEVICE_LOST, file, line, msg, ap);
+    va_end(ap);
+ 
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -323,6 +323,10 @@
+ 
+    struct vk_pipeline_robustness_state robustness_state;
+ };
++
++#ifdef __APPLE__
++void vk_darwin_note_lost(const char *file, int line, const char *message);
++#endif
+ 
+ VK_DEFINE_HANDLE_CASTS(vk_device, base, VkDevice,
+                        VK_OBJECT_TYPE_DEVICE);
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -128,6 +128,9 @@
+    vsnprintf(queue->_lost.error_msg, sizeof(queue->_lost.error_msg), msg, ap);
+    va_end(ap);
+ 
++#ifdef __APPLE__
++   vk_darwin_note_lost(file, line, queue->_lost.error_msg);
++#endif
+    p_atomic_inc(&queue->base.device->_lost.lost);
+ 
+    if (debug_get_bool_option("MESA_VK_ABORT_ON_DEVICE_LOSS", false)) {

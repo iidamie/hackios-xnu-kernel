@@ -1,0 +1,96 @@
+diff --git a/crates/metal2vulkan-runtime/src/texture/heap.rs b/crates/metal2vulkan-runtime/src/texture/heap.rs
+--- a/crates/metal2vulkan-runtime/src/texture/heap.rs
++++ b/crates/metal2vulkan-runtime/src/texture/heap.rs
+@@ -411,6 +411,64 @@ enum AliasRoute {
+     Lossless,
+ }
+ 
++fn align_heap_texture_answer(
++    answer: SizeAndAlign,
++    metal_answer: Option<SizeAndAlign>,
++    route: AliasRoute,
++) -> SizeAndAlign {
++    let past_metal = metal_answer.is_some_and(|metal| {
++        answer.size > metal.size || answer.align > metal.align
++    });
++    if route != AliasRoute::Tiled && (metal_answer.is_none() || past_metal) {
++        return SizeAndAlign {
++            size: answer.size.next_multiple_of(answer.align.max(1)),
++            ..answer
++        };
++    }
++    answer
++}
++
++#[cfg(test)]
++mod heap_size_alignment_tests {
++    use super::{align_heap_texture_answer, AliasRoute};
++    use crate::heap::SizeAndAlign;
++
++    #[test]
++    fn aligns_unmeasured_and_past_metal_driver_answers() {
++        let unmeasured = SizeAndAlign { size: 10, align: 8 };
++        assert_eq!(
++            align_heap_texture_answer(unmeasured, None, AliasRoute::Direct),
++            SizeAndAlign { size: 16, align: 8 }
++        );
++
++        let past_metal = SizeAndAlign { size: 17, align: 8 };
++        let metal = SizeAndAlign { size: 16, align: 8 };
++        assert_eq!(
++            align_heap_texture_answer(past_metal, Some(metal), AliasRoute::Direct),
++            SizeAndAlign { size: 24, align: 8 }
++        );
++    }
++
++    #[test]
++    fn preserves_metal_lossless_special_and_tiled_answers() {
++        let metal = SizeAndAlign { size: 16, align: 8 };
++        assert_eq!(
++            align_heap_texture_answer(metal, Some(metal), AliasRoute::Lossless),
++            metal
++        );
++        assert_eq!(
++            align_heap_texture_answer(metal, Some(metal), AliasRoute::Direct),
++            metal
++        );
++
++        let tiled = SizeAndAlign { size: 10, align: 8 };
++        assert_eq!(
++            align_heap_texture_answer(tiled, None, AliasRoute::Tiled),
++            tiled
++        );
++    }
++}
++
+ /// Whose image of a heap texture an image is.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Mine {
+@@ -1238,9 +1296,10 @@ impl Device {
+         // texture's bytes there, in memory of its own. A 4:2:2 texture is always a shadow: its
+         // bytes then lie where Metal's linear rows do (`heap_plane_layout`). A two-plane
+         // texture's image lies apart from the heap's bytes (above).
+         let special = self.metal_heap_answer(call, descriptor, &layout)?;
+         // Metal's modelled answer where the texture takes the larger of it and its image's.
+         let mut modelled = None;
++        let mut metal_answer = special.as_ref().map(|(metal, _)| *metal);
+         let metal_layout = match &special {
+             Some((_, metal_layout)) => metal_layout.clone(),
+             None => {
+@@ -1249,7 +1307,8 @@ impl Device {
+                 if measured.answer.is_none() {
+                     self.degrade_unmeasured_size(call, &layout);
+                 }
+                 if let Some(metal) = measured.answer {
++                    metal_answer = Some(metal);
+                     size_and_align = match image.route {
+                         // An image in memory of its own takes none of the heap's bytes: the
+                         // texture takes Metal's.
+@@ -1290,6 +1348,7 @@ impl Device {
+             }
+             size_and_align = metal;
+         }
++        size_and_align = align_heap_texture_answer(size_and_align, metal_answer, image.route);
+         check_heap_base(size_and_align.align)?;
+         // The size answered is the optimized texture's where the driver keeps the layout.
+         self.degrade_optimized_layout(descriptor, &layout);

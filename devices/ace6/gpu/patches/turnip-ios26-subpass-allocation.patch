@@ -1,0 +1,161 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6881,6 +6881,23 @@
+    tu_flush_for_stage<CHIP>(cache, src_stage, dst_stage);
+ }
+ 
++/* Reserve the conditional packet before tu_cond_exec_start writes it. */
++static bool
++tu_reserve_subpass_cond_exec(struct tu_cmd_buffer *cmd, bool writeable)
++{
++   struct tu_cs *cs = &cmd->draw_cs;
++   if (writeable)
++      tu_cs_set_writeable(cs, true);
++
++   VkResult result = tu_cs_reserve_space(cs, 3);
++   if (result != VK_SUCCESS) {
++      if (writeable)
++         tu_cs_set_writeable(cs, false);
++      vk_command_buffer_set_error(&cmd->vk, result);
++   }
++   return result == VK_SUCCESS;
++}
++
+ template <chip CHIP>
+ static void
+ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *resolve_group)
+@@ -6907,8 +6924,8 @@
+                             cmd->state.pass->has_cond_load_store &&
+                             !cmd->state.rp.draw_cs_writes_to_cond_pred;
+ 
+-   if (cmd->state.pass->has_fdm)
+-      tu_cs_set_writeable(cs, true);
++   if (!tu_reserve_subpass_cond_exec(cmd, cmd->state.pass->has_fdm))
++      return;
+ 
+    tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
+ 
+@@ -6999,8 +7016,11 @@
+    const struct tu_subpass *subpass = cmd->state.subpass;
+    uint32_t subpass_idx = subpass - cmd->state.pass->subpasses;
+ 
+-   if (!subpass->custom_resolve)
++   if (!subpass->custom_resolve) {
++      if (!tu_reserve_subpass_cond_exec(cmd, false))
++         return;
+       tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_SYSMEM);
++   }
+ 
+    tu6_emit_sysmem_unresolves<CHIP>(cmd, cs, cmd->state.subpass);
+ 
+@@ -7027,8 +7047,8 @@
+    struct tu_cs *cs = &cmd->draw_cs;
+    uint32_t subpass_idx = cmd->state.subpass - cmd->state.pass->subpasses;
+ 
+-   if (cmd->state.fdm_enabled)
+-      tu_cs_set_writeable(cs, true);
++   if (!tu_reserve_subpass_cond_exec(cmd, cmd->state.fdm_enabled))
++      return;
+ 
+    tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                           CP_COND_REG_EXEC_0_GMEM |
+@@ -7195,9 +7215,15 @@
+ 
+    tu_emit_subpass_custom_resolve<CHIP>(cmd);
+    tu_emit_subpass_begin_gmem<CHIP>(cmd, &resolve_group);
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
+    tu_emit_subpass_begin_sysmem<CHIP>(cmd);
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
+    if (cmd->device->physical_device->info->props.has_generic_clear) {
+       tu7_emit_subpass_clear(cmd, &resolve_group);
++      if (vk_command_buffer_has_error(&cmd->vk))
++         return;
+    }
+ 
+    tu_emit_resolve_group<CHIP>(cmd, &cmd->draw_cs, &resolve_group);
+@@ -7252,6 +7278,9 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    if (TU_DEBUG(DYNAMIC)) {
+       vk_common_CmdBeginRenderPass2(commandBuffer, pRenderPassBegin,
+                                     pSubpassBeginInfo);
+@@ -7355,6 +7384,9 @@
+                      const VkRenderingInfo *pRenderingInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
+ 
+    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
+    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
+@@ -7569,6 +7601,9 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    vk_common_CmdSetRenderingAttachmentLocationsKHR(commandBuffer, pLocationInfo);
+ 
+    tu6_emit_mrt<CHIP>(cmd, cmd->state.subpass, &cmd->draw_cs);
+@@ -7604,6 +7639,9 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    vk_common_CmdSetRenderingInputAttachmentIndicesKHR(commandBuffer, pLocationInfo);
+ 
+    const struct vk_input_attachment_location_state *ial =
+@@ -7678,6 +7716,9 @@
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    if (TU_DEBUG(DYNAMIC)) {
+       vk_common_CmdNextSubpass2(commandBuffer, pSubpassBeginInfo,
+                                 pSubpassEndInfo);
+@@ -7738,6 +7779,9 @@
+                             const VkBeginCustomResolveInfoEXT *pBeginShaderResolveInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
+ 
+    const struct tu_subpass *subpass = &cmd->dynamic_subpasses[0];
+ 
+@@ -10080,6 +10124,12 @@
+       return;
+    }
+ 
++   if (vk_command_buffer_has_error(&cmd_buffer->vk)) {
++      vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->state.attachments);
++      cmd_buffer->state.attachments = NULL;
++      return;
++   }
++
+    const VkRenderPassFragmentDensityMapOffsetEndInfoEXT *fdm_offset_info =
+       vk_find_struct_const(pSubpassEndInfo->pNext,
+                            RENDER_PASS_FRAGMENT_DENSITY_MAP_OFFSET_END_INFO_EXT);
+@@ -10117,6 +10167,9 @@
+                        const VkRenderingEndInfoEXT *pRenderingEndInfo)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
++
++   if (vk_command_buffer_has_error(&cmd_buffer->vk))
++      return;
+ 
+    if (cmd_buffer->state.suspending) {
+       cmd_buffer->state.suspended_pass.lrz = cmd_buffer->state.lrz;

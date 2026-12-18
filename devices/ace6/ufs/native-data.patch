@@ -1,0 +1,44 @@
+--- init.c
++++ init.c
+@@ -1161,12 +1161,13 @@
+ static int
+ mount_var_apfs(void)
+ {
++	/* The PLQ110 driver only publishes a provisioned, verified Data container. */
++	const char *enabled = boot_arg("ace6_data");
++	if (!enabled || strcmp(enabled, "1") != 0) {
++		return 0;
++	}
+ 	const char *wanted = boot_arg("var_apfs");
+-
+-	if (wanted == NULL || (strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0)) {
+-		return 0;
+-	}
+-	if (!var_apfs_format(strcmp(wanted, "format") == 0)) {
++	if (!wanted || strcmp(wanted, "1") != 0) {
+ 		return 0;
+ 	}
+ 	if (mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0) {
+@@ -2471,7 +2472,22 @@
+ 
+ 	show_system();
+ 	mount_writable();
++	struct stat marker;
++	int reused = var_is_apfs && stat(VAR_APFS_MOVED, &marker) == 0;
+ 	restore_var();
++	if (boot_arg("ace6_data")) {
++		static char stats[8192];
++		size_t len = sizeof(stats);
++		if (var_is_apfs && stat(VAR_APFS_MOVED, &marker) == 0) {
++			printf("ace6-ufs: Data mounted reused=%d marker=1\n", reused);
++			if (sysctlbyname("kern.apfs_rw", stats, &len, NULL, 0) == 0) {
++				printf("%s", stats);
++			}
++		} else {
++			printf("ace6-ufs: Data failed mount=%d marker=0\n", var_is_apfs);
++		}
++		usleep(1500000);
++	}
+ 	clock_floor();
+ 	clock_rtc();
+ 	forget_old_modulation();

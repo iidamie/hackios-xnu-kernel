@@ -14,8 +14,8 @@ ca_metallib=/redwood/share/<OUTDIR's name>/QuartzCore-default.metallib (userland
 
 Off a Mac (Windows, WSL, Linux): CA_QC_METALLIB=FILE names the later CoreAnimation's library to take the air64 slice
 from -- a copy of a Mac's QuartzCore.framework/Versions/A/Resources/default.metallib, or iPadOS/iOS 17's
-QuartzCore.framework/default.metallib out of its IPSW (7z x the root filesystem's dmg), both universal with an air64
-slice. Without it, the Mac's own path above.
+QuartzCore.framework/default.metallib out of its IPSW (7z x the root filesystem's dmg). The input can be a universal
+library with an air64 slice or a standalone MTLB. Without it, the Mac's own path above.
 """
 import os
 import struct
@@ -30,13 +30,25 @@ AIR64 = 0x01000017
 
 def air64_slice(path):
     with open(path, 'rb') as f:
-        magic, n = struct.unpack('>II', f.read(8))
-        assert magic == 0xcafebabe, '%s: not a universal file' % path
+        header = f.read(8)
+        if header[:4] == b'MTLB':
+            return header + f.read()
+        if len(header) != 8:
+            raise SystemExit('%s: truncated library' % path)
+        magic, n = struct.unpack('>II', header)
+        end = os.fstat(f.fileno()).st_size
+        if magic != 0xcafebabe or n > (end - 8) // 20:
+            raise SystemExit('%s: invalid universal library' % path)
         for _ in range(n):
             cputype, _sub, off, size, _align = struct.unpack('>iiIII', f.read(20))
             if cputype == AIR64:
+                if off < 8 + n * 20 or end - off < size or size < 0x58:
+                    raise SystemExit('%s: invalid air64 slice bounds' % path)
                 f.seek(off)
-                return f.read(size)
+                library = f.read(size)
+                if library[:4] != b'MTLB':
+                    raise SystemExit('%s: air64 slice is not an MTLB' % path)
+                return library
     raise SystemExit('%s: no air64 slice' % path)
 
 
@@ -62,7 +74,11 @@ def main():
     mac = os.path.join(out, '.air64.metallib')
     open(mac, 'wb').write(air64_slice(MAC_QC))
     lib = merge_metallib.read(mac)
-    lib['funcs'] = [variants[n][0] if (n := dict(f['tags'])[b'NAME']) in variants else f for f in lib['funcs']]
+    names = {dict(f['tags'])[b'NAME'] for f in lib['funcs']}
+    # Keep the runtime's non-uber functions even when the donor uses newer
+    # names for its fixed shaders. Add any older fixed shaders it lacks.
+    lib['funcs'] = ([variants[n][0] if (n := dict(f['tags'])[b'NAME']) in variants else f for f in lib['funcs']] +
+                    [f for n, (f, _) in variants.items() if n not in names])
     lib['head'] = next(iter(variants.values()))[1]
     merge_metallib.write([lib], os.path.join(out, 'QuartzCore-default.metallib'))
     os.remove(tmp)

@@ -2392,10 +2392,9 @@ index 94e91306b143..0ec1323086b7 100644
  #endif
  
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index e76e7e70ab9c..828a51171c7e 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -734,6 +734,9 @@ ml_get_machine_mem(void)
+@@ -734,6 +734,9 @@
  	return machine_info.memory_size;
  }
  
@@ -2405,7 +2404,7 @@ index e76e7e70ab9c..828a51171c7e 100644
  __attribute__((noreturn))
  void
  halt_all_cpus(boolean_t reboot)
-@@ -745,6 +748,9 @@ halt_all_cpus(boolean_t reboot)
+@@ -745,6 +748,9 @@
  		printf("CPU halted\n");
  		PEHaltRestart(kPEHaltCPU);
  	}
@@ -2415,7 +2414,7 @@ index e76e7e70ab9c..828a51171c7e 100644
  	while (1) {
  		;
  	}
-@@ -932,6 +938,99 @@ ml_read_chip_revision(unsigned int *rev __unused)
+@@ -932,6 +938,99 @@
  #endif
  }
  
@@ -2515,7 +2514,7 @@ index e76e7e70ab9c..828a51171c7e 100644
  void
  ml_parse_cpu_topology(void)
  {
-@@ -945,6 +1044,7 @@ ml_parse_cpu_topology(void)
+@@ -945,6 +1044,7 @@
  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
@@ -2523,7 +2522,7 @@ index e76e7e70ab9c..828a51171c7e 100644
  
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
-@@ -1005,6 +1105,20 @@ ml_parse_cpu_topology(void)
+@@ -1005,6 +1105,20 @@
  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
  
  		cpu->l2_access_penalty = (uint32_t)ml_readprop(child, "l2-access-penalty", 0);
@@ -2544,7 +2543,7 @@ index e76e7e70ab9c..828a51171c7e 100644
  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
-@@ -1107,6 +1221,7 @@ ml_parse_cpu_topology(void)
+@@ -1107,6 +1221,7 @@
  	cluster_offsets[0] = 0;
  #endif
  	assert(topology_info.boot_cpu != NULL);
@@ -2552,7 +2551,19 @@ index e76e7e70ab9c..828a51171c7e 100644
  	ml_read_chip_revision(&topology_info.chip_revision);
  
  	/*
-@@ -1427,17 +1542,15 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+@@ -1183,7 +1298,11 @@
+ int
+ ml_get_cpu_number(uint32_t phys_id)
+ {
++#if defined(GENERIC_PSCI_SMP)
++	phys_id &= 0x00ffffff; /* Aff2.Aff1.Aff0: matches the loader CPU reg values. */
++#else
+ 	phys_id &= MPIDR_AFF1_MASK | MPIDR_AFF0_MASK;
++#endif
+ 
+ 	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+ 		if (topology_info.cpus[i].phys_id == phys_id) {
+@@ -1427,17 +1546,15 @@
  	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, this_cpu_datap);
  	if (!is_boot_cpu) {
  		processor_init(processor, this_cpu_datap->cpu_number, pset);
@@ -2566,7 +2577,8 @@ index e76e7e70ab9c..828a51171c7e 100644
 -			 */
 -			processor_set_primary(processor, master_processor);
 -		}
- 	}
+-	}
++	}
 +	/*
 +	 * Cores that have a non-zero L2 access penalty compared
 +	 * to the boot processor should be de-prioritized by the
@@ -2578,7 +2590,7 @@ index e76e7e70ab9c..828a51171c7e 100644
  
  	*processor_out = processor;
  	*ipi_handler_out = cpu_signal_handler;
-@@ -2237,8 +2350,16 @@ _enable_virtual_timer(void)
+@@ -2237,8 +2354,16 @@
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  
  	__builtin_arm_wsr64("CNTV_CTL_EL0", cntvctl);
@@ -2596,10 +2608,9 @@ index e76e7e70ab9c..828a51171c7e 100644
  
  void
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
-index e5336e5a1cce..a54e35035cde 100644
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -126,6 +126,27 @@ LEXT(LowResetVectorBase)
+@@ -126,6 +126,27 @@
  	.globl EXT(reset_vector)
  LEXT(reset_vector)
  	// Preserve x0 for start_first_cpu, if called
@@ -2627,7 +2638,7 @@ index e5336e5a1cce..a54e35035cde 100644
  	// Unlock the core for debugging
  	msr		OSLAR_EL1, xzr
  	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
-@@ -136,6 +157,7 @@ LEXT(reset_vector)
+@@ -136,6 +157,7 @@
  	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
  	msr     VBAR_EL1, x0
  #endif
@@ -2635,70 +2646,83 @@ index e5336e5a1cce..a54e35035cde 100644
  
  
  
-@@ -143,7 +165,9 @@ LEXT(reset_vector)
+@@ -143,7 +165,10 @@
  	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
  	add		x19, x19, EXT(ResetHandlerData)@pageoff
  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
 -#if HAS_CLUSTER
-+#if HAS_CLUSTER || defined(GENERIC_PSCI_SMP)
-+	// (generic boards: some number their cores in Affinity1 and leave Affinity0 at zero;
-+	// a cpu data's phys id is both fields, as the device tree's "reg" has them)
++#if defined(GENERIC_PSCI_SMP)
++	// Generic CPU identities include Aff2 (Ace6 cores 6 and 7).
++	and		x0, x15, #0xFFFFFF
++#elif HAS_CLUSTER
  	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
  #else
  	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
-@@ -233,40 +257,175 @@ LEXT(_start)
+@@ -233,40 +258,175 @@
  	.global	EXT(LowExceptionVectorBase)
  LEXT(LowExceptionVectorBase)
  	/* EL1 SP 0 */
 -	b		.
-+	b		Lloader_early_exception
- 	.align	7
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
 -	b		.
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
++	b		Lloader_early_exception
++	.align	7
 +	b		Lloader_early_exception
  	/* EL1 SP1 */
  	.align	7
 -	b		.
-+	b		Lloader_early_exception
- 	.align	7
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
 -	b		.
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
++	b		Lloader_early_exception
++	.align	7
 +	b		Lloader_early_exception
  	/* EL0 64 */
  	.align	7
 -	b		.
-+	b		Lloader_early_exception
- 	.align	7
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
 -	b		.
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
++	b		Lloader_early_exception
++	.align	7
 +	b		Lloader_early_exception
  	/* EL0 32 */
  	.align	7
 -	b		.
-+	b		Lloader_early_exception
- 	.align	7
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
 -	b		.
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
 +	b		Lloader_early_exception
- 	.align	7
--	b		.
++	.align	7
++	b		Lloader_early_exception
++	.align	7
 +	b		Lloader_early_exception
 +
 +/*
@@ -2838,7 +2862,7 @@ index e5336e5a1cce..a54e35035cde 100644
  	.align 12, 0
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
-@@ -452,22 +611,51 @@ start_cpu:
+@@ -452,21 +612,50 @@
   * Cold boot init routine.  Called from __start
   *   x0 - Boot args
   */
@@ -2877,23 +2901,23 @@ index e5336e5a1cce..a54e35035cde 100644
  
  	mov		x20, x0
  	mov		x21, #0
-+	LOADER_CHECKPOINT 1
- 
+-
 -	// Set low reset vector before attempting any loads
++	LOADER_CHECKPOINT 1
++
 +	// Set low reset vector before attempting anything that might trap
 +	// (under a third-party hypervisor even the OS lock write below can).
  	adrp	x0, EXT(LowExceptionVectorBase)@page
  	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
  	MSR_VBAR_EL1_X0
- 
++
 +	// Unlock the core for debugging
 +	msr		OSLAR_EL1, xzr
 +	LOADER_CHECKPOINT 2
-+
+ 
  
  	// Get the kernel memory parameters from the boot args
- 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
-@@ -612,6 +800,7 @@ Lkernelcache_base_found:
+@@ -612,6 +801,7 @@
  	/* Ensure TTEs are visible */
  	dsb		ish
  
@@ -2901,7 +2925,7 @@ index e5336e5a1cce..a54e35035cde 100644
  
  	b		common_start
  
-@@ -686,7 +875,10 @@ common_start:
+@@ -686,7 +876,10 @@
  	dsb		ish
  
  
@@ -2913,7 +2937,7 @@ index e5336e5a1cce..a54e35035cde 100644
  	// Setup timer interrupt routing; must be done before MMU is enabled
  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
  	and		x15, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
-@@ -740,10 +932,17 @@ common_start:
+@@ -740,10 +933,17 @@
  	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
  #endif /* HAS_APPLE_PAC */
  

@@ -1,0 +1,185 @@
+--- a/ace6_usb.c
++++ b/ace6_usb.c
+@@ -15,6 +15,8 @@
+ #include "board.h"
+ #include "log.h"
+ #include "ace6/usb_runtime_generated.inc"
++
++extern void hakios_ace6_usb_request_return(void);
+ 
+ static struct {
+ 	uint64_t physical;
+@@ -376,6 +378,7 @@
+ 			Speed = payload.ubs;
+ 		} else if (message == EfiUsbMsgBusEventReset || message == EfiUsbMsgBusEventDetach) {
+ 			Configured = FALSE;
++			RuntimeStopReplyPending = FALSE;
+ 			RxPending = TxPending = BlobValid = FALSE;
+ 			Phase = Command;
+ 			Received = BlobBytes = 0;
+@@ -392,6 +395,8 @@
+ 				Reply("FAIL", "receive aborted");
+ 			}
+ 		} else if (message == EfiUsbMsgEndpointStatusChangedTx && payload.utr.EndpointIndex == 1) {
++			const BOOLEAN stop_reply = TxPending && RuntimeStopReplyPending;
++			RuntimeStopReplyPending = FALSE;
+ 			TxPending = FALSE;
+ 			if (payload.utr.TransferStatus != UsbTransferStatusComplete ||
+ 			    payload.utr.BytesTransferred != TxBytes || payload.utr.Buffer != Tx) {
+@@ -399,6 +404,10 @@
+ 				Phase = Command;
+ 				BlobValid = FALSE;
+ 				Receive();
++			} else if (stop_reply) {
++				/* The reply completed. The loader's thread call owns teardown. */
++				hakios_ace6_usb_request_return();
++				Receive();
+ 			} else if (Phase == Upload) {
+ 				UploadNext();
+ 			} else {
+--- a/loader_return.c
++++ b/loader_return.c
+@@ -716,16 +716,25 @@
+  * that processor make the timed return, from an interrupt handler -- any but the boot processor
+  * has to hand it over (psci_smp_stop_others()) --, and return_panic=1 makes a panic of it.
+  */
+-static void
+-loader_return_test(void *as_panic)
++enum loader_exit_reason {
++	LOADER_EXIT_TIMER = 1,
++	LOADER_EXIT_PANIC,
++	LOADER_EXIT_HOST,
++};
++
++static void
++loader_return_test(void *argument)
+ {
+ 	char line[64];
+ 
+-	if (as_panic != (void *)1) {
++	enum loader_exit_reason reason = (uintptr_t)argument;
++
++	if (reason == LOADER_EXIT_PANIC) {
+ 		panic("return_panic: the panic that was asked for, on cpu %d", cpu_number());
+ 	}
+ 	/* An xcall runs with interrupts masked. Write straight to the return log. */
+-	snprintf(line, sizeof(line), "loader_return: timed exit on cpu %d\n", cpu_number());
++	snprintf(line, sizeof(line), "loader_return: %s exit on cpu %d\n",
++	    reason == LOADER_EXIT_HOST ? "host-requested" : "timed", cpu_number());
+ 	loader_log_line(line);
+ 	loader_return();
+ }
+@@ -766,16 +775,25 @@
+ 	hk_stack_snapshot();
+ }
+ 
+-static void
+-loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+-{
+-	static const char banner[] = "\n--- loader_return_after expired ---\n";
++static uint32_t loader_orderly_return_started;
++
++static void
++loader_return_orderly(bool host_requested)
++{
+ 	uint32_t cpu = 0, as_panic = 0;
+ 
+-	for (const char *c = banner; *c; c++) {
+-		loader_log_putc(*c);
+-	}
+-	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
++	if (!os_atomic_cmpxchg(&loader_orderly_return_started, 0, 1, acq_rel)) {
++		return;
++	}
++	if (host_requested) {
++		loader_log_line("\n--- the host asked for the end of the run: back to the loader ---\n");
++	} else {
++		loader_log_line("\n--- loader_return_after expired ---\n");
++		PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
++	}
++	enum loader_exit_reason reason = host_requested ? LOADER_EXIT_HOST :
++	    (as_panic ? LOADER_EXIT_PANIC : LOADER_EXIT_TIMER);
++	void *argument = (void *)(uintptr_t)reason;
+ 	/* the watched processes once more, as the run ends: what is written now reaches the host in the
+ 	 * log the loader stages after the return, and the one of ten seconds ago may have been pushed out
+ 	 * of the ring by then (a megabyte of the window server's lines in ten seconds) */
+@@ -803,7 +821,7 @@
+ 		if (!PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu_number() != boot_cpu) {
+ 			cpu = (uint32_t)boot_cpu;
+ 			printf("loader_return: forwarding from cpu %d to cpu %u\n", cpu_number(), cpu);
+-			if (cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
++			if (cpu_xcall((int)cpu, loader_return_test, argument) == KERN_SUCCESS) {
+ 				for (;;) {
+ 					delay_for_interval(1000, NSEC_PER_MSEC);
+ 				}
+@@ -812,13 +830,19 @@
+ 	}
+ 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number()) {
+ 		printf("loader_return: test xcall from cpu %d to cpu %u\n", cpu_number(), cpu);
+-		if (cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
++		if (cpu_xcall((int)cpu, loader_return_test, argument) == KERN_SUCCESS) {
+ 			for (;;) {
+ 				delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
+ 			}
+ 		}
+ 	}
+-	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
++	loader_return_test(argument);
++}
++
++static void
++loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	loader_return_orderly(false);
+ }
+ 
+ __startup_func
+@@ -843,10 +867,15 @@
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
+ 
+-/*
+- * A loader that watches from another core also listens to the host, and passes on a request to
+- * end the run ("bench stop") by setting loader_live.stop. Look once a second.
+- */
++/* Common's oem stop flag, also set by the Ace 6 USB worker after replying. */
++void hakios_ace6_usb_request_return(void);
++
++void
++hakios_ace6_usb_request_return(void)
++{
++	os_atomic_store(&loader_live.stop, 1, release);
++}
++
+ static thread_call_t loader_stop_call;
+ 
+ static void
+@@ -854,19 +883,15 @@
+ {
+ 	uint64_t deadline;
+ 
+-	if (loader_live.stop) {
+-		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
+-		for (const char *c = banner; *c; c++) {
+-			loader_log_putc(*c);
+-		}
+-		hakios_var_save_on_return();
+-		hakios_ace6_buttons_stop();
+-		hakios_ace6_s3910_stop();
+-		hakios_adreno_stop();
+-		hakios_wifi_stop();
+-		hakios_adsp_stop();
+-		hakios_mpss_stop();
+-		loader_return();
++	if (os_atomic_load(&loader_orderly_return_started, acquire)) {
++		return;
++	}
++	if (os_atomic_load(&loader_live.stop, acquire)) {
++		/* Close GPU admission and let its worker drain before stopping USB or the other CPUs. */
++		if (hakios_ace6_gpu_probe_prepare_return()) {
++			loader_return_orderly(true);
++			return;
++		}
+ 	}
+ 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(loader_stop_call, deadline);

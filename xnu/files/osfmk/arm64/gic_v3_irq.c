@@ -28,6 +28,8 @@
 #include <kern/debug.h>
 #include <kern/simple_lock.h>
 #include <os/atomic_private.h>
+#include <arm64/gic_v3_topology.h>
+#include <arm64/gic_v3_spi_state.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/cpu_internal.h>
 #include <arm/machine_cpu.h>
@@ -42,15 +44,19 @@
 #if defined(GENERIC_GIC_V3_IRQ)
 
 #define GICD_CTLR               0x0000
+#define GICD_TYPER              0x0004
 #define GICD_CTLR_ENABLE_G1NS   (1u << 1)
 #define GICD_CTLR_ARE_NS        (1u << 4)
 #define GICD_CTLR_RWP           (1u << 31)
 #define GICD_IGROUPR(n)         (0x0080 + 4 * (n))
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
 #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
+#define GICD_ISPENDR(n)         (0x0200 + 4 * (n))
 #define GICD_ICPENDR(n)         (0x0280 + 4 * (n))
 #define GICD_ICACTIVER(n)       (0x0380 + 4 * (n))
+#define GICD_ISACTIVER(n)       (0x0300 + 4 * (n))
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
+#define GICD_ITARGETSR(n)       (0x0800 + (n))
 #define GICD_ICFGR(n)           (0x0c00 + 4 * (n))
 #define GICD_IGRPMODR(n)        (0x0d00 + 4 * (n))
 #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
@@ -80,7 +86,9 @@
 
 static vm_offset_t gicd_base, gicr_base;
 static vm_size_t   gicr_size;
+static uint64_t    gicr_stride;
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+static uint64_t gic_timer_count[MAX_CPUS], gic_signal_count[MAX_CPUS];
 
 /*
  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
@@ -116,6 +124,13 @@ void gic_v3_spi_mask(uint32_t intid);
 void gic_v3_spi_unmask(uint32_t intid);
 void gic_v3_spi_detach(uint32_t intid);
 uint64_t gic_v3_spi_count(uint32_t intid);
+kern_return_t gic_v3_spi_snapshot(uint32_t, struct gic_v3_spi_state *);
+kern_return_t gic_v3_spi_install_masked(uint32_t, bool, void (*)(void *, uint32_t), void *, uint32_t *);
+kern_return_t gic_v3_spi_set_enabled_checked(uint32_t, bool);
+kern_return_t gic_v3_spi_remove_checked(uint32_t);
+kern_return_t gic_v3_spi_restore(const struct gic_v3_spi_state *);
+kern_return_t gic_v3_spi_diagnostic_pend(uint32_t, uint64_t *);
+kern_return_t gic_v3_spi_platform_info(uint32_t, uint32_t *, uint32_t *, uint32_t *);
 void gic_v3_irq_cpu_shutdown(void);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
@@ -143,17 +158,19 @@ gic_mask(uint32_t intid)
 }
 
 /*
- * A software-generated interrupt for the processor with that MPIDR (its two
- * low affinity fields, as in the device tree's "reg").
- * ICC_SGI1R_EL1: Aff1 in [23:16], the interrupt in [27:24], and in [15:0] a
+ * A software-generated interrupt for the processor with that MPIDR's three
+ * low affinity fields, as in the device tree's "reg".
+ * ICC_SGI1R_EL1: Aff2 in [39:32], Aff1 in [23:16], SGI in [27:24], and in [15:0] a
  * bit for every Aff0 addressed -- which is why Aff0 has to be below 16.
  */
 static void
 gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 {
-	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff;
-
-	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((uint64_t)sgi << 24) | (aff1 << 16) | (1ULL << (aff0 & 15)));
+	uint64_t value;
+	if (!gic_v3_sgi_value(phys_id, sgi, &value)) panic("gic: unsupported SGI target 0x%x/%u", phys_id, sgi);
+	/* Publish the cpu signal/stop request before the other core can observe its SGI. */
+	__builtin_arm_dsb(DSB_ISHST);
+	__builtin_arm_wsr64("ICC_SGI1R_EL1", value);
 	__builtin_arm_isb(ISB_SY);
 }
 
@@ -180,7 +197,7 @@ gic_spi_handle(uint32_t intid)
 		if (os_atomic_load(&spi->intid, acquire) == intid) {
 			os_atomic_inc(&spi->busy, acquire);
 			if (os_atomic_load(&spi->intid, relaxed) == intid) {
-				spi->count++;
+				os_atomic_inc(&spi->count, relaxed);
 				spi->handler(spi->context, intid);
 			}
 			os_atomic_dec(&spi->busy, release);
@@ -247,9 +264,8 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	}
 	slot->handler = handler;
 	slot->context = context;
-	slot->count = 0;
+	os_atomic_store(&slot->count, 0, relaxed);
 	os_atomic_store(&slot->intid, intid, release);
-	simple_unlock(&gic_spi_lock);
 
 	gic_v3_spi_mask(intid);
 	gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
@@ -263,6 +279,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
 	gic_distributor_settle();
 	gic_v3_spi_unmask(intid);
+	simple_unlock(&gic_spi_lock);
 	return KERN_SUCCESS;
 }
 
@@ -289,11 +306,155 @@ uint64_t
 gic_v3_spi_count(uint32_t intid)
 {
 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
-		if (gic_spi[i].intid == intid) {
-			return gic_spi[i].count;
+		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) {
+			return os_atomic_load(&gic_spi[i].count, relaxed);
 		}
 	}
 	return 0;
+}
+
+/* Checked SPI operations for drivers with explicit return-to-firmware ownership.
+ * No allocation or logging; remove/restore are thread-context operations. */
+static bool
+gic_spi_valid(uint32_t intid)
+{
+	if (gicd_base == 0 || intid < 32 || intid >= 1020) return false;
+	uint32_t count = ((gic_read32(gicd_base + GICD_TYPER) & 31u) + 1u) * 32u;
+	return intid < count;
+}
+
+static kern_return_t
+gic_spi_wait_checked(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (unsigned i = 0; i < 200000; i++) {
+		if (!(gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP)) return KERN_SUCCESS;
+		__asm__ volatile("yield");
+	}
+	return KERN_OPERATION_TIMED_OUT;
+}
+
+kern_return_t
+gic_v3_spi_snapshot(uint32_t intid, struct gic_v3_spi_state *out)
+{
+	if (!out || !gic_spi_valid(intid)) return KERN_INVALID_ARGUMENT;
+	uint32_t word = intid / 32, bit = intid % 32;
+	*out = (struct gic_v3_spi_state){0}; out->intid = intid;
+	out->group = (gic_read32(gicd_base + GICD_IGROUPR(word)) >> bit) & 1u;
+	out->modifier = (gic_read32(gicd_base + GICD_IGRPMODR(word)) >> bit) & 1u;
+	out->enabled = (gic_read32(gicd_base + GICD_ISENABLER(word)) >> bit) & 1u;
+	out->pending = (gic_read32(gicd_base + GICD_ISPENDR(word)) >> bit) & 1u;
+	out->active = (gic_read32(gicd_base + GICD_ISACTIVER(word)) >> bit) & 1u;
+	out->config = (gic_read32(gicd_base + GICD_ICFGR(intid / 16)) >> (intid % 16 * 2)) & 3u;
+	out->priority = *(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid));
+	out->router = *(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid));
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++)
+		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) out->owned = 1;
+	return KERN_SUCCESS;
+}
+
+kern_return_t
+gic_v3_spi_install_masked(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context, uint32_t *claimed)
+{
+	if (claimed) *claimed = 0;
+	if (!claimed || !handler || !gic_spi_valid(intid)) return KERN_INVALID_ARGUMENT;
+	struct gic_spi *slot = NULL;
+	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
+		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) {simple_unlock(&gic_spi_lock);return KERN_NAME_EXISTS;}
+		if (!slot && !os_atomic_load(&gic_spi[i].intid, relaxed) && !os_atomic_load(&gic_spi[i].busy, acquire)) slot = &gic_spi[i];
+	}
+	if (!slot) {simple_unlock(&gic_spi_lock);return KERN_RESOURCE_SHORTAGE;}
+	slot->handler = handler;slot->context = context;os_atomic_store(&slot->count, 0, relaxed);
+	os_atomic_store(&slot->intid, intid, release);*claimed = 1;
+	gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+	kern_return_t status = gic_spi_wait_checked();
+	if (status == KERN_SUCCESS) {
+		uint32_t word = intid / 32, bit = 1u << (intid % 32);
+		gic_write32(gicd_base + GICD_ICPENDR(word), bit);
+		gic_write32(gicd_base + GICD_IGROUPR(word), gic_read32(gicd_base + GICD_IGROUPR(word)) | bit);
+		gic_write32(gicd_base + GICD_IGRPMODR(word), gic_read32(gicd_base + GICD_IGRPMODR(word)) & ~bit);
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = GIC_PRIORITY_DEFAULT;
+		unsigned shift = intid % 16 * 2;uint32_t config = gic_read32(gicd_base + GICD_ICFGR(intid / 16));
+		gic_write32(gicd_base + GICD_ICFGR(intid / 16), (config & ~(3u << shift)) | ((edge ? 2u : 0u) << shift));
+		uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
+		status = gic_spi_wait_checked();
+	}
+	simple_unlock(&gic_spi_lock);return status;
+}
+
+kern_return_t
+gic_v3_spi_set_enabled_checked(uint32_t intid, bool enabled)
+{
+	if (!gic_spi_valid(intid)) return KERN_INVALID_ARGUMENT;
+	bool owned = false;for (unsigned i = 0; i < GIC_SPI_MOST; i++)
+		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) owned = true;
+	if (!owned) return KERN_INVALID_ARGUMENT;
+	gic_write32(gicd_base + (enabled ? GICD_ISENABLER(intid / 32) : GICD_ICENABLER(intid / 32)), 1u << (intid % 32));
+	return gic_spi_wait_checked(); /* a handler may mask the line immediately after enable */
+}
+
+kern_return_t
+gic_v3_spi_remove_checked(uint32_t intid)
+{
+	kern_return_t status = gic_v3_spi_set_enabled_checked(intid, false);if (status != KERN_SUCCESS) return status;
+	struct gic_spi *slot = NULL;for (unsigned i = 0; i < GIC_SPI_MOST; i++)
+		if (os_atomic_load(&gic_spi[i].intid, acquire) == intid) slot = &gic_spi[i];
+	if (!slot) return KERN_INVALID_ARGUMENT;
+	for (unsigned n = 0; n < 200000; n++) {
+		if (!os_atomic_load(&slot->busy, acquire) && !(gic_read32(gicd_base + GICD_ISACTIVER(intid / 32)) & (1u << (intid % 32)))) {
+			simple_lock(&gic_spi_lock, LCK_GRP_NULL);os_atomic_store(&slot->intid, 0, release);simple_unlock(&gic_spi_lock);
+			gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));return gic_spi_wait_checked();
+		}
+		__asm__ volatile("yield");
+	}
+	return KERN_OPERATION_TIMED_OUT; /* retains the slot and callback ownership */
+}
+
+kern_return_t
+gic_v3_spi_restore(const struct gic_v3_spi_state *before)
+{
+	if (!before || !gic_spi_valid(before->intid) || before->active || before->owned) return KERN_INVALID_ARGUMENT;
+	uint32_t id = before->intid, word = id / 32, bit = 1u << (id % 32);
+	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
+	for (unsigned i = 0; i < GIC_SPI_MOST; i++) if (os_atomic_load(&gic_spi[i].intid, acquire) == id) {simple_unlock(&gic_spi_lock);return KERN_NAME_EXISTS;}
+	gic_write32(gicd_base + GICD_ICENABLER(word), bit);kern_return_t status = gic_spi_wait_checked();
+	if (status == KERN_SUCCESS && (gic_read32(gicd_base + GICD_ISACTIVER(word)) & bit)) status = KERN_FAILURE;
+	if (status == KERN_SUCCESS) {
+		gic_write32(gicd_base + GICD_IGROUPR(word), (gic_read32(gicd_base + GICD_IGROUPR(word)) & ~bit) | (before->group ? bit : 0));
+		gic_write32(gicd_base + GICD_IGRPMODR(word), (gic_read32(gicd_base + GICD_IGRPMODR(word)) & ~bit) | (before->modifier ? bit : 0));
+		unsigned shift = id % 16 * 2;uint32_t config = gic_read32(gicd_base + GICD_ICFGR(id / 16));
+		gic_write32(gicd_base + GICD_ICFGR(id / 16), (config & ~(3u << shift)) | (before->config << shift));
+		*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(id)) = (uint8_t)before->priority;
+		*(volatile uint64_t *)(gicd_base + GICD_IROUTER(id)) = before->router;
+		gic_write32(gicd_base + (before->pending ? GICD_ISPENDR(word) : GICD_ICPENDR(word)), bit);
+		if (before->enabled) gic_write32(gicd_base + GICD_ISENABLER(word), bit);
+		status = gic_spi_wait_checked();
+	}
+	simple_unlock(&gic_spi_lock);return status;
+}
+
+kern_return_t
+gic_v3_spi_diagnostic_pend(uint32_t intid, uint64_t *writer)
+{
+	if (!writer) return KERN_INVALID_ARGUMENT;
+	struct gic_v3_spi_state state;kern_return_t status = gic_v3_spi_snapshot(intid, &state);
+	if (status != KERN_SUCCESS) return status;
+	if (!state.owned || state.enabled || state.pending || state.active) return KERN_FAILURE;
+	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
+	*writer = __builtin_arm_rsr64("MPIDR_EL1");
+	gic_write32(gicd_base + GICD_ISPENDR(intid / 32), 1u << (intid % 32));status = gic_spi_wait_checked();
+	simple_unlock(&gic_spi_lock);return status;
+}
+
+kern_return_t
+gic_v3_spi_platform_info(uint32_t intid, uint32_t *ctlr, uint32_t *typer, uint32_t *targets)
+{
+	if (!gic_spi_valid(intid) || !ctlr || !typer || !targets) return KERN_INVALID_ARGUMENT;
+	*ctlr = gic_read32(gicd_base + GICD_CTLR);*typer = gic_read32(gicd_base + GICD_TYPER);
+	*targets = *(volatile uint8_t *)(gicd_base + GICD_ITARGETSR(intid));
+	return KERN_SUCCESS;
 }
 
 static void
@@ -311,10 +472,12 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
 
 		if (intid == GIC_INTID_VTIMER) {
+			os_atomic_inc(&gic_timer_count[cpu], relaxed);
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
 			rtclock_intr(TRUE);
 		} else if (intid == GIC_SGI_SIGNAL) {
+			os_atomic_inc(&gic_signal_count[cpu], relaxed);
 			cpu_signal_handler();
 		} else if (intid == GIC_SGI_STOP) {
 			/* comes back only if nobody has in fact asked for that */
@@ -332,6 +495,13 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		__builtin_arm_isb(ISB_SY);
 		gic_active_iar[cpu] = 0;
 	}
+}
+
+void
+gic_v3_irq_counts(int cpu, uint64_t *timer, uint64_t *signal)
+{
+	*timer = cpu >= 0 && cpu < MAX_CPUS ? os_atomic_load(&gic_timer_count[cpu], relaxed) : 0;
+	*signal = cpu >= 0 && cpu < MAX_CPUS ? os_atomic_load(&gic_signal_count[cpu], relaxed) : 0;
 }
 
 /*
@@ -399,7 +569,8 @@ gic_find_redistributor(void)
 	/* GICR_TYPER[63:32] packs Aff3.Aff2.Aff1.Aff0 */
 	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
 
-	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size; frame += GICR_FRAME_SIZE) {
+	for (vm_size_t offset = 0; offset <= gicr_size - GICR_FRAME_SIZE;) {
+		vm_offset_t frame = gicr_base + offset;
 		uint64_t typer = *(volatile uint64_t *)(frame + GICR_TYPER);
 
 		if ((uint32_t)(typer >> 32) == affinity) {
@@ -408,6 +579,9 @@ gic_find_redistributor(void)
 		if (typer & GICR_TYPER_LAST) {
 			break;
 		}
+		uint64_t step = gicr_stride ? gicr_stride : ((typer & 2) ? 0x40000 : GICR_FRAME_SIZE);
+		if (step > gicr_size - offset) break;
+		offset += step;
 	}
 	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
 }
@@ -437,6 +611,12 @@ gic_v3_irq_cpu_init(void)
 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
 		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
 		gicr_size = reg[3];
+		if (gicr_size < GICR_FRAME_SIZE) panic("gic: redistributor window too small");
+		if (SecureDTGetProperty(entry, "redistributor-stride", &prop, &prop_size) == kSuccess) {
+			if (prop_size != sizeof(uint64_t) || !gic_v3_stride_valid(*(const uint64_t *)prop, gicr_size))
+				panic("gic: invalid redistributor stride");
+			gicr_stride = *(const uint64_t *)prop;
+		}
 		if (gicd_base == 0 || gicr_base == 0) {
 			panic("gic: cannot map the distributor/redistributor");
 		}
@@ -503,6 +683,8 @@ gic_v3_irq_cpu_init(void)
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
 	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	kprintf("gic: cpu %d MPIDR=0x%llx redistributor_offset=0x%llx stride=0x%llx\n", cpu,
+	    __builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL, (uint64_t)(gicr - gicr_base), gicr_stride);
 }
 
 #endif /* GENERIC_GIC_V3_IRQ */

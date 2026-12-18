@@ -1,0 +1,9 @@
+driver ACE6_S3910
+	file bsd/dev/hakios.ace6_s3910.c
+	default n
+	help Ace6-only Synaptics S3910 software SPI input, enabled by this device profile; touchscreen=0 disables it
+
+driver ACE6_BUTTONS
+	file bsd/dev/hakios.ace6_buttons.c
+	default n
+	help Ace6-only PON power/volume-up and PM8550 GPIO6 volume-down, observer reads only; buttons=0 disables it

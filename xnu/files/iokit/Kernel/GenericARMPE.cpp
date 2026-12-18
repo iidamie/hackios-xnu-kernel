@@ -32,7 +32,32 @@ void psci_smp_init(void);
 kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
+void psci_smp_diagnostic(void);
 void gic_v3_irq_signal(uint32_t phys_id);
+#ifdef HAKIOS_ACE6_GPU_INPUTS
+void hakios_ace6_gpu_inputs_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_NATIVE_MEMORY
+void hakios_ace6_gpu_native_memory_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_IRQ
+void hakios_ace6_gpu_irq_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_S0
+void hakios_ace6_gpu_s0_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_RPMH
+void hakios_ace6_gpu_rpmh_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_POWER_SURVEY
+void hakios_ace6_gpu_power_survey_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_CLOCK
+void hakios_ace6_gpu_clock_init(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
+int hakios_ace6_gpu_client_bootstrap(void);
+#endif
 }
 
 /*
@@ -292,6 +317,9 @@ GenericARMPE::start(IOService * provider)
 		}
 		if (count > 1) {
 			IOLog("GenericARMPE: %u of %u processors are running\n", processor_avail_count, count);
+			uint32_t diagnostic = 0;
+			if (PE_parse_boot_argn("ace6_smp_probe", &diagnostic, sizeof(diagnostic)) && diagnostic == 1)
+				psci_smp_diagnostic();
 		}
 	}
 
@@ -303,6 +331,31 @@ GenericARMPE::start(IOService * provider)
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleKeyStoreStart();
 	MiniIONetworkStackStart();
+#ifdef HAKIOS_ACE6_GPU_INPUTS
+	hakios_ace6_gpu_inputs_init();
+#endif
+#ifdef HAKIOS_ACE6_GPU_NATIVE_MEMORY
+	hakios_ace6_gpu_native_memory_init();
+#endif
+#ifdef HAKIOS_ACE6_GPU_IRQ
+	hakios_ace6_gpu_irq_init();
+#endif
+#ifdef HAKIOS_ACE6_GPU_S0
+	hakios_ace6_gpu_s0_init();
+#endif
+#ifdef HAKIOS_ACE6_GPU_RPMH
+	hakios_ace6_gpu_rpmh_init();
+#endif
+#ifdef HAKIOS_ACE6_GPU_POWER_SURVEY
+	hakios_ace6_gpu_power_survey_init();
+#endif
+#ifdef HAKIOS_ACE6_GPU_CLOCK
+#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
+	if (!hakios_ace6_gpu_client_bootstrap()) hakios_ace6_gpu_clock_init();
+#else
+	hakios_ace6_gpu_clock_init();
+#endif
+#endif
 	return true;
 }
 

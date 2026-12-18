@@ -1,0 +1,21 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer GroupResults { uint group_sum[]; };
+layout(set=0,binding=1,std430) writeonly buffer FinalResult { uint total[]; };
+shared uint subgroup_partial[64];
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint value=lane<16u?group_sum[lane]:0u;
+    uint subgroup_sum=subgroupAdd(value);
+    if(gl_SubgroupInvocationID==0u) subgroup_partial[gl_SubgroupID]=subgroup_sum;
+    barrier();
+    uint group_count=gl_NumSubgroups;
+    uint partial=0u;
+    if(gl_SubgroupID==0u) {
+        for(uint group=gl_SubgroupInvocationID;group<group_count;group+=gl_SubgroupSize)
+            partial+=subgroup_partial[group];
+    }
+    uint total_sum=subgroupAdd(partial);
+    if(lane==0u) total[0]=total_sum;
+}

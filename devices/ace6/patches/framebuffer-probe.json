@@ -1,0 +1,25 @@
+{
+  "xnu_base_revision": "c54f35ca767986246321eb901baf8f5ff7923f6a",
+  "applies_after": "Ace6 early-startup patch",
+  "patch_sha256": "3f090e243e5ac796a9f912645dbdbe0c3a442201b66f9999f1b6af665e22280d",
+  "files": {
+    "iokit/Kernel/MiniIOMobileFramebuffer.cpp": {
+      "before_sha256": "38c2099ee1fa44654eaca331fab7a9da5ab0ceb6549c29e218aca82a60aacb69",
+      "after_sha256": "f763b4f8e0aff3f86fb0bfbf3b6824ef427fbe6a9608adcd67a86ee7f0c55674"
+    },
+    "osfmk/arm64/loader_return.c": {
+      "before_sha256": "946c0d0b42db72776ceb0a6f0f24c1097d3b9150123086682e2b11fbe26629c2",
+      "after_sha256": "a6134c89da010488d8488b26d430c4b85ba40061ecc86ec9ed9b7b9c95218943"
+    },
+    "osfmk/kern/startup.c": {
+      "before_sha256": "750ff3c6f634a0f61b06d5ee7ee094a2322d7109a76b5dfaf6e0f8660163c2ec",
+      "after_sha256": "9608a9f51712511bcc73195a1662ccc97c4227a6673edc167ab0b995e9d891b6"
+    }
+  },
+  "new_file": {
+    "path": "iokit/Kernel/Ace6FramebufferProbe.inc",
+    "source_sha256": "ed83eb166b7392c000b1a3660279eb0b8d97b47a2f82ec2fa78e1d2bdb0376eb"
+  },
+  "checkpoint": 75,
+  "scope": "Pre-BSD bounded boot-framebuffer mapping and color-band probe; no display-controller registers"
+}

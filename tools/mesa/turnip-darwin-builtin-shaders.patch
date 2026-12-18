@@ -1,0 +1,132 @@
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -209,9 +209,6 @@
+ /* This struct defines the layout of the global_bo */
+ struct tu6_global
+ {
+-   /* clear/blit shaders */
+-   uint32_t shaders[TU_BLIT_SHADER_SIZE];
+-
+    uint32_t seqno_dummy;          /* dummy seqno for CP_EVENT_WRITE */
+    uint32_t _pad0;
+    volatile uint32_t vsc_draw_overflow;
+@@ -375,6 +372,7 @@
+    /* Lazily allocated, protected by the device mutex. */
+    struct tu_bo *tess_bo;
+ 
++   struct tu_bo *global_shader_bo;
+    struct ir3_shader_variant *global_shader_variants[GLOBAL_SH_COUNT];
+    struct ir3_shader *global_shaders[GLOBAL_SH_COUNT];
+    uint64_t global_shader_va[GLOBAL_SH_COUNT];
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -18,7 +18,7 @@
+ 
+ struct tu_rect2d_float;
+ 
+-void tu_init_clear_blit_shaders(struct tu_device *dev);
++VkResult tu_init_clear_blit_shaders(struct tu_device *dev);
+ 
+ void tu_destroy_clear_blit_shaders(struct tu_device *dev);
+ 
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3055,7 +3055,11 @@
+    if (result != VK_SUCCESS)
+       goto fail_null_accel_struct;
+ #endif
+-   tu_init_clear_blit_shaders(device);
++   result = tu_init_clear_blit_shaders(device);
++   if (result != VK_SUCCESS) {
++      vk_startup_errorf(device->instance, result, "clear/blit shaders");
++      goto fail_null_accel_struct;
++   }
+ 
+    if (device->vk.enabled_features.accelerationStructure &&
+        device->vk.enabled_features.nullDescriptor) {
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1087,8 +1087,7 @@
+ compile_shader(struct tu_device *dev, struct nir_shader *nir,
+                unsigned consts, unsigned *offset, enum global_shader idx)
+ {
+-   /* A provisioned variant bypasses NIR/compiler work while retaining the
+-    * original global-BO upload, addresses and command emission below. */
++   /* A provisioned variant bypasses NIR/compiler work before upload. */
+    struct ir3_shader_variant *so = dev->builtin_variants[idx];
+    struct ir3_shader *sh = NULL;
+    if (so) {
+@@ -1121,21 +1120,36 @@
+       so = ir3_shader_get_variant(sh, &key, false, false, NULL, NULL);
+    }
+ 
+-   struct tu6_global *global = dev->global_bo_map;
+-
+-   assert(*offset + so->info.sizedwords <= ARRAY_SIZE(global->shaders));
++   struct tu_bo *shader_bo = dev->global_shader_bo;
++   uint32_t *shader_words = (uint32_t *)shader_bo->map;
++
++   assert(*offset + so->info.sizedwords <= TU_BLIT_SHADER_SIZE);
+    dev->global_shaders[idx] = sh;
+    dev->global_shader_variants[idx] = so;
+-   memcpy(&global->shaders[*offset], so->bin,
++   memcpy(&shader_words[*offset], so->bin,
+           sizeof(uint32_t) * so->info.sizedwords);
+-   dev->global_shader_va[idx] = dev->global_bo->iova +
+-      offsetof_arr(struct tu6_global, shaders, *offset);
++   dev->global_shader_va[idx] = shader_bo->iova + sizeof(uint32_t) * *offset;
+    *offset += align(so->info.sizedwords, 32);
+ }
+ 
+-void
++VkResult
+ tu_init_clear_blit_shaders(struct tu_device *dev)
+ {
++   /* The global BO contains counters and scratch written by the GPU.
++    * Keep executable clear/blit code in a separate GPU-read-only BO. */
++   VkResult result = tu_bo_init_new(
++      dev, NULL, &dev->global_shader_bo, TU_BLIT_SHADER_SIZE * sizeof(uint32_t),
++      (enum tu_bo_alloc_flags)(TU_BO_ALLOC_GPU_READ_ONLY |
++                               TU_BO_ALLOC_ALLOW_DUMP |
++                               TU_BO_ALLOC_INTERNAL_RESOURCE),
++      "clear_blit_shaders");
++   if (result != VK_SUCCESS)
++      return result;
++
++   result = tu_bo_map(dev, dev->global_shader_bo, NULL);
++   if (result != VK_SUCCESS)
++      return result;
++
+    unsigned offset = 0;
+    compile_shader(dev, build_blit_vs_shader(), 3, &offset, GLOBAL_SH_VS_BLIT);
+    compile_shader(dev, build_multi_blit_vs_shader(), 3, &offset, GLOBAL_SH_VS_MULTI_BLIT);
+@@ -1148,6 +1162,7 @@
+       compile_shader(dev, build_clear_fs_shader(num_rts), num_rts, &offset,
+                      (enum global_shader) (GLOBAL_SH_FS_CLEAR0 + num_rts));
+    }
++   return VK_SUCCESS;
+ }
+ 
+ void
+@@ -1159,6 +1174,10 @@
+    }
+    ralloc_free(dev->builtin_cache_owner);
+    dev->builtin_cache_owner = NULL;
++   if (dev->global_shader_bo) {
++      tu_bo_finish(dev, dev->global_shader_bo);
++      dev->global_shader_bo = NULL;
++   }
+ }
+ 
+ enum r3d_type {
+--- a/src/freedreno/vulkan/tu_builtin_cache.cc
++++ b/src/freedreno/vulkan/tu_builtin_cache.cc
+@@ -167,7 +167,7 @@
+    uint64_t words = 0;
+    for (unsigned i = 0; i < GLOBAL_SH_COUNT; ++i)
+       words += align(variants[i]->info.sizedwords, 32);
+-   return words <= ARRAY_SIZE(((struct tu6_global *)0)->shaders) &&
++   return words <= TU_BLIT_SHADER_SIZE &&
+           !in.overrun && in.current == in.end;
+ }
+ 

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Ace6Diagnostic
+  FILE_GUID = F7864209-E461-4F5F-9D57-A917237C3CB7
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = Ace6DiagnosticEntry
+[Sources]
+  Diagnostic.c
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  BaseLib
+  CacheMaintenanceLib
+  BaseMemoryLib
+  DxeServicesLib
+  DxeServicesTableLib
+  PrintLib
+  SerialPortLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+  gEfiCpuArchProtocolGuid
+  gEfiLoadedImageProtocolGuid
+[Depex]
+  gEfiGraphicsOutputProtocolGuid AND gEfiCpuArchProtocolGuid

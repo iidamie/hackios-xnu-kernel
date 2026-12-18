@@ -1,0 +1,352 @@
+--- a/drivers/iokit/MiniIOSurface.h
++++ b/drivers/iokit/MiniIOSurface.h
+@@ -207,6 +207,11 @@
+ 		return start <= info.allocSize && length <= info.allocSize - start;
+ 	}
+ 	void updateValuesState(void);
++
++	// Appended to preserve the offsets used by other common XNU objects.
++	uint32_t                        desktopWriters = 0, desktopReaders = 0;
++	bool                            desktopInvalid = false;
++	uint64_t                        desktopGeneration = 0;
+ };
+ 
+ /*
+@@ -233,6 +238,8 @@
+ void            MiniIOSurfaceClearKept(void);
+ /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
+ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
++bool            MiniIOSurfaceAcquireDesktopRead(MiniIOSurface **, unsigned, uint64_t deadline, uint64_t *generations);
++void            MiniIOSurfaceReleaseDesktopRead(MiniIOSurface **, unsigned);
+ MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+ void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+ /*
+--- a/drivers/iokit/MiniIOSurface.cpp
++++ b/drivers/iokit/MiniIOSurface.cpp
+@@ -28,6 +28,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <libkern/c++/OSSymbol.h>
+ #include <kern/thread_call.h>
++#include <kern/clock.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <sys/sysctl.h>
+@@ -73,6 +74,8 @@
+ 	kSurfaceMethodEventRemoveListener = 41, /* in the listener */
+ 	kSurfaceMethodDetachModeCode    = 43,
+ 	kSurfaceMethodSetOwnershipIdentity = 44,
++	kSurfaceMethodDesktopBegin      = 0xace601,
++	kSurfaceMethodDesktopFinish     = 0xace602,
+ 	kSurfaceMethodSetCoreVideoBridgedKeys = 54,     /* in: 12 bytes, then the keys as a binary-serialized array */
+ 	kSurfaceMethodQueryTransactionList = 58,        /* in: surface, the list's address, its room, 2 more; out: 3 counts */
+ };
+@@ -120,6 +123,8 @@
+  */
+ static OSArray *        gBridgedKeys;
+ static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surface number; [0] unused */
++static uint8_t          gDesktopWake;
++extern "C" bool Ace6DesktopPresentCaller(task_t task);
+ static uint32_t         gSurfaceNext = 1;
+ extern "C" uint64_t     hakios_gpu_trim_all(void);     /* (BoardGPU.cpp) */
+ static uint32_t         gSurfaceCount;
+@@ -1256,6 +1261,65 @@
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++// The render server announces writes before committing them. Display reads
++// and new GPU writes are mutually exclusive; waiting for a GPU writer is
++// done only on the framebuffer worker, after freeing the swap queue slot.
++bool
++MiniIOSurfaceAcquireDesktopRead(MiniIOSurface **surfaces, unsigned count, uint64_t deadline, uint64_t *generations)
++{
++	IOLockLock(gSurfaceLock);
++	for (;;) {
++		bool waiting = false, invalid = false;
++		for (unsigned i = 0; i < count; i++) {
++			if (!surfaces[i]) continue;
++			waiting |= surfaces[i]->desktopWriters != 0;
++			invalid |= surfaces[i]->desktopWriters == 0 && surfaces[i]->desktopInvalid;
++		}
++		if (invalid || (waiting && mach_absolute_time() >= deadline)) {
++			IOLockUnlock(gSurfaceLock);
++			return false;
++		}
++		if (!waiting) break;
++		IOLockSleepDeadline(gSurfaceLock, &gDesktopWake, deadline, THREAD_UNINT);
++	}
++	for (unsigned i = 0; i < count; i++) {
++		if (!surfaces[i]) continue;
++		++surfaces[i]->desktopReaders;
++		generations[i] = surfaces[i]->desktopGeneration;
++	}
++	IOLockUnlock(gSurfaceLock);
++	return true;
++}
++
++void
++MiniIOSurfaceReleaseDesktopRead(MiniIOSurface **surfaces, unsigned count)
++{
++	IOLockLock(gSurfaceLock);
++	for (unsigned i = 0; i < count; i++) if (surfaces[i]) --surfaces[i]->desktopReaders;
++	IOLockWakeup(gSurfaceLock, &gDesktopWake, false);
++	IOLockUnlock(gSurfaceLock);
++}
++
++struct DesktopSurfaceJob {
++	enum : unsigned { MaxTargets = 32, MaxJobs = 64 };
++	uint64_t token = 0;
++	unsigned count = 0;
++	IOSurfaceSendRight *rights[MaxTargets]{};
++	DesktopSurfaceJob *next = nullptr;
++	~DesktopSurfaceJob() {
++		for (unsigned i = 0; i < count; i++) rights[i]->release();
++	}
++	// Caller holds gSurfaceLock. Errors and disconnects never publish pixels.
++	void end(bool valid) {
++		for (unsigned i = 0; i < count; i++) {
++			auto *s = rights[i]->surface;
++			s->desktopInvalid |= !valid;
++			if (valid && !s->desktopInvalid) ++s->desktopGeneration;
++			--s->desktopWriters;
++		}
++	}
++};
++
+ class IOCoreSurfaceRoot : public IOService
+ {
+ 	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
+@@ -1341,6 +1405,13 @@
+ 	uint32_t                        fRefCount;
+ 	uint32_t                        fRefCapacity;
+ 	IOExternalTrap                  fTraps[kSurfaceTrapCount];
++	DesktopSurfaceJob *fDesktopJobs = nullptr;
++	uint64_t fDesktopToken = 0;
++	unsigned fDesktopCount = 0;
++	bool fDesktopAllowed = false, fDesktopClosing = false;
++	IOReturn desktopBegin(IOExternalMethodArguments *args);
++	IOReturn desktopFinish(IOExternalMethodArguments *args);
++	void desktopClose();
+ 	/* Under gEventLock. */
+ 	struct {
+ 		uint64_t                key;            /* the listener object's address (its reference's refcon); 0: a free place */
+@@ -1419,6 +1490,10 @@
+ 	 * to another and exits is gone before the connection is, and the other's calls -- refused once it has closed, but one
+ 	 * may be on its way -- must not find a task that has been freed)
+ 	 */
++	if (type == 0xace6) {
++		fDesktopAllowed = Ace6DesktopPresentCaller(owningTask);
++		if (!fDesktopAllowed) return false;
++	}
+ 	fTask = owningTask;
+ 	task_reference(fTask);
+ 	{
+@@ -1455,8 +1530,104 @@
+ }
+ 
+ IOReturn
++IOSurfaceRootUserClient::desktopBegin(IOExternalMethodArguments *args)
++{
++	if (!fDesktopAllowed || current_task() != fTask) return kIOReturnNotPermitted;
++	const auto bytes = args->structureInputSize;
++	const auto *ports = static_cast<const mach_port_name_t *>(args->structureInput);
++	if (!ports || bytes == 0 || bytes % sizeof(*ports) || bytes / sizeof(*ports) > DesktopSurfaceJob::MaxTargets ||
++	    args->scalarInputCount != 0 || args->scalarOutputCount != 1 || args->structureOutputSize) return kIOReturnBadArgument;
++	auto *job = new DesktopSurfaceJob;
++	if (!job) return kIOReturnNoMemory;
++	for (unsigned i = 0; i < bytes / sizeof(*ports); i++) {
++		OSObject *obj = nullptr;
++		const auto status = copyObjectForPortNameInTask(fTask, ports[i], &obj);
++		auto *right = OSDynamicCast(IOSurfaceSendRight, obj);
++		bool valid = status == kIOReturnSuccess && right && right->surface;
++		for (unsigned j = 0; valid && j < job->count; j++)
++			valid = job->rights[j]->surface != right->surface;
++		if (!valid) {
++			OSSafeReleaseNULL(obj);
++			delete job;
++			return kIOReturnBadArgument;
++		}
++		job->rights[job->count++] = right;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(30, NSEC_PER_MSEC, &deadline);
++	IOReturn result = kIOReturnNoResources;
++	IOLockLock(gSurfaceLock);
++	while (!fDesktopClosing && fDesktopCount < DesktopSurfaceJob::MaxJobs && fDesktopToken != UINT64_MAX) {
++		bool reading = false;
++		for (unsigned i = 0; i < job->count; i++) reading |= job->rights[i]->surface->desktopReaders != 0;
++		if (reading) {
++			if (mach_absolute_time() >= deadline) { result = kIOReturnTimeout; break; }
++			IOLockSleepDeadline(gSurfaceLock, &gDesktopWake, deadline, THREAD_UNINT);
++			continue;
++		}
++		for (unsigned i = 0; i < job->count; i++) {
++			auto *s = job->rights[i]->surface;
++			if (s->desktopWriters++ == 0) s->desktopInvalid = false;
++		}
++		job->token = ++fDesktopToken;
++		job->next = fDesktopJobs;
++		fDesktopJobs = job;
++		++fDesktopCount;
++		args->scalarOutput[0] = job->token;
++		result = kIOReturnSuccess;
++		break;
++	}
++	IOLockUnlock(gSurfaceLock);
++	if (result != kIOReturnSuccess) delete job;
++	return result;
++}
++
++IOReturn
++IOSurfaceRootUserClient::desktopFinish(IOExternalMethodArguments *args)
++{
++	if (!fDesktopAllowed || current_task() != fTask) return kIOReturnNotPermitted;
++	if (args->scalarInputCount != 2 || args->scalarOutputCount || args->structureInputSize ||
++	    args->structureOutputSize || !args->scalarInput[0] || args->scalarInput[1] > 1)
++		return kIOReturnBadArgument;
++	IOLockLock(gSurfaceLock);
++	DesktopSurfaceJob **link = &fDesktopJobs;
++	while (*link && (*link)->token != args->scalarInput[0]) link = &(*link)->next;
++	auto *job = *link;
++	if (job) {
++		*link = job->next;
++		--fDesktopCount;
++		job->end(args->scalarInput[1] == 1);
++		IOLockWakeup(gSurfaceLock, &gDesktopWake, false);
++	}
++	IOLockUnlock(gSurfaceLock);
++	if (!job) return kIOReturnNotFound;
++	delete job;
++	return kIOReturnSuccess;
++}
++
++void
++IOSurfaceRootUserClient::desktopClose()
++{
++	if (!fDesktopAllowed) return;
++	IOLockLock(gSurfaceLock);
++	fDesktopClosing = true;
++	auto *jobs = fDesktopJobs;
++	fDesktopJobs = nullptr;
++	fDesktopCount = 0;
++	for (auto *job = jobs; job; job = job->next) job->end(false);
++	IOLockWakeup(gSurfaceLock, &gDesktopWake, false);
++	IOLockUnlock(gSurfaceLock);
++	while (jobs) {
++		auto *next = jobs->next;
++		delete jobs;
++		jobs = next;
++	}
++}
++
++IOReturn
+ IOSurfaceRootUserClient::clientClose(void)
+ {
++	desktopClose();
+ 	/* (first: whoever else has the connection -- it was handed on -- is not served in the place of the program that is gone) */
+ 	IOLockLock(gSurfaceLock);
+ 	fClosed = true;
+@@ -1476,6 +1647,7 @@
+ void
+ IOSurfaceRootUserClient::free(void)
+ {
++	desktopClose();
+ 	if (fRefs != NULL) {
+ 		if (gSurfaceLock != NULL) {
+ 			IOLockLock(gSurfaceLock);
+@@ -2383,6 +2555,10 @@
+ 	}
+ 
+ 	switch (selector) {
++	case kSurfaceMethodDesktopBegin:
++		return desktopBegin(args);
++	case kSurfaceMethodDesktopFinish:
++		return desktopFinish(args);
+ 	case kSurfaceMethodInit:
+ 		return methodInit(args);
+ 	case kSurfaceMethodCreate:
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -163,6 +163,7 @@
+  * panel is worked out from the four of the picture around where it falls (bilinear).
+  */
+ static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
++static TUNABLE(uint32_t, gAce6DesktopDiscovery, "ace6_metal_discovery", 0);
+ static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+ /*
+@@ -2432,6 +2433,31 @@
+ 			return;
+ 		}
+ 	}
++	const auto popSwap = [&] {
++		IOLockLock(fSwapLock);
++		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
++		fSwapsWaiting--;
++		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
++		IOLockUnlock(fSwapLock);
++	};
++	const bool desktopRead = gAce6DesktopDiscovery == 3;
++	uint64_t generations[SWAP_LAYERS]{};
++	if (desktopRead) {
++		// A producer may need to enqueue while this frame waits for its write.
++		popSwap();
++		uint64_t deadline;
++		clock_interval_to_deadline(120, NSEC_PER_MSEC, &deadline);
++		if (!MiniIOSurfaceAcquireDesktopRead(surfaces, SWAP_LAYERS, deadline, generations)) {
++			fStatWaiting += mach_absolute_time() - began;
++			fStatLost++;
++			static uint32_t retainedReports;
++			if (retainedReports++ < 32) {
++				hakios_tl("ACE6 DESKTOP DISPLAY RETAIN swap=%u surface=%u\n",
++				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(0)));
++			}
++			return;
++		}
++	}
+ 	fStatWaiting += mach_absolute_time() - began;
+ 	began = ready = mach_absolute_time();
+ 	if (gOnTheBeat) {
+@@ -2473,7 +2499,7 @@
+ 	 * no other made, and that one on the panel: then, as without flipping, behind the readout) */
+ 	uint64_t unusedAddress;
+ 	const bool intoShown = fFlipCount == 1 && fFrontSurface == NULL && fPendingSurface == NULL &&
+-	    (fPending == FLIP_NONE || fPending == 0) && scanoutOf(swap, surfaces, &unusedAddress) == NULL;
++	    (fPending == FLIP_NONE || fPending == 0) && (desktopRead || scanoutOf(swap, surfaces, &unusedAddress) == NULL);
+ 	if (gPanel.ok && fGraphics && (fFlipCount == 0 || intoShown)) {
+ 		scanObserve();
+ 		if (gPanel.ok) {
+@@ -2539,7 +2565,7 @@
+ 	if (fFlipCount != 0 && fGraphics) {
+ 		flipSettle();
+ 		if (fFlipCount != 0) {
+-			scanned = scanoutOf(swap, surfaces, &scannedAt);
++			if (!desktopRead) scanned = scanoutOf(swap, surfaces, &scannedAt);
+ 			if (scanned == NULL) {
+ 				flipTo = flipBack();
+ 				fBase = fFlipVirt[flipTo];
+@@ -2731,14 +2757,20 @@
+ 	 * Only now is the frame in the panel's memory: the swap after it may be handed over. Given back any
+ 	 * earlier, the window server would draw a frame more ahead of the panel than fb_queue says.
+ 	 */
+-	IOLockLock(fSwapLock);
+-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+-	fSwapsWaiting--;
+-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+-	IOLockUnlock(fSwapLock);
++	if (!desktopRead) popSwap();
+ 	drawn = mach_absolute_time();
+ 	if (recorded != NULL) {
+ 		record(recorded);
++	}
++	if (desktopRead) {
++		static uint32_t samples;
++		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
++			if (!generations[layer] || samples >= 32) continue;
++			samples++;
++			hakios_tl("ACE6 DESKTOP DISPLAY swap=%u layer=%u surface=%u generation=%llu\n",
++			    swapWord(swap, SWAP_ID), layer, swapWord(swap, SWAP_SURFACE(layer)), generations[layer]);
++		}
++		MiniIOSurfaceReleaseDesktopRead(surfaces, SWAP_LAYERS);
+ 	}
+ 	fSwapsShown++;
+ 	if (gTouchLat) {

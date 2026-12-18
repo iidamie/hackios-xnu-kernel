@@ -1,0 +1,128 @@
+--- a/adreno8_zap.c
++++ b/adreno8_zap.c
+@@ -5,6 +5,22 @@
+  */
+ #include "adreno8_private.h"
+ #include "adreno8_zap_private.h"
++#include <vm/pmap.h>
++#include "ExactZapWindow.h"
++extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
++extern unsigned int pmap_cache_attributes(ppnum_t);
++
++_Static_assert(ADRENO8_ZAP_BASE == 0x9b09a000ULL, "PLQ110 fixed window");
++
++static void
++zap_trace(const char *event)
++{
++	uint32_t trace = 0;
++	if (PE_parse_boot_argn("ace6_gpu_trace", &trace, sizeof(trace)) && trace) {
++		adreno8_say("direct: ZAP %s\n", event);
++		adreno8_sleep_ms(550);
++	}
++}
+ 
+ #define printf adreno8_say
+ 
+@@ -128,7 +144,7 @@
+ {
+ 	struct adreno8_zap_image image;
+ 	uint64_t size = 0, physical;
+-	vm_offset_t metadata_view, target;
++	uint64_t target = 0;
+ 	int disk = 0;
+ 	const uint8_t *data;
+ 
+@@ -143,6 +159,12 @@
+ 		printf("adreno8: zap: invalid or missing combined gen80000 MBN\n");
+ 		return false;
+ 	}
++	/* Match Ace6ZapMetadata and the one-shot common window contract. */
++	if (PAGE_SIZE != 16384 || image.count != 1 || image.memory_size != 4096 ||
++	    image.header_size + image.hash_size != 4044 || image.segments[0].file_size != 948) {
++		return false;
++	}
++	zap_trace("PLQ110 image parsed");
+ 	/* Retain the page after any PAS call: TZ may still protect it after a failed call. */
+ 	if (kmem_alloc(kernel_map, &zap_metadata, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+ 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+@@ -150,32 +172,57 @@
+ 	}
+ 	zap_attempted = true;
+ 	physical = kvtophys(zap_metadata);
+-	if (physical == 0 || (physical & 4095) || kvtophys(zap_metadata + 4095) != physical + 4095) {
+-		return false;
+-	}
+-	adreno8_to_memory(zap_metadata, PAGE_SIZE);
+-	metadata_view = ml_io_map_wcomb(physical, ADRENO8_ZAP_METADATA_MAX);
+-	target = ml_io_map_wcomb(ADRENO8_ZAP_BASE, image.memory_size);
+-	if (metadata_view == 0 || target == 0) {
+-		return false;
+-	}
+-	memcpy((void *)metadata_view, data, image.header_size);
+-	memcpy((void *)(metadata_view + image.header_size), data + image.hash_offset, image.hash_size);
++	if (!physical || (physical & (PAGE_SIZE - 1)) || physical >= (1ULL << 36) ||
++	    kvtophys(zap_metadata + PAGE_SIZE - 1) != physical + PAGE_SIZE - 1) {
++		return false;
++	}
++	/* Change attributes on the owned page, avoiding a second kernel alias. */
++	ppnum_t page = (ppnum_t)(physical >> PAGE_SHIFT);
++	pmap_set_cache_attributes(page, VM_WIMG_WCOMB);
++	if ((pmap_cache_attributes(page) & VM_WIMG_MASK) != VM_WIMG_WCOMB) {
++		return false;
++	}
++	memset((void *)zap_metadata, 0, PAGE_SIZE);
++	memcpy((void *)zap_metadata, data, image.header_size);
++	memcpy((void *)(zap_metadata + image.header_size), data + image.hash_offset, image.hash_size);
+ 	adreno8_settle();
++	zap_trace("native WC metadata ready");
+ 	printf("adreno8: zap: metadata %#x bytes, %u segments, reserved %#llx + %#x\n",
+ 	    image.header_size + image.hash_size, image.count, ADRENO8_ZAP_BASE, image.memory_size);
+-	if (!zap_pas(0x42000201, 0x82, physical, 0) ||
+-	    !zap_pas(0x42000202, 3, ADRENO8_ZAP_BASE, image.memory_size)) {
+-		return false;
+-	}
+-	for (unsigned i = 0; i < image.count; i++) {
+-		const struct adreno8_zap_segment *segment = &image.segments[i];
+-		vm_offset_t at = target + segment->address - image.minimum;
+-		memcpy((void *)at, data + segment->file_offset, segment->file_size);
+-		memset((void *)(at + segment->file_size), 0, segment->memory_size - segment->file_size);
+-	}
+-	adreno8_settle();
+-	if (!zap_pas(0x42000205, 1, 0, 0)) {
++	if (!zap_pas(0x42000201, 0x82, physical, 0)) {
++		return false;
++	}
++	zap_trace("PAS init complete");
++	if (!zap_pas(0x42000202, 3, ADRENO8_ZAP_BASE, image.memory_size)) {
++		return false;
++	}
++	zap_trace("PAS memory setup complete");
++	if (hakios_ace6_zap_window_open(&target)) {
++		printf("adreno8: zap: window open failed, code %u\n", hakios_ace6_zap_window_report()->code);
++		return false;
++	}
++	bool valid = target && !(target & (PAGE_SIZE - 1));
++	if (valid) {
++		const struct adreno8_zap_segment *segment = &image.segments[0];
++		const uint8_t *payload = data + segment->file_offset;
++		memset((void *)target, 0, image.memory_size);
++		memcpy((void *)target, payload, segment->file_size);
++		adreno8_settle();
++		const volatile uint8_t *view = (const volatile uint8_t *)target;
++		for (uint32_t i = 0; i < image.memory_size; i++) {
++			if (view[i] != (i < segment->file_size ? payload[i] : 0)) {
++				valid = false;
++				break;
++			}
++		}
++		adreno8_settle();
++	}
++	if (valid) {
++		zap_trace("single-page readback complete");
++	}
++	/* No target access after AUTH. Close even on readback or PAS failure. */
++	bool authenticated = valid && zap_pas(0x42000205, 1, 0, 0);
++	if (hakios_ace6_zap_window_close() || !authenticated) {
+ 		return false;
+ 	}
+ 	zap_authenticated = true;

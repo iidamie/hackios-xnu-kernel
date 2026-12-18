@@ -1,0 +1,30 @@
+--- a/drivers/iokit/MiniIOMobileFramebuffer.cpp
++++ b/drivers/iokit/MiniIOMobileFramebuffer.cpp
+@@ -3454,6 +3454,13 @@ publishAccelerator(IOService * provider)
+ 	uint32_t metal = 0;
+ 	bool hasMetal = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
+ 	bool hasArcturus = !hasMetal && PE_parse_boot_argn("arcturus", &metal, sizeof(metal)) && metal != 0;
++	uint32_t ace6Discovery = 0, ace6Client = 0, ace6Desktop = 0;
++	bool hasAce6 = !hasMetal && !hasArcturus &&
++	    PE_parse_boot_argn("ace6_metal_discovery", &ace6Discovery, sizeof(ace6Discovery)) &&
++	    PE_parse_boot_argn("ace6_gpu_client", &ace6Client, sizeof(ace6Client)) && ace6Client == 18;
++	hasAce6 = hasAce6 && (ace6Discovery == 2 || (ace6Discovery == 3 &&
++	    PE_parse_boot_argn("ace6_desktop_metal", &ace6Desktop, sizeof(ace6Desktop)) &&
++	    ace6Desktop == 1));
+ 
+ 	gAcceleratorTakesProperties = hasMetal || hasArcturus;
+ 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
+@@ -3461,7 +3468,12 @@ publishAccelerator(IOService * provider)
+ 		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
+ 		accelerator->setProperty("ArcturusRenderer", "Adreno 642L Tile-First");
+ 		/* (before registerService: whoever finds the service finds it with them) */
+-		if (gAcceleratorTakesProperties) {
++		if (hasAce6) {
++			accelerator->setProperty(kAcceleratorPluginNameKey, "HakiosMetal");
++			accelerator->setProperty(kAcceleratorPluginClassNameKey, "NativeAdrenoMetalDevice");
++			IOLog("ACE6 SYSTEM METAL ACCELERATOR mode=%s plugin=HakiosMetal\n",
++			    ace6Discovery == 3 ? "desktop" : "probe");
++		} else if (gAcceleratorTakesProperties) {
+ 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
+ 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
+ 			/* the first line to look for in the log of such a boot */

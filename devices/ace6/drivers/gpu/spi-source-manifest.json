@@ -1,0 +1,13 @@
+{
+  "output": "drivers/gpu/hakios.ace6_gpu_irq.cpp",
+  "output_sha256": "4b9f1c520fb017a4f191f43fa6133d1af6ddef3c259b52b6a90f9d2c2b96913a",
+  "inputs": {
+    "hakios/xnu/files/osfmk/arm64/gic_v3_spi_state.h": "afa5f0d39352be7cf9b719474979e66fb93ddafebeecc3ee507e9eb72a78ad75",
+    "hakios/devices/ace6/gpu/irq/SpiBridge.h": "2c1e3efa19599cbe867554ec66cbb3ef59ee8354933495e5478e55aa22c1a43d",
+    "hakios/devices/ace6/gpu/generated/Ace6GpuInputs.h": "4fc0b51e4fa5f45ae8e62530b07887cb0dd11e5cbb1af714f5e2f7fe237471de",
+    "hakios/devices/ace6/gpu/irq/XnuSpiBinding.inc": "4a2983911ab9cb9a41c93e5efb76c597ff18b17bdd8c00867c25a320a0f83117",
+    "hakios/devices/ace6/gpu/irq/XnuSpiProbe.inc": "8a19a7c03f120cd216224d56837838eb9b88c7bf5413ea0707a377158762eeb5"
+  },
+  "gpu_source_enabled": false,
+  "software_pulse_test_only": true
+}

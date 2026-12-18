@@ -1,0 +1,49 @@
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1393,6 +1393,19 @@
+    tu_thread_render_mode = mode;
+ }
+ 
++static bool
++tu_ace6_desktop_sysmem()
++{
++   /* The Ace 6 compositor sets this before creating its device. Keep
++    * secondary buffers and the primary pass on the same memory path,
++    * including when they are recorded on different threads. */
++   static const bool enabled = [] {
++      const char *value = getenv("ACE6_DESKTOP_METAL");
++      return value && !strcmp(value, "1");
++   }();
++   return enabled;
++}
++
+ static bool
+ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+                      tu_autotune::rp_ctx_t *rp_ctx,
+@@ -1401,7 +1414,8 @@
+    /* TU_DEBUG(SYSMEM) still lets a pass with a transient attachment (below) render in GMEM: in system memory such a pass wrote and
+     * read every transient attachment in DRAM (a 3048x2032 pass with RGBA16F and R32F transients took 9-12 ms of GPU time) and
+     * backed it for good. */
+-   const char sheng_mode = tu_thread_render_mode ? tu_thread_render_mode : tu_sheng_render_mode();
++   const char sheng_mode = tu_ace6_desktop_sysmem() ? 's' :
++      (tu_thread_render_mode ? tu_thread_render_mode : tu_sheng_render_mode());
+    const bool forced_sysmem = sheng_mode == 'g' ? false : sheng_mode == 's' ? true : TU_DEBUG(SYSMEM);
+ 
+    /* can't fit attachments into gmem */
+@@ -2992,9 +3006,14 @@
+ {
+    struct tu_cs *cs = &cmd->draw_cs;
+ 
++   /* Emit a disabled group for the unused path. The NativeAdreno validator
++    * parses all referenced state, including GMEM-only draw states. */
++   struct tu_draw_state gmem_state = {};
++   if (!tu_ace6_desktop_sysmem())
++      gmem_state = tu_emit_input_attachments<CHIP>(cmd, subpass, true);
++
+    tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 6);
+-   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_GMEM,
+-                         tu_emit_input_attachments<CHIP>(cmd, subpass, true));
++   tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_GMEM, gmem_state);
+    tu_cs_emit_draw_state(cs, TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM,
+                          tu_emit_input_attachments<CHIP>(cmd, subpass, false));
+ }

@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+#define ACE6_DESKTOP_RENDER_TYPE 0x43415232u
+#define ACE6_DESKTOP_RENDER_TYPE_TEXT "0x43415232"

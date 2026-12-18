@@ -1,0 +1,25 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4572,6 +4572,12 @@
+  dispatch_resume(timer);
+ }
+ 
++// Default ABI stays iPadOS17. The explicit iOS16 build profile is checked
++// against original 20F66 class metadata; the runtime size gate stays active.
++#ifndef NATIVE_METAL_DEVICE_BASE_BYTES
++#define NATIVE_METAL_DEVICE_BASE_BYTES 536
++#endif
++
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+@@ -4603,7 +4609,7 @@
+ #if defined(__arm64e__)
+  if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
+ #else
+- if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}
++ if(!base || class_getInstanceSize(base)!=NATIVE_METAL_DEVICE_BASE_BYTES){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}
+ #endif
+ #endif
+  if(!base)base=[NSObject class];

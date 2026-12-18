@@ -1,0 +1,241 @@
+--- /dev/null
++++ b/NativeAdrenoPagePolicy.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++/* CPU allocation/cache pages and GPU translation leaves are separate units.
++ * These helpers perform no mapping, register access or cache operation. */
++static inline bool NativeAdrenoCpuPageLayout(uint64_t compiled,uint64_t kernel,uint64_t map,
++                                              uint64_t tcr,uint64_t sctlr,uint64_t ttbr1)
++{
++    if ((compiled!=4096 && compiled!=16384) || kernel!=compiled || map!=compiled || !(sctlr&1)) return false;
++    const unsigned tg0=(unsigned)((tcr>>14)&3),tg1=(unsigned)((tcr>>30)&3);
++    const uint64_t lower=tg0==0?4096:tg0==2?16384:0,upper=tg1==2?4096:tg1==1?16384:0;
++    /* XNU's PAGE_RATIO permits a VM page to cover several hardware leaves.
++     * CPU conversion granules must divide the native VM allocation unit. */
++    return lower && upper && compiled%lower==0 && compiled%upper==0 &&
++           (ttbr1 & (UINT64_C(0x0000ffffffffffff) & ~(upper-1)))!=0;
++}
++static inline bool NativeAdrenoBackingBytes(size_t logical,size_t page,size_t *backing)
++{
++    if (!backing || !logical || (logical&4095) || (page!=4096 && page!=16384) ||
++        logical>SIZE_MAX-(page-1)) return false;
++    *backing=(logical+page-1)&~(page-1);
++    return *backing>=logical;
++}
++static inline bool NativeAdrenoWholeCpuSpan(uint64_t physical,uint64_t bytes,uint64_t page,
++                                           uint64_t base,uint64_t size)
++{
++    return (page==4096 || page==16384) && bytes && !((physical|bytes)&(page-1)) &&
++           physical>=base && physical<=UINT64_MAX-bytes && physical-base<=size && bytes<=size-(physical-base);
++}
+--- a/NativeAdrenoCpu.cpp
++++ b/NativeAdrenoCpu.cpp
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoMemory.h"
+ #include "NativeAdrenoKopt.h"
++#include "NativeAdrenoPagePolicy.h"
+ #include <kern/cpu_data.h>
+ #include <vm/vm_map.h>
+ #include <mach/vm_param.h>
+@@ -37,9 +38,14 @@
+     out->kernel_page_bytes=page_size;
+     out->kernel_map_page_bytes=vm_map_page_size(kernel_map);
+     enable_preemption();
++#ifdef NATIVE_ADRENO_XNU16K
++    bool native=NativeAdrenoCpuPageLayout(PAGE_SIZE,out->kernel_page_bytes,out->kernel_map_page_bytes,
++                                         out->tcr,out->sctlr,out->ttbr1);
++#else
+     bool native=PAGE_SIZE==4096 && out->kernel_page_bytes==4096 && out->kernel_map_page_bytes==4096 &&
+         ((out->tcr>>14)&3)==0 && ((out->tcr>>30)&3)==2 &&
+         (out->sctlr&1) && (out->ttbr1&UINT64_C(0x0000fffffffff000));
++#endif
+     return native?kIOReturnSuccess:kIOReturnUnsupported;
+ }
+ namespace {
+@@ -122,13 +128,12 @@
+     uint64_t pages=0;
+     for(size_t i=0;i<count;++i) {
+         const NativeAdrenoPhysicalSpan &span=spans[i];
+-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
+-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
++        if(!NativeAdrenoWholeCpuSpan(span.physical,span.bytes,PAGE_SIZE,gPhysBase,gPhysSize))return kIOReturnBadArgument;
+         pages+=span.bytes/4096;
+     }
+     for(size_t i=0;i<count;++i)
+-        for(uint64_t offset=0;offset<spans[i].bytes;offset+=4096)
+-            pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)>>12),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
++        for(uint64_t offset=0;offset<spans[i].bytes;offset+=PAGE_SIZE)
++            pmap_set_cache_attributes((ppnum_t)((spans[i].physical+offset)>>PAGE_SHIFT),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
+     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
+     return kIOReturnSuccess;
+@@ -139,13 +144,12 @@
+     const uint64_t began=mach_absolute_time();
+     for(size_t i=0;i<count;++i) {
+         const NativeAdrenoPhysicalSpan &span=spans[i];
+-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
+-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
+-        for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
+-            const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
++        if(!NativeAdrenoWholeCpuSpan(span.physical,span.bytes,PAGE_SIZE,gPhysBase,gPhysSize))return kIOReturnBadArgument;
++        for(uint64_t offset=0;offset<span.bytes;offset+=PAGE_SIZE) {
++            const ppnum_t pn=(ppnum_t)((span.physical+offset)>>PAGE_SHIFT);
+             /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view
+              * dirtied reach DRAM before the GPU reads it. */
+-            if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);++*reset;}
++            if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {pmap_set_cache_attributes(pn,VM_WIMG_WCOMB);*reset+=PAGE_SIZE/4096;}
+         }
+     }
+     __atomic_fetch_add(&native_adreno_reassert_ticks,mach_absolute_time()-began,__ATOMIC_RELAXED);
+--- a/NativeAdrenoMemory.h
++++ b/NativeAdrenoMemory.h
+@@ -73,6 +73,9 @@
+     bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false;
+     bool unzeroed_=false;   /* from the pool, still holding what its last owner left: no device reference until finishPooled succeeded */
+     size_t pool_offset_=0;
++    /* Exclusive native-page backing for a logical 4 KiB-granular BO. */
++    NativeAdrenoPhysicalSpan *cpu_spans_=nullptr;
++    size_t cpu_span_count_=0,cpu_span_capacity_=0,backing_bytes_=0;
+     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+     IOReturn takePooled(size_t bytes,uint64_t limit);
+ public:
+@@ -151,7 +154,7 @@
+      * BO pool: XNU set scattered BOs' pages back to the default attribute (int-160: 123847 pages), never a pool page (int-161: none in
+      * 1280 submissions, while walking the pool's pages took 0.65 ms of each). The submissions' line audit still covers every object. */
+     IOReturn reassertWriteCombined(uint32_t *reset) const
+-    {return write_combined_ && span_count_ && !pooled_?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
++    {return write_combined_ && span_count_ && !pooled_?NativeAdrenoReassertWriteCombined(cpu_spans_?cpu_spans_:spans_,cpu_spans_?cpu_span_count_:span_count_,reset):kIOReturnSuccess;}
+     bool backed() const {return descriptor_ || imported_ || pooled_ || device_;}
+     /* Refuses device references/quarantine; only clears ownership after real
+      * descriptor complete() succeeds. No automatic reset or resource recycling. */
+@@ -169,6 +172,7 @@
+     bool quarantined() const {return quarantined_;}
+     uint32_t deviceReferences() const {return device_references_;}
+     size_t bytes() const {return bytes_;}
++    size_t backingBytes() const {return backing_bytes_?backing_bytes_:bytes_;}
+     size_t spanCount() const {return span_count_;}
+     const NativeAdrenoPhysicalSpan *spans() const {return spans_;}
+     void *mapping() const {return mapping_;}
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -15,6 +15,7 @@
+ #include <IOKit/IOLib.h>
+ #include <kern/task.h>
+ #include <string.h>
++#include "NativeAdrenoPagePolicy.h"
+ 
+ static bool outputWidth(unsigned bits)
+ {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
+@@ -131,10 +132,16 @@
+     if(!bytes || (bytes&4095) || (bytes>>12)>UINT32_MAX || !outputWidth(bits))return kIOReturnBadArgument;
+     NativeAdrenoCpuState cpu{};
+     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
++#ifdef NATIVE_ADRENO_XNU16K
++    const size_t native_page=(size_t)cpu.kernel_page_bytes;
++    if((native_page!=4096 && native_page!=16384) || (bytes&(native_page-1)))return kIOReturnBadArgument;
++#else
++    const size_t native_page=4096;
++#endif
+     const uint64_t limit=UINT64_C(1)<<bits;
+     IOBufferMemoryDescriptor *descriptor=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+         static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|kIOMemoryPhysicallyContiguous,
+-        bytes,(limit-1)&~UINT64_C(4095));
++        bytes,(limit-1)&~uint64_t(native_page-1));
+     if(!descriptor)return kIOReturnNoMemory;
+     status=descriptor->prepare();
+     if(status!=kIOReturnSuccess) {descriptor->release();return status;}
+@@ -142,7 +149,7 @@
+     const addr64_t first=descriptor->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
+     const addr64_t last=descriptor->getPhysicalSegment(bytes-4096,&tail,kIOMemoryMapperNone);
+     unsigned char *virt=static_cast<unsigned char *>(descriptor->getBytesNoCopy());
+-    if(!first || (first&4095) || !virt || ((uintptr_t)virt&4095) || last!=first+bytes-4096 || first>=limit || bytes>limit-first ||
++    if(!first || (first&(native_page-1)) || !virt || ((uintptr_t)virt&(native_page-1)) || last!=first+bytes-4096 || first>=limit || bytes>limit-first ||
+         descriptor->getLength()!=bytes) {
+         (void)descriptor->complete();descriptor->release();return kIOReturnUnsupported;
+     }
+@@ -234,17 +241,36 @@
+         }
+         if(status!=kIOReturnNoResources)return status;
+     }
++#ifdef NATIVE_ADRENO_XNU16K
++    const size_t native_page=(size_t)cpu.kernel_page_bytes;
++#else
++    const size_t native_page=4096;
++#endif
++    size_t backing_bytes=0;
++    if(!NativeAdrenoBackingBytes(bytes,native_page,&backing_bytes) || backing_bytes>256u*1024u*1024u)return kIOReturnNoResources;
+     /* From here on nothing the pool or another BO shares: the caller needs no Memory lock (allocatePooled); the figures are atomic. */
+     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone);
+     if(contiguous)options|=kIOMemoryPhysicallyContiguous;
+-    descriptor_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,bytes,(limit-1)&~UINT64_C(4095));
++    descriptor_=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,options,backing_bytes,(limit-1)&~uint64_t(native_page-1));
+     if(!descriptor_)return kIOReturnNoMemory;
+     status=descriptor_->prepare();
+     if(status!=kIOReturnSuccess) {descriptor_->release();descriptor_=nullptr;return status;}
+-    prepared_=true;bytes_=bytes;mapping_=descriptor_->getBytesNoCopy();
++    prepared_=true;bytes_=bytes;backing_bytes_=backing_bytes;mapping_=descriptor_->getBytesNoCopy();
+     status=kIOReturnUnsupported;
+-    if(!mapping_ || ((uintptr_t)mapping_&4095) || bytes>UINTPTR_MAX-(uintptr_t)mapping_ ||
+-        descriptor_->getLength()!=bytes)goto failed;
++    if(!mapping_ || ((uintptr_t)mapping_&(native_page-1)) || backing_bytes>UINTPTR_MAX-(uintptr_t)mapping_ ||
++        descriptor_->getLength()!=backing_bytes)goto failed;
++    if(native_page>4096) {
++        cpu_span_capacity_=backing_bytes/native_page;
++        cpu_spans_=IONewData(NativeAdrenoPhysicalSpan,cpu_span_capacity_);
++        if(!cpu_spans_) {status=kIOReturnNoMemory;goto failed;}
++        for(size_t offset=0;offset<backing_bytes;offset+=native_page) {
++            IOByteCount length=0;
++            const addr64_t physical=descriptor_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
++            if(!physical || (physical&(native_page-1)) || length<native_page || physical>=limit || native_page>limit-physical)
++                {status=kIOReturnUnsupported;goto failed;}
++            cpu_spans_[cpu_span_count_++]={offset,physical,native_page};
++        }
++    }
+     span_capacity_=bytes/4096;
+     spans_=IONewData(NativeAdrenoPhysicalSpan,span_capacity_);
+     if(!spans_) {status=kIOReturnNoMemory;goto failed;}
+@@ -259,8 +285,8 @@
+             spans_[span_count_-1].bytes+=4096;
+         else spans_[span_count_++]={offset,physical,4096};
+     }
+-    bzero(mapping_,bytes);
+-    status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
++    bzero(mapping_,backing_bytes);
++    status=NativeAdrenoMaintainOwnedPages(mapping_,backing_bytes,NativeAdrenoClean);
+     if(status!=kIOReturnSuccess)goto failed;
+     __atomic_fetch_add(&native_adreno_pool_stats[5],1u,__ATOMIC_RELAXED);
+     __atomic_fetch_add(&native_adreno_pool_stats[6],(uint32_t)span_count_,__ATOMIC_RELAXED);
+@@ -367,9 +393,9 @@
+     if(!(descriptor_ || pooled_) || imported_ || !prepared_ || quarantined_ || device_references_ || write_combined_ || !mapping_ || !span_count_)
+         return kIOReturnNotReady;
+     if(pooled_ && pool.write_combined) {write_combined_=true;return kIOReturnSuccess;}
+-    IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoCleanInvalidate);
++    IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,backingBytes(),NativeAdrenoCleanInvalidate);
+     if(status)return status;
+-    status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
++    status=NativeAdrenoSetPagesCacheMode(cpu_spans_?cpu_spans_:spans_,cpu_spans_?cpu_span_count_:span_count_,true);
+     if(status)return status;
+     write_combined_=true;return kIOReturnSuccess;
+ }
+@@ -380,7 +406,7 @@
+     if(write_combined_ && pooled_ && pool.write_combined)write_combined_=false;   /* the pool's pages keep the attribute */
+     if(write_combined_) {
+         /* The pages go back to the VM cacheable, as they came. */
+-        const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,false);
++        const IOReturn status=NativeAdrenoSetPagesCacheMode(cpu_spans_?cpu_spans_:spans_,cpu_spans_?cpu_span_count_:span_count_,false);
+         if(status) {quarantined_=true;return status;}
+         write_combined_=false;
+     }
+@@ -408,6 +434,8 @@
+         native_adreno_trace_stage=34;
+     }
+     if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;}
++    if(cpu_spans_)IODeleteData(cpu_spans_,NativeAdrenoPhysicalSpan,cpu_span_capacity_);
++    cpu_spans_=nullptr;cpu_span_count_=cpu_span_capacity_=backing_bytes_=0;
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;
+     return kIOReturnSuccess;

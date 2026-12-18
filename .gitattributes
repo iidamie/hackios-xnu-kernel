@@ -9,3 +9,6 @@
 # the context lines of its hunks carry them (BootManager.c, BootManagerLib.inf). Turning them into LF
 # would make the patch fail to apply.
 *.patch -text
+
+# DWC3 source hashes include original CRLF bytes.
+/devices/ace6/usb/dwc3/* -text

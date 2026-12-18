@@ -1,0 +1,9 @@
+{
+  "version": 4,
+  "root_bytes": 4194304,
+  "root_sha256": "d45b3f5bfdf2d7be9a9e2e5db3081c920989b645b25f5488425567fce277423f",
+  "root_fnv1a64": "0x9bd560e016d6ac92",
+  "cmdline": "cpus=1 bootcpu=0 -v",
+  "window_start": "0x900000000",
+  "window_bytes": 6442450944
+}

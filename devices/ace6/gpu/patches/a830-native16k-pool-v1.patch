@@ -1,0 +1,89 @@
+--- a/NativeAdrenoMemory.cpp
++++ b/NativeAdrenoMemory.cpp
+@@ -42,7 +42,7 @@
+ struct PoolExtent {uint32_t page,pages;};
+ struct Pool {
+     IOBufferMemoryDescriptor *descriptor=nullptr;
+-    unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0;
++    unsigned char *virt=nullptr;uint64_t physical=0;size_t bytes=0,used=0,peak=0,native_page=4096;
+     PoolExtent free[PoolExtentCapacity];unsigned count=0,live=0;
+     bool write_combined=false;
+ } pool;
+@@ -154,7 +154,7 @@
+         (void)descriptor->complete();descriptor->release();return kIOReturnUnsupported;
+     }
+     pool.descriptor=descriptor;pool.virt=virt;pool.physical=first;pool.bytes=bytes;pool.used=pool.peak=0;
+-    pool.free[0]={0,uint32_t(bytes>>12)};pool.count=1;pool.live=0;
++    pool.native_page=native_page;pool.free[0]={0,uint32_t(bytes>>12)};pool.count=1;pool.live=0;
+     poolShape();
+     native_adreno_pool_stats[0]=(uint32_t)(bytes>>20);
+     return kIOReturnSuccess;
+@@ -183,21 +183,34 @@
+ }
+ /* A BO from the pool: kIOReturnNoResources when the pool cannot take it (none, too small, no room: counted as fell back when the pool
+  * could have held it), else what the pooled allocation returned. The pool's free list and figures: under the Memory lock. */
++/* A CPU view maps whole native pages. Never lend two BOs parts of the same
++ * native page, even though the wire ABI and GPU leaves remain 4 KiB. */
+ IOReturn NativeAdrenoMemory::takePooled(size_t bytes,uint64_t limit)
+ {
+-    if(!pool.descriptor || bytes>pool.bytes)return kIOReturnNoResources;
++    size_t backing=0;
++    if(!pool.descriptor || !NativeAdrenoBackingBytes(bytes,pool.native_page,&backing) ||
++        backing>pool.bytes)return kIOReturnNoResources;
+     size_t offset=0;
+-    if(poolTake(bytes,&offset)) {
++    if(poolTake(backing,&offset)) {
+         const uint64_t physical=pool.physical+offset;
+-        if(physical>=limit || bytes>limit-physical) {poolGive(offset,bytes);}
+-        else {
+-            spans_=IONewData(NativeAdrenoPhysicalSpan,1);
+-            if(!spans_) {poolGive(offset,bytes);return kIOReturnNoMemory;}
+-            span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
+-            mapping_=pool.virt+offset;bytes_=bytes;pooled_=true;pool_offset_=offset;prepared_=true;unzeroed_=true;
+-            native_adreno_pool_stats[1]=native_adreno_pool_stats[1]+1;
+-            return kIOReturnSuccess;
+-        }
++        if((offset&(pool.native_page-1)) || physical>=limit || backing>limit-physical) {
++            poolGive(offset,backing);return kIOReturnNoResources;
++        }
++        spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++        if(!spans_) {poolGive(offset,backing);return kIOReturnNoMemory;}
++        if(pool.native_page>4096) {
++            cpu_spans_=IONewData(NativeAdrenoPhysicalSpan,1);
++            if(!cpu_spans_) {
++                IODeleteData(spans_,NativeAdrenoPhysicalSpan,1);
++                poolGive(offset,backing);return kIOReturnNoMemory;
++            }
++            cpu_span_count_=cpu_span_capacity_=1;cpu_spans_[0]={0,physical,backing};
++        }
++        span_capacity_=1;span_count_=1;spans_[0]={0,physical,bytes};
++        mapping_=pool.virt+offset;bytes_=bytes;backing_bytes_=backing;
++        pooled_=true;pool_offset_=offset;prepared_=true;unzeroed_=true;
++        native_adreno_pool_stats[1]=native_adreno_pool_stats[1]+1;
++        return kIOReturnSuccess;
+     }
+     native_adreno_pool_stats[2]=native_adreno_pool_stats[2]+1;
+     return kIOReturnNoResources;
+@@ -205,11 +218,11 @@
+ IOReturn NativeAdrenoMemory::finishPooled()
+ {
+     if(!unzeroed_)return kIOReturnSuccess;
+-    bzero(mapping_,bytes_);
++    bzero(mapping_,backingBytes());
+     /* Through a write-combined pool's own mapping the zeros go to DRAM; the barrier completes them. */
+     if(pool.write_combined)__asm__ volatile("dsb sy":::"memory");
+     else {
+-        const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,bytes_,NativeAdrenoClean);
++        const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,backingBytes(),NativeAdrenoClean);
+         if(status)return status;
+     }
+     unzeroed_=false;
+@@ -433,7 +446,7 @@
+         descriptor_->release();descriptor_=nullptr;
+         native_adreno_trace_stage=34;
+     }
+-    if(pooled_) {poolGive(pool_offset_,bytes_);pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;}
++    if(pooled_) {poolGive(pool_offset_,backingBytes());pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;}
+     if(cpu_spans_)IODeleteData(cpu_spans_,NativeAdrenoPhysicalSpan,cpu_span_capacity_);
+     cpu_spans_=nullptr;cpu_span_count_=cpu_span_capacity_=backing_bytes_=0;
+     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);

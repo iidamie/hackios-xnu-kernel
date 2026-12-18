@@ -1,0 +1,107 @@
+# Ace6 battery bring-up (V52 / V53)
+
+Android's actual driver binding is `sn28z729-battery` at `5-0055`, under the
+GENI I2C controller at `0x984000`. The runtime FDT resolves its active pin state
+to GPIO66 SDA and GPIO67 SCL, both mux 1 (`i2chub0_se1_l0/l1`). Device facts are
+in `../battery-hardware.json`. Private Android collection, corrected shell-loop
+outputs, FDT and source provenance are in `device-info/battery-v52/` outside the
+device repository. The original incorrectly expanded shell outputs are retained
+and explicitly excluded from evidence.
+
+The reference is OnePlusOSS's module tree at
+`b8d60e4ca773ae7ffcfa62fe9611f2454561b556`,
+`vendor/oplus/kernel/charger/v2/gauge_ic/oplus_hal_sn28z729.[ch]`.
+The device-owned implementation uses register/protocol facts; the GPL reference
+files remain outside this repository and are not embedded in the generated
+driver. No binary firmware is added.
+
+`Sn28Read.h` fixes the 7-bit address to 0x55 and permits only standard read-word
+transactions for temperature (0x06), voltage (0x08), flags (0x0a), current
+(0x0c) and SOC (0x2c). There is no API for data writes, manufacturer access,
+unseal, authentication, firmware/calibration/NVM changes, or charger control.
+The host test exhaustively rejects all other byte command values. It also
+checks the actual address/command/repeated-start waveform, low-byte-first
+readback, final NACK, arbitration loss and bounded clock stretching.
+
+`Sn28Gpio.h` uses output-enable to drive low and input mode to release each
+line; it never drives a high bus level. It checks initial mux/configuration,
+saves both GPIO configurations and output latches before any write, then
+restores them after every sample, including error paths. It never pulses a
+bus-clear sequence. Arbitration loss generates no STOP. Boot arguments must
+explicitly enable `ace6_usb=1 ace6_gauge=1`. Two additional MMIO pages (8 KiB)
+are mapped using `ml_io_map_unmappable`, independently of the eight USB pages.
+
+The first prototype is deliberately contained in the existing polled USB
+worker. It attempts five standard word reads every five seconds while the
+USB command phase is idle, stops after three initial failed attempts, and
+stops on a restoration failure. USB shutdown/emergency quiesce restores any
+owned GPIO state. It neither starts the GENI engine nor changes clock, rail,
+charger or PMIC configuration. A successful raw sample validates bounded
+temperature, voltage and SOC; it does not authenticate the chip or interpret
+all flag bits.
+
+Read-only USB queries use hexadecimal values:
+
+| Query | Fields |
+|---|---|
+| `battery-state` | `s` result, `n` successful samples, `e` failed samples, `r` last attempted register, `g` GPIO restore flag |
+| `battery-raw` | last successful sample: `t` temperature word, `v` voltage word, `i` signed-current word, `f` flags, `p` SOC |
+| `battery-gpio` | saved configuration `a/b` and latches/input snapshots `x/y` |
+
+Result codes: 0 success; 1 MMIO/IO; 2 incompatible GPIO configuration; 3 bus
+busy; 4 NACK; 5 arbitration lost; 6 clock-stretch timeout; 7 restore failure;
+8 implausible raw sample; 9 disallowed register. `battery-raw` is unavailable
+until a complete valid sample is read. It retains the last good sample after
+a failure; consumers must inspect `battery-state` to assess freshness/errors.
+
+V52 hardware results: 20 successful samples, zero failures; 11 valid live
+USB snapshots, original GPIO cfg `0x2007/0x2007`, restoration=1 and ownership=0
+at return. Final words: temperature=3037, voltage=7691, current=0, flags=0xc0,
+SOC=49. The pinned source's -2731 conversion gives 30.6 C. Current is a signed
+16-bit word; charger connection, charging state and per-cell voltage are not
+inferred from these raw values. Darwin power-source publication, status-bar
+integration, independent worker operation without USB, hotplug and long-run
+coverage remain later work.
+
+The same boot passed 64 KiB USB SHA/CRC readback, the user-observed desktop
+touch/five-finger return and clean DMA/touch/USB log recovery. Touch recorded
+261 accepted frames and 22 balanced down/up events with no rejected report.
+Automatic key counters also recorded balanced 2/2 power and volume transitions,
+but no new complete key UI-observation claim is made. The previous user-confirmed
+key baseline remains V50. The historical touch rejection was not specially
+retested, following the user's direction.
+
+## V53 native power-source publication
+
+`drivers/power/conf` adds the fourth configured driver, `ACE6_POWER_SOURCE`,
+which depends on `ACE6_USB`. `make-power-source.py` generates a self-contained
+IOKit translation unit from `PowerSourceContract.h` and `PowerSource.cpp.inc`.
+The common reference-phone `BATTERY` driver stays disabled. The class is named
+`HakiosBattery`, matching the existing userland's native-power-source check;
+the Apple system/root images and injected userland binaries are unchanged.
+
+Only complete validated gauge samples cross the 20-byte C/C++ ABI. Measured SOC,
+voltage, signed current, Celsius hundredths and raw flags are published as
+IOPMPowerSource properties. CurrentCapacity and MaxCapacity are percentage/100.
+Pack voltage is preserved, without an assumed per-cell conversion. Capacity
+in mAh, cycles and external-power/charging classifications are not invented.
+`Ace6ChargerStateKnown=0` records that charging state remains unknown; charger
+properties are omitted. Each update uses native `updateStatus()` notifications.
+
+The `battery-source` USB query reads back actual registry OSNumber properties,
+not a second copy of the gauge sample: hexadecimal `s` validity, `p` capacity,
+`m` maximum capacity, `n` sequence. Initial IOKit/platform unavailability can
+retry on later samples. Sampling no longer requires USB Configured, but it
+still uses the USB worker and stops if that worker fails; physical unplug /
+replug behavior has not been qualified. Existing GPIO/USB shutdown handles
+the hardware; the power-source object itself owns no controller or DMA state.
+
+V53 hardware evidence: 24 successful samples/publications, zero read or publish
+failures, 14 advancing valid registry/gauge comparisons, all reporting 48%.
+The user explicitly reported `48% 正常 已返回`. The final raw sample was
+temperature=3045 (31.4 C), voltage=7664, current=0, flags=0xc0, SOC=48. The
+short run passed normal desktop touch and USB cleanup/returned-log export.
+Native tests add 20 ABI/units/sign/range/atomic-output cases and two USB cases,
+for 565 cases total. The actual linked USB-worker call to `Ace6PowerReport`
+was verified. The test establishes one visible percentage match, not visible
+tracking across SOC changes, charging/adapter status or long-run reliability.

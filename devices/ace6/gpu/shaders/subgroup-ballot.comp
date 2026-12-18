@@ -1,0 +1,17 @@
+#version 450
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint source[]; };
+layout(set=0,binding=1,std430) writeonly buffer Destination { uint destination[]; };
+void main() {
+    uint lane=gl_GlobalInvocationID.x;
+    uvec4 ballot=subgroupBallot((source[lane]&1u)!=0u);
+    uint base=lane*7u;
+    destination[base+0u]=ballot.x;
+    destination[base+1u]=ballot.y;
+    destination[base+2u]=ballot.z;
+    destination[base+3u]=ballot.w;
+    destination[base+4u]=subgroupBallotBitCount(ballot);
+    destination[base+5u]=subgroupBallotFindLSB(ballot);
+    destination[base+6u]=subgroupBallotExclusiveBitCount(ballot);
+}

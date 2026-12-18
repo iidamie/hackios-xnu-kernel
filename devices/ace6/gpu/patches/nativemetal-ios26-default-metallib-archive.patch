@@ -1,0 +1,70 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2108,6 +2108,7 @@
+ // ---- binary archives ----
+ @interface NBBinaryArchive : NBObject
+ @property(nonatomic) NmbBinaryArchive *handle;
++@property(nonatomic) BOOL quartzCoreShaderLibrary;
+ @end
+ @implementation NBBinaryArchive
+ - (void)dealloc {nmb_binary_archive_release(_handle);}
+@@ -2130,10 +2131,20 @@
+ }
+ @end
+ 
+-static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &archives,NSError **error) {
++static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &archives,
++                             MTLPipelineOption &options,NSError **error) {
++ bool hasQuartzCoreShaderLibrary=false;
+  for(id archive in list) {
+   if(![archive isKindOfClass:[NBBinaryArchive class]]){if(error)*error=nbError(@"foreign binary archive");return false;}
+-  archives.push_back([(NBBinaryArchive *)archive handle]);
++  NBBinaryArchive *binaryArchive=(NBBinaryArchive *)archive;
++  if(binaryArchive.quartzCoreShaderLibrary)hasQuartzCoreShaderLibrary=true;
++  else archives.push_back(binaryArchive.handle);
++ }
++ // QuartzCore's shader library contains AIR. Only genuine archives can satisfy an archive-only lookup.
++ if(hasQuartzCoreShaderLibrary && archives.empty() && (options & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
++  options=(MTLPipelineOption)(options & ~MTLPipelineOptionFailOnBinaryArchiveMiss);
++  static std::atomic<bool> reported{false};
++  if(!reported.exchange(true))consoleLine(@"ACE6 METAL compiling QuartzCore AIR for pipelines without a native binary archive");
+  }
+  return true;
+ }
+@@ -2602,7 +2613,7 @@
+  NmbComputePipelineDescriptor p={};
+  if(!computeDescriptor(d,&p,error)){NSLog(@"gpu2-metal: compute pipeline (descriptor) %@ refused: %@",d.computeFunction.name,error?*error:nil);return nil;}
+  std::vector<NmbBinaryArchive *> archives;
+- if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
++ if(!pipelineArchives(d.binaryArchives,archives,options,error))return nil;
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();
+  NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);gTimePipeline.add(pipelineBegan);
+@@ -2619,7 +2630,7 @@
+  auto *p=new NmbRenderPipelineDescriptor();
+  if(!renderDescriptor(d,p,error)){delete p;return nil;}
+  std::vector<NmbBinaryArchive *> archives;
+- if(!pipelineArchives(d.binaryArchives,archives,error)){delete p;return nil;}
++ if(!pipelineArchives(d.binaryArchives,archives,options,error)){delete p;return nil;}
+  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
+  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
+  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);delete p;gTimePipeline.add(pipelineBegan);
+@@ -2730,9 +2741,15 @@
+ }
+ - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
+  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
+- NmbBinaryArchive *handle=nmb_binary_archive_new(gDevice,d.url?d.url.fileSystemRepresentation:nullptr);
++ // QuartzCore opens its default shader library through the binary archive API on iOS 26.
++ const bool quartzcore_library=[d.url.path hasSuffix:@"/QuartzCore.framework/default.metallib"];
++ NmbBinaryArchive *handle=nmb_binary_archive_new(gDevice,quartzcore_library?nullptr:d.url.fileSystemRepresentation);
+  if(!handle)return failWith<id<MTLBinaryArchive>>(error,@"binary archive",nil);
+- NBBinaryArchive *archive=[NBBinaryArchive new];archive.handle=handle;if(error)*error=nil;return (id<MTLBinaryArchive>)archive;
++ NBBinaryArchive *archive=[NBBinaryArchive new];
++ archive.handle=handle;
++ archive.quartzCoreShaderLibrary=quartzcore_library;
++ if(error)*error=nil;
++ return (id<MTLBinaryArchive>)archive;
+ }
+ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)d {
+  const uint64_t row=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);

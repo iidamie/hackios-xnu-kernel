@@ -1,0 +1,262 @@
+--- a/src/freedreno/vulkan/tu_suballoc.cc
++++ b/src/freedreno/vulkan/tu_suballoc.cc
+@@ -92,7 +92,8 @@
+    VkResult result = tu_bo_map(suballoc->dev, suballoc->bo, NULL);
+    if (result != VK_SUCCESS) {
+       tu_bo_finish(suballoc->dev, suballoc->bo);
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
++      suballoc->bo = NULL;
++      return result;
+    }
+ 
+    suballoc_bo->bo = tu_bo_get_ref(suballoc->bo);
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -143,7 +143,8 @@
+    /* no BO for TU_CS_MODE_EXTERNAL */
+    assert(cs->mode != TU_CS_MODE_EXTERNAL);
+    /* No adding more BOs if suballocating from a suballoc_bo. */
+-   assert(!cs->refcount_bo);
++   if (cs->refcount_bo)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    /* no dangling command packet */
+    assert(tu_cs_is_empty(cs));
+@@ -342,7 +343,8 @@
+       result = tu_cs_reserve_space(cs, count * size);
+    } else {
+       result = tu_cs_reserve_space(cs, count * size + (size - tu_cs_get_offset(cs)) % size);
+-      cs->start += (size - tu_cs_get_offset(cs)) % size;
++      if (result == VK_SUCCESS)
++         cs->start += (size - tu_cs_get_offset(cs)) % size;
+    }
+    if (result != VK_SUCCESS)
+       return result;
+@@ -437,6 +439,9 @@
+ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ {
+    if (tu_cs_get_space(cs) < reserved_size) {
++      if (cs->refcount_bo)
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
+       if (cs->mode == TU_CS_MODE_EXTERNAL) {
+          UNREACHABLE("cannot grow external buffer");
+          return VK_ERROR_OUT_OF_HOST_MEMORY;
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2869,24 +2869,23 @@
+    mtx_lock(&pvtmem_bo->mtx);
+ 
+    if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {
+-      if (pvtmem_bo->bo)
+-         tu_bo_finish(dev, pvtmem_bo->bo);
+-
+-      pvtmem_bo->per_fiber_size =
+-         util_next_power_of_two(align(pvtmem_bytes, 512));
+-      pvtmem_bo->per_sp_size =
+-         align(pvtmem_bo->per_fiber_size *
+-                  dev->physical_device->info->fibers_per_sp,
+-               1 << 12);
+-      uint32_t total_size =
+-         dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+-
+-      VkResult result = tu_bo_init_new(dev, NULL, &pvtmem_bo->bo, total_size,
++      uint32_t per_fiber_size = util_next_power_of_two(align(pvtmem_bytes, 512));
++      uint32_t per_sp_size = align(per_fiber_size *
++                                  dev->physical_device->info->fibers_per_sp, 1 << 12);
++      uint32_t total_size = dev->physical_device->info->num_sp_cores * per_sp_size;
++      struct tu_bo *replacement;
++      VkResult result = tu_bo_init_new(dev, NULL, &replacement, total_size,
+                                        TU_BO_ALLOC_INTERNAL_RESOURCE, "pvtmem");
+       if (result != VK_SUCCESS) {
+          mtx_unlock(&pvtmem_bo->mtx);
+          return result;
+       }
++
++      if (pvtmem_bo->bo)
++         tu_bo_finish(dev, pvtmem_bo->bo);
++      pvtmem_bo->bo = replacement;
++      pvtmem_bo->per_fiber_size = per_fiber_size;
++      pvtmem_bo->per_sp_size = per_sp_size;
+    }
+ 
+    config->per_wave = per_wave;
+@@ -2901,23 +2900,23 @@
+    return VK_SUCCESS;
+ }
+ 
+-static uint64_t
+-tu_upload_variant(struct tu_cs *cs,
+-                  const struct ir3_shader_variant *variant)
+-{
++static VkResult
++tu_upload_variant(struct tu_cs *cs, const struct ir3_shader_variant *variant,
++                  uint64_t *iova)
++{
++   *iova = 0;
++   if (!variant || !variant->info.size)
++      return VK_SUCCESS;
++
++   /* The BO and each preceding shader already provide the required alignment. */
+    struct tu_cs_memory memory;
+-
+-   if (!variant)
+-      return 0;
+-
+-   /* this expects to get enough alignment because shaders are allocated first
+-    * and total size is always aligned correctly
+-    * note: an assert in tu6_emit_xs_config validates the alignment
+-    */
+-   tu_cs_alloc(cs, variant->info.size / 4, 1, &memory);
++   VkResult result = tu_cs_alloc(cs, variant->info.size / 4, 1, &memory);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    memcpy(memory.map, variant->bin, variant->info.size);
+-   return memory.iova;
++   *iova = memory.iova;
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -2950,9 +2949,10 @@
+    }
+ 
+    /* We emit an empty VPC including streamout state in the binning draw state */
+-   if (binning || v->type == MESA_SHADER_GEOMETRY) {
++   if (binning || v->type == MESA_SHADER_GEOMETRY)
+       size += vpc_size;
+-   }
++   if (safe_const_binning || (safe_const && v->type == MESA_SHADER_GEOMETRY))
++      size += vpc_size;
+ 
+    pthread_mutex_lock(&dev->pipeline_mutex);
+    VkResult result = tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc,
+@@ -2962,6 +2962,7 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
+    uint32_t pvtmem_size = v->pvtmem_size;
+    bool per_wave = v->pvtmem_per_wave;
+ 
+@@ -2986,32 +2987,35 @@
+    struct tu_pvtmem_config pvtmem_config;
+ 
+    result = tu_setup_pvtmem(dev, shader, &pvtmem_config, pvtmem_size, per_wave);
+-   if (result != VK_SUCCESS) {
+-      pthread_mutex_lock(&dev->pipeline_mutex);
+-      tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
+-      pthread_mutex_unlock(&dev->pipeline_mutex);
++   if (result != VK_SUCCESS)
+       return result;
+-   }
+-
+-   TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
++
+    tu_cs_init_suballoc(&shader->cs, dev, &shader->bo);
+ 
+-   uint64_t iova = tu_upload_variant(&shader->cs, v);
+-   uint64_t binning_iova = tu_upload_variant(&shader->cs, binning);
+-   uint64_t safe_const_iova = tu_upload_variant(&shader->cs, safe_const);
+-   uint64_t safe_const_binning_iova = tu_upload_variant(&shader->cs, safe_const_binning);
++   const struct ir3_shader_variant *variants[] = {v, binning, safe_const, safe_const_binning};
++   uint64_t addresses[ARRAY_SIZE(variants)];
++   for (unsigned i = 0; i < ARRAY_SIZE(variants); i++) {
++      result = tu_upload_variant(&shader->cs, variants[i], &addresses[i]);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++   const auto [iova, binning_iova, safe_const_iova, safe_const_binning_iova] = addresses;
+ 
+    struct tu_cs sub_cs;
+-   tu_cs_begin_sub_stream(&shader->cs, xs_size +
++   result = tu_cs_begin_sub_stream(&shader->cs, xs_size +
+                           tu_xs_get_additional_cs_size_dwords(v), &sub_cs);
++   if (result != VK_SUCCESS)
++      return result;
+    TU_CALLX(dev, tu6_emit_variant)(
+       &sub_cs, shader->variant->type, shader->variant, &pvtmem_config,
+       shader->view_mask, iova);
+    shader->state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
+ 
+    if (safe_const) {
+-      tu_cs_begin_sub_stream(&shader->cs, xs_size +
++      result = tu_cs_begin_sub_stream(&shader->cs, xs_size +
+                              tu_xs_get_additional_cs_size_dwords(safe_const), &sub_cs);
++      if (result != VK_SUCCESS)
++         return result;
+       TU_CALLX(dev, tu6_emit_variant)(
+          &sub_cs, v->type, safe_const, &pvtmem_config, shader->view_mask,
+          safe_const_iova);
+@@ -3019,8 +3023,10 @@
+    }
+ 
+    if (binning) {
+-      tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
++      result = tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
+                              tu_xs_get_additional_cs_size_dwords(binning), &sub_cs);
++      if (result != VK_SUCCESS)
++         return result;
+       TU_CALLX(dev, tu6_emit_variant)(
+          &sub_cs, v->type, binning, &pvtmem_config, shader->view_mask,
+          binning_iova);
+@@ -3030,8 +3036,10 @@
+    }
+ 
+    if (safe_const_binning) {
+-      tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
++      result = tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
+          tu_xs_get_additional_cs_size_dwords(safe_const_binning), &sub_cs);
++      if (result != VK_SUCCESS)
++         return result;
+       TU_CALLX(dev, tu6_emit_variant)(
+          &sub_cs, v->type, safe_const_binning, &pvtmem_config, shader->view_mask,
+          safe_const_binning_iova);
+@@ -3046,12 +3054,16 @@
+     * binning.
+     */
+    if (v->type == MESA_SHADER_GEOMETRY) {
+-      tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++      result = tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++      if (result != VK_SUCCESS)
++         return result;
+       TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL);
+       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
+ 
+       if (safe_const) {
+-         tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++         result = tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++         if (result != VK_SUCCESS)
++            return result;
+          TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL);
+          shader->safe_const_binning_state =
+             tu_cs_end_draw_state(&shader->cs, &sub_cs);
+@@ -3193,7 +3205,7 @@
+ 
+    VkResult result = tu_upload_shader(dev, shader);
+    if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
++      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+       return NULL;
+    }
+ 
+@@ -3514,7 +3526,7 @@
+ 
+    VkResult result = tu_upload_shader(dev, shader);
+    if (result != VK_SUCCESS) {
+-      vk_free(&dev->vk.alloc, shader);
++      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+       return result;
+    }
+ 
+@@ -3933,7 +3945,8 @@
+                   struct tu_shader *shader)
+ {
+    tu_cs_finish(&shader->cs);
+-   TU_RMV(resource_destroy, dev, &shader->bo);
++   if (shader->bo.bo)
++      TU_RMV(resource_destroy, dev, &shader->bo);
+ 
+    pthread_mutex_lock(&dev->pipeline_mutex);
+    tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);

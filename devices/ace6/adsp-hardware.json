@@ -1,0 +1,42 @@
+{
+  "compatible": "qcom,sun-adsp-pas",
+  "smem_base": 2177892352,
+  "smem_bytes": 2097152,
+  "remote_pid": 2,
+  "ipcc_base": 4218880,
+  "ipcc_bytes": 4096,
+  "ipcc_client": 3,
+  "glink_signal": 0,
+  "smp2p_signal": 2,
+  "smp2p_in": 443,
+  "smp2p_out": 429,
+  "glink_items": [
+    478,
+    479,
+    480
+  ],
+  "regions": [
+    {
+      "node": "/reserved-memory/adspslpi_region@9ee00000",
+      "base": 2665480192,
+      "size": 84410368
+    },
+    {
+      "node": "/reserved-memory/q6_adsp_dtb_region@9ed80000",
+      "base": 2664955904,
+      "size": 524288
+    }
+  ],
+  "firmware": [
+    "adsp.mdt",
+    "adsp_dtb.mdt"
+  ],
+  "pas_ids": [
+    1,
+    36
+  ],
+  "coredump_elf_class": 64,
+  "charger_channel": "PMIC_RTR_ADSP_APPS",
+  "transport_hardware_qualified": false,
+  "scope": "Inherited read-only SMEM metadata; no start/reset/SMEM allocation/write or charger request."
+}

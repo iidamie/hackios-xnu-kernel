@@ -1,0 +1,4 @@
+# HakiOS defconfig for the OnePlus Ace 6 (PLQ110) (ace6): the common kernel, the sm8750 family's facts, and this device's own.
+#include common_defconfig
+#include sm8750.config
+#include ace6.config

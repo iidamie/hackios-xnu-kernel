@@ -1,0 +1,324 @@
+{
+  "blocks": [
+    {
+      "node": "/soc/tsens0@c228000",
+      "tm": 203587584,
+      "srot": 203563008,
+      "count": 15,
+      "phandle": 164
+    },
+    {
+      "node": "/soc/tsens1@c229000",
+      "tm": 203591680,
+      "srot": 203567104,
+      "count": 7,
+      "phandle": 201
+    },
+    {
+      "node": "/soc/tsens2@c22a000",
+      "tm": 203595776,
+      "srot": 203571200,
+      "count": 16,
+      "phandle": 217
+    },
+    {
+      "node": "/soc/tsens3@c22b000",
+      "tm": 203599872,
+      "srot": 203575296,
+      "count": 9,
+      "phandle": 214
+    }
+  ],
+  "sensors": [
+    {
+      "block": 0,
+      "sensor": 0,
+      "name": "aoss-0",
+      "node": "/soc/thermal-zones/aoss-0"
+    },
+    {
+      "block": 0,
+      "sensor": 1,
+      "name": "cpu-0-0-0",
+      "node": "/soc/thermal-zones/cpu-0-0-0"
+    },
+    {
+      "block": 0,
+      "sensor": 2,
+      "name": "cpu-0-0-1",
+      "node": "/soc/thermal-zones/cpu-0-0-1"
+    },
+    {
+      "block": 0,
+      "sensor": 3,
+      "name": "cpu-0-1-0",
+      "node": "/soc/thermal-zones/cpu-0-1-0"
+    },
+    {
+      "block": 0,
+      "sensor": 4,
+      "name": "cpu-0-1-1",
+      "node": "/soc/thermal-zones/cpu-0-1-1"
+    },
+    {
+      "block": 0,
+      "sensor": 5,
+      "name": "cpu-0-2-0",
+      "node": "/soc/thermal-zones/cpu-0-2-0"
+    },
+    {
+      "block": 0,
+      "sensor": 6,
+      "name": "cpu-0-2-1",
+      "node": "/soc/thermal-zones/cpu-0-2-1"
+    },
+    {
+      "block": 0,
+      "sensor": 7,
+      "name": "cpu-0-3-0",
+      "node": "/soc/thermal-zones/cpu-0-3-0"
+    },
+    {
+      "block": 0,
+      "sensor": 8,
+      "name": "cpu-0-3-1",
+      "node": "/soc/thermal-zones/cpu-0-3-1"
+    },
+    {
+      "block": 0,
+      "sensor": 9,
+      "name": "cpu-0-4-0",
+      "node": "/soc/thermal-zones/cpu-0-4-0"
+    },
+    {
+      "block": 0,
+      "sensor": 10,
+      "name": "cpu-0-4-1",
+      "node": "/soc/thermal-zones/cpu-0-4-1"
+    },
+    {
+      "block": 0,
+      "sensor": 11,
+      "name": "cpu-0-5-0",
+      "node": "/soc/thermal-zones/cpu-0-5-0"
+    },
+    {
+      "block": 0,
+      "sensor": 12,
+      "name": "cpu-0-5-1",
+      "node": "/soc/thermal-zones/cpu-0-5-1"
+    },
+    {
+      "block": 0,
+      "sensor": 13,
+      "name": "cpuss-0-0",
+      "node": "/soc/thermal-zones/cpuss-0-0"
+    },
+    {
+      "block": 0,
+      "sensor": 14,
+      "name": "cpuss-0-1",
+      "node": "/soc/thermal-zones/cpuss-0-1"
+    },
+    {
+      "block": 1,
+      "sensor": 0,
+      "name": "aoss-1",
+      "node": "/soc/thermal-zones/aoss-1"
+    },
+    {
+      "block": 1,
+      "sensor": 1,
+      "name": "cpu-1-0-0",
+      "node": "/soc/thermal-zones/cpu-1-0-0"
+    },
+    {
+      "block": 1,
+      "sensor": 2,
+      "name": "cpu-1-0-1",
+      "node": "/soc/thermal-zones/cpu-1-0-1"
+    },
+    {
+      "block": 1,
+      "sensor": 3,
+      "name": "cpu-1-1-0",
+      "node": "/soc/thermal-zones/cpu-1-1-0"
+    },
+    {
+      "block": 1,
+      "sensor": 4,
+      "name": "cpu-1-1-1",
+      "node": "/soc/thermal-zones/cpu-1-1-1"
+    },
+    {
+      "block": 1,
+      "sensor": 5,
+      "name": "cpuss-1-0",
+      "node": "/soc/thermal-zones/cpuss-1-0"
+    },
+    {
+      "block": 1,
+      "sensor": 6,
+      "name": "cpuss-1-1",
+      "node": "/soc/thermal-zones/cpuss-1-1"
+    },
+    {
+      "block": 2,
+      "sensor": 0,
+      "name": "aoss-2",
+      "node": "/soc/thermal-zones/aoss-2"
+    },
+    {
+      "block": 2,
+      "sensor": 1,
+      "name": "gpuss-0",
+      "node": "/soc/thermal-zones/gpuss-0"
+    },
+    {
+      "block": 2,
+      "sensor": 2,
+      "name": "gpuss-1",
+      "node": "/soc/thermal-zones/gpuss-1"
+    },
+    {
+      "block": 2,
+      "sensor": 3,
+      "name": "gpuss-2",
+      "node": "/soc/thermal-zones/gpuss-2"
+    },
+    {
+      "block": 2,
+      "sensor": 4,
+      "name": "gpuss-3",
+      "node": "/soc/thermal-zones/gpuss-3"
+    },
+    {
+      "block": 2,
+      "sensor": 5,
+      "name": "gpuss-4",
+      "node": "/soc/thermal-zones/gpuss-4"
+    },
+    {
+      "block": 2,
+      "sensor": 6,
+      "name": "gpuss-5",
+      "node": "/soc/thermal-zones/gpuss-5"
+    },
+    {
+      "block": 2,
+      "sensor": 7,
+      "name": "gpuss-6",
+      "node": "/soc/thermal-zones/gpuss-6"
+    },
+    {
+      "block": 2,
+      "sensor": 8,
+      "name": "gpuss-7",
+      "node": "/soc/thermal-zones/gpuss-7"
+    },
+    {
+      "block": 2,
+      "sensor": 9,
+      "name": "mdmss-0",
+      "node": "/soc/thermal-zones/mdmss-0"
+    },
+    {
+      "block": 2,
+      "sensor": 10,
+      "name": "mdmss-1",
+      "node": "/soc/thermal-zones/mdmss-1"
+    },
+    {
+      "block": 2,
+      "sensor": 11,
+      "name": "mdmss-2",
+      "node": "/soc/thermal-zones/mdmss-2"
+    },
+    {
+      "block": 2,
+      "sensor": 12,
+      "name": "mdmss-3",
+      "node": "/soc/thermal-zones/mdmss-3"
+    },
+    {
+      "block": 2,
+      "sensor": 13,
+      "name": "camera-0",
+      "node": "/soc/thermal-zones/camera-0"
+    },
+    {
+      "block": 2,
+      "sensor": 14,
+      "name": "camera-1",
+      "node": "/soc/thermal-zones/camera-1"
+    },
+    {
+      "block": 2,
+      "sensor": 15,
+      "name": "video",
+      "node": "/soc/thermal-zones/video"
+    },
+    {
+      "block": 3,
+      "sensor": 0,
+      "name": "aoss-3",
+      "node": "/soc/thermal-zones/aoss-3"
+    },
+    {
+      "block": 3,
+      "sensor": 1,
+      "name": "nsphvx-0",
+      "node": "/soc/thermal-zones/nsphvx-0"
+    },
+    {
+      "block": 3,
+      "sensor": 2,
+      "name": "nsphvx-1",
+      "node": "/soc/thermal-zones/nsphvx-1"
+    },
+    {
+      "block": 3,
+      "sensor": 3,
+      "name": "nsphvx-2",
+      "node": "/soc/thermal-zones/nsphvx-2"
+    },
+    {
+      "block": 3,
+      "sensor": 4,
+      "name": "nsphmx-0",
+      "node": "/soc/thermal-zones/nsphmx-0"
+    },
+    {
+      "block": 3,
+      "sensor": 5,
+      "name": "nsphmx-1",
+      "node": "/soc/thermal-zones/nsphmx-1"
+    },
+    {
+      "block": 3,
+      "sensor": 6,
+      "name": "nsphmx-2",
+      "node": "/soc/thermal-zones/nsphmx-2"
+    },
+    {
+      "block": 3,
+      "sensor": 7,
+      "name": "nsphmx-3",
+      "node": "/soc/thermal-zones/nsphmx-3"
+    },
+    {
+      "block": 3,
+      "sensor": 8,
+      "name": "ddr",
+      "node": "/soc/thermal-zones/ddr"
+    }
+  ],
+  "status_offset": 160,
+  "status_stride": 4,
+  "valid_bit": 21,
+  "temperature_bits": 12,
+  "units": "signed deci-Celsius; multiply by 100 for milli-Celsius",
+  "scope": "Read-only observation; no calibration, interrupt/threshold/clock writes or thermal throttling policy.",
+  "source_repository": "OnePlusOSS/android_kernel_oneplus_sm8750",
+  "source_revision": "affd9c73e846c6a0e4c8d564f5baedd448a65570"
+}

@@ -1,0 +1,7 @@
+{
+  "output": "usb/GeneratedService.inc",
+  "sha256": "9607f29efaeefed59a7a3554d9dc61ffa28ea2d3050e1bee8cafba11b4544457",
+  "source_sha256": "1f53d76a6c5e566d8cb3ad8584cf93da79e3cb07cdc9fba784bd737f967e7839",
+  "maximum_download_bytes": 65536,
+  "persistent_commands": false
+}

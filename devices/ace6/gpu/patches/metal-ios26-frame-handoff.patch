@@ -1,0 +1,176 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -9,6 +9,7 @@
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurfaceRef.h>
++#import <IOKit/IOKitLib.h>
+ #import <objc/runtime.h>
+ #include <algorithm>
+ #include <atomic>
+@@ -132,7 +133,30 @@ static void noteProblem(NSString *what) {
+  memcpy(gLastProblems[1],gLastProblems[0],sizeof gLastProblems[0]);
+  strlcpy(gLastProblems[0],what.UTF8String?:"?",sizeof gLastProblems[0]);
+ }
+-#define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];NSLog(@"%@",nbText);consoleLine(nbText);noteProblem(nbText);}while(0)
++static bool desktopHandoffEnabled() {
++ const char *value=getenv("ACE6_DESKTOP_METAL");
++ return value && !strcmp(value,"1");
++}
++
++static void logProblem(NSString *text) {
++ if([text hasSuffix:@"DeviceLost"] && desktopHandoffEnabled()) {
++  // Coalesce all failed operations during desktop GPU shutdown. Keeping
++  // thousands of resource refusals would overwrite the earlier boot log.
++  static std::atomic<uint64_t> lossCount, lastReportUs;
++  const uint64_t count=lossCount.fetch_add(1,std::memory_order_relaxed)+1;
++  uint64_t previous=lastReportUs.load(std::memory_order_relaxed);
++  const uint64_t now=nowUs();
++  if(previous && (now<=previous || now-previous<5000000))return;
++  if(!lastReportUs.compare_exchange_strong(previous,now,std::memory_order_relaxed))return;
++  const char *reason=gLostReason?gLostReason():"";
++  text=[NSString stringWithFormat:@"ACE6 DESKTOP DEVICE LOST count=%llu error=%@; Turnip=%s",
++        (unsigned long long)count,text,reason[0]?reason:"(no loss recorded)"];
++ }
++ NSLog(@"%@",text);
++ consoleLine(text);
++ noteProblem(text);
++}
++#define NBLOG(...) logProblem([NSString stringWithFormat:__VA_ARGS__])
+ // data-a-live: the App Library capture (tools/metal/adapt_ios16.py).
+ static std::atomic<int> gCapture{0};
+ static char gCapNamesKey;
+@@ -901,11 +925,48 @@ static void surfaceProbe(NBTexture *target,bool failed,NSArray *sampled) {
+  if(sampled.count)[line appendFormat:@"; sampled%@",surfaceMiddles(sampled)];
+  consoleLine(line);
+ }
++// Synchronize the common framebuffer with asynchronous rendering into
++// imported IOSurfaces. A Mach send right retains each exact surface.
++static io_connect_t desktopHandoffConnection() {
++ static const io_connect_t connection=[] {
++  io_connect_t result=IO_OBJECT_NULL;
++  io_service_t service=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceNameMatching("IOCoreSurfaceRoot"));
++  if(service) {
++   if(IOServiceOpen(service,mach_task_self(),0xace6,&result)!=KERN_SUCCESS)result=IO_OBJECT_NULL;
++   IOObjectRelease(service);
++  }
++  return result;
++ }();
++ return connection;
++}
++
++static bool desktopBeginWrites(NSDictionary<NSNumber *,NBTexture *> *targets,uint64_t &token) {
++ if(!targets.count)return true;
++ const io_connect_t connection=desktopHandoffConnection();
++ mach_port_t ports[32];
++ if(!connection || targets.count>sizeof(ports)/sizeof(*ports))return false;
++ size_t count=0;
++ for(NBTexture *texture in targets.objectEnumerator) {
++  const mach_port_t port=IOSurfaceCreateMachPort(texture.surface);
++  if(!MACH_PORT_VALID(port))break;
++  ports[count++]=port;
++ }
++ uint32_t outputs=1;
++ const kern_return_t status=count==targets.count?
++    IOConnectCallMethod(connection,0xace601,nullptr,0,ports,count*sizeof(*ports),&token,&outputs,nullptr,nullptr):
++    KERN_INVALID_ARGUMENT;
++ for(size_t i=0;i<count;i++)mach_port_deallocate(mach_task_self(),ports[i]);
++ return status==KERN_SUCCESS && outputs==1 && token!=0;
++}
++
+ @interface NBCommandBuffer : NBObject {
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
++ NSMutableDictionary<NSNumber *,NBTexture *> *desktopWriteTargets;
++ uint64_t desktopWriteToken;
+ }
++- (void)noteDesktopWrite:(id<MTLTexture>)target;
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+ @property(atomic,copy) NSString *encodeFailure;
+@@ -1306,6 +1367,7 @@ static void waitForResource(id resource) {
+ }
+ - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
+               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
++ [self.commandBuffer noteDesktopWrite:d];
+  if([(id)d isKindOfClass:[NBTexture class]] && [(NBTexture *)d surface])   // dada: the surface probe's target (a picture copied out)
+   objc_setAssociatedObject(self.commandBuffer,&gSurfaceProbeKey,d,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if(capturing())capture([NSString stringWithFormat:@"copy %@ lv%lu %lu,%lu %lux%lu -> %@ lv%lu %lu,%lu",capTexture(s),(unsigned long)sl,(unsigned long)so.x,
+@@ -1420,7 +1482,21 @@ static void scheduled(void *context);
+  gBlits++;encodedWork.blits++;
+  return [self encoder:[NBBlitEncoder new] handle:self.committed?nullptr:nmb_blit_encoder_new(_handle) what:@"blitCommandEncoder"];
+ }
++- (void)noteDesktopWrite:(id<MTLTexture>)target {
++ if(!desktopHandoffEnabled() || ![(id)target isKindOfClass:[NBTexture class]])return;
++ NBTexture *texture=(NBTexture *)target;
++ if(!texture.surface)return;
++ if(!desktopWriteTargets)desktopWriteTargets=[NSMutableDictionary dictionary];
++ desktopWriteTargets[@(IOSurfaceGetID(texture.surface))]=texture;
++}
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
++ if(desktopHandoffEnabled()) {
++  for(unsigned i=0;i<8;i++) {
++   MTLRenderPassColorAttachmentDescriptor *attachment=d.colorAttachments[i];
++   [self noteDesktopWrite:attachment.texture];
++   [self noteDesktopWrite:attachment.resolveTexture];
++  }
++ }
+  {id<MTLTexture> target=d.colorAttachments[0].texture;   // dada: the surface probe's target (finish)
+   if([(id)target isKindOfClass:[NBTexture class]] && [(NBTexture *)target surface])objc_setAssociatedObject(self,&gSurfaceProbeKey,target,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+  if(capturing()) {
+@@ -1559,6 +1635,17 @@ static void scheduled(void *context);
+  flushWrapped(_resourceOwners);   // data-a-live: no-copy memory too
+  if(NBTexture *target=objc_getAssociatedObject(self,&gSurfaceProbeKey))
+   surfaceProbe(target,self.failedLocally||self.encodeFailure,objc_getAssociatedObject(self,&gSurfaceSampledKey));
++ if(desktopWriteToken) {
++  const bool valid=!self.failedLocally && nmb_command_buffer_status(_handle)==MTLCommandBufferStatusCompleted;
++  const uint64_t scalars[]={desktopWriteToken,uint64_t(valid)};
++  const auto status=IOConnectCallScalarMethod(desktopHandoffConnection(),0xace602,scalars,2,nullptr,nullptr);
++  static std::atomic<unsigned> reports{0};
++  if(reports.fetch_add(1)<32 || status!=KERN_SUCCESS)
++   consoleLine([NSString stringWithFormat:@"ACE6 DESKTOP GPU FRAME commit=%u token=%llu surfaces=%@ valid=%u status=%x",
++       self.commitIndex,(unsigned long long)desktopWriteToken,[desktopWriteTargets.allKeys componentsJoinedByString:@","],unsigned(valid),status]);
++  desktopWriteToken=0;
++ }
++ [desktopWriteTargets removeAllObjects];
+  // Actual GPU completion (or a local refusal that never submitted) is the
+  // release point. A retained completed command must not pin every old frame.
+  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
+@@ -1671,6 +1758,8 @@ static uint64_t minCommitUs() {
+  dispatch_group_enter(_handlers);
+  dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
++ if(!self.encodeFailure && !desktopBeginWrites(desktopWriteTargets,desktopWriteToken))
++  [self refuse:@"IOSurface display handoff begin"];
+  if(!self.encodeFailure) {
+   flushSurfaces(_surfaces);
+   flushWrapped(_resourceOwners);   // data-a-live: no-copy memory too
+@@ -1734,7 +1823,11 @@ static void completed(void *context) {
+  const bool slot=dispatch_semaphore_wait(_slots,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC))==0;
+  if(!slot){static std::atomic<unsigned> said;if(said++<5)consoleLine(@"16 command buffers unfinished for 2 s: one more made anyway");}
+  NmbCommandBuffer *handle=nmb_command_buffer_new(_handle);
+- if(!handle){if(slot)dispatch_semaphore_signal(_slots);NBLOG(@"native-metal: commandBuffer refused: %@",lastError());return nil;}
++ if(!handle){
++  if(slot)dispatch_semaphore_signal(_slots);
++  NBLOG(@"native-metal: commandBuffer refused: %@",lastError());
++  return nil;
++ }
+  NBCommandBuffer *commandBuffer=[NBCommandBuffer new];commandBuffer.handle=handle;commandBuffer.queue=self;commandBuffer.holdsSlot=slot;
+  return (id<MTLCommandBuffer>)commandBuffer;
+ }
+@@ -2742,6 +2835,14 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  gMissing=missing;gInFlight=[NSMutableSet set];
+  gDevice=nmb_device_open(loader,cache);
+  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
++ if(desktopHandoffEnabled()) {
++  // The Vulkan loader retains this image for the lifetime of gDevice.
++  if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD)) {
++   auto reason=reinterpret_cast<const char *(*)(void)>(dlsym(library,"tu_darwin_lost_reason"));
++   native_bridge_metal_set_lost_reason(reason);
++   dlclose(library);
++  }
++ }
+  if(cache){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
+  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
+  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).

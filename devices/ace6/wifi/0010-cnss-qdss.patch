@@ -1,0 +1,158 @@
+--- a/qmi.c
++++ b/qmi.c
+@@ -1621,6 +1621,47 @@
+ 		.array_type	= NO_ARRAY,
+ 		.tlv_type	= QMI_COMMON_TLV_TYPE,
+ 	},
++};
++
++/* CNSS QDSS configuration download, as used by the K90 WLFW bring-up. */
++#define WLFW_QDSS_CONFIG_REQ		0x0044
++#define WLFW_QDSS_CONFIG_REQ_MAX_LEN	6167
++#define WLFW_QDSS_MAX_DATA_SIZE		6144
++#define CNSS_QDSS_CFG_REQUIRED		BIT(1)
++#define ATH12K_QDSS_CONFIG		"qdss_trace_config_v2.cfg"
++
++struct qdss_config_req {
++	u8 total_size_valid;
++	u32 total_size;
++	u8 seg_id_valid;
++	u32 seg_id;
++	u8 data_valid;
++	u32 data_len;
++	u8 data[WLFW_QDSS_MAX_DATA_SIZE];
++	u8 end_valid;
++	u8 end;
++};
++
++static const struct qmi_elem_info qdss_config_req_ei[] = {
++	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(u8), .array_type = NO_ARRAY, .tlv_type = 0x10,
++	  .offset = offsetof(struct qdss_config_req, total_size_valid) },
++	{ .data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1, .elem_size = sizeof(u32), .array_type = NO_ARRAY,
++	  .tlv_type = 0x10, .offset = offsetof(struct qdss_config_req, total_size) },
++	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(u8), .array_type = NO_ARRAY, .tlv_type = 0x11,
++	  .offset = offsetof(struct qdss_config_req, seg_id_valid) },
++	{ .data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1, .elem_size = sizeof(u32), .array_type = NO_ARRAY,
++	  .tlv_type = 0x11, .offset = offsetof(struct qdss_config_req, seg_id) },
++	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(u8), .array_type = NO_ARRAY, .tlv_type = 0x12,
++	  .offset = offsetof(struct qdss_config_req, data_valid) },
++	{ .data_type = QMI_DATA_LEN, .elem_len = 1, .elem_size = sizeof(u16), .array_type = NO_ARRAY, .tlv_type = 0x12,
++	  .offset = offsetof(struct qdss_config_req, data_len) },
++	{ .data_type = QMI_UNSIGNED_1_BYTE, .elem_len = WLFW_QDSS_MAX_DATA_SIZE, .elem_size = sizeof(u8),
++	  .array_type = VAR_LEN_ARRAY, .tlv_type = 0x12, .offset = offsetof(struct qdss_config_req, data) },
++	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(u8), .array_type = NO_ARRAY, .tlv_type = 0x13,
++	  .offset = offsetof(struct qdss_config_req, end_valid) },
++	{ .data_type = QMI_UNSIGNED_1_BYTE, .elem_len = 1, .elem_size = sizeof(u8), .array_type = NO_ARRAY,
++	  .tlv_type = 0x13, .offset = offsetof(struct qdss_config_req, end) },
++	{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+ };
+ 
+ static const struct qmi_elem_info qmi_wlanfw_aux_uc_info_req_msg_v01_ei[] = {
+@@ -3278,6 +3319,81 @@
+ 	return ret;
+ }
+ 
++static int ath12k_qmi_wlanfw_qdss_config_send(struct ath12k_base *ab)
++{
++	struct qmi_handle *handle = &ab->qmi.handle;
++	struct qdss_config_req *req;
++	const struct firmware *fw;
++	size_t offset = 0;
++	int ret;
++
++	fw = ath12k_core_firmware_request(ab, ATH12K_QDSS_CONFIG);
++	if (IS_ERR(fw))
++		return PTR_ERR(fw);
++
++	if (!fw->size || fw->size > SZ_1M) {
++		ret = -EINVAL;
++		goto release_fw;
++	}
++
++	req = kzalloc(sizeof(*req), GFP_KERNEL);
++	if (!req) {
++		ret = -ENOMEM;
++		goto release_fw;
++	}
++
++	req->total_size_valid = 1;
++	req->seg_id_valid = 1;
++	req->data_valid = 1;
++	req->end_valid = 1;
++
++	while (offset < fw->size) {
++		/* Both requests use the standard result-only WLFW response. */
++		struct qmi_wlanfw_m3_info_resp_msg_v01 resp = {};
++		struct qmi_txn txn;
++		size_t remaining = fw->size - offset;
++
++		req->total_size = remaining;
++		req->data_len = min_t(size_t, remaining, sizeof(req->data));
++		req->end = req->data_len == remaining;
++		memcpy(req->data, fw->data + offset, req->data_len);
++
++		ret = qmi_txn_init(handle, &txn, qmi_wlanfw_m3_info_resp_msg_v01_ei, &resp);
++		if (ret < 0)
++			goto free_req;
++
++		ret = qmi_send_request(handle, NULL, &txn, WLFW_QDSS_CONFIG_REQ,
++				       WLFW_QDSS_CONFIG_REQ_MAX_LEN, qdss_config_req_ei, req);
++		if (ret < 0) {
++			qmi_txn_cancel(&txn);
++			goto free_req;
++		}
++
++		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
++		if (ret < 0)
++			goto free_req;
++
++		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++			ath12k_warn(ab, "WLFW QDSS rejected segment %u, result %d, error %d\n",
++				    req->seg_id, resp.resp.result, resp.resp.error);
++			ret = -EINVAL;
++			goto free_req;
++		}
++
++		offset += req->data_len;
++		req->seg_id++;
++	}
++
++	ath12k_info(ab, "WLFW QDSS config accepted: %zu bytes, %u segments\n",
++		    fw->size, req->seg_id);
++	ret = 0;
++free_req:
++	kfree(req);
++release_fw:
++	release_firmware(fw);
++	return ret;
++}
++
+ static void ath12k_qmi_aux_uc_free(struct ath12k_base *ab)
+ {
+ 	struct m3_mem_region *aux_uc_mem = &ab->qmi.aux_uc_mem;
+@@ -3800,6 +3916,16 @@
+ 		return ret;
+ 	}
+ 
++	/* CNSS feature bit 1 makes QDSS part of the WLAN boot handshake. */
++	if (hw_params->qmi_cnss_feature_bitmap & CNSS_QDSS_CFG_REQUIRED) {
++		ath12k_info(ab, "WLFW M3_INFO accepted, sending QDSS config\n");
++		ret = ath12k_qmi_wlanfw_qdss_config_send(ab);
++		if (ret < 0) {
++			ath12k_warn(ab, "WLFW QDSS config failed: %d\n", ret);
++			return ret;
++		}
++	}
++
+ 	if (hw_params->fw.download_aux_ucode) {
+ 		ret = ath12k_qmi_wlanfw_aux_uc_info_send(ab);
+ 		if (ret < 0) {
+@@ -3876,7 +4002,7 @@
+ 	struct ath12k_qmi *qmi = container_of(qmi_hdl, struct ath12k_qmi, handle);
+ 	struct ath12k_base *ab = qmi->ab;
+ 
+-	ath12k_dbg(ab, ATH12K_DBG_QMI, "qmi firmware ready\n");
++	ath12k_info(ab, "WLFW FW_READY received\n");
+ 	ath12k_qmi_driver_event_post(qmi, ATH12K_QMI_EVENT_FW_READY, NULL);
+ }
+ 

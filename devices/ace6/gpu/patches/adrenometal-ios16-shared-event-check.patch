@@ -1,0 +1,12 @@
+diff --git a/bridge/FrontendChecks.h b/bridge/FrontendChecks.h
+--- a/bridge/FrontendChecks.h
++++ b/bridge/FrontendChecks.h
+@@ -379,7 +379,7 @@
+                 }
+                 CHECK(!dispatch_semaphore_wait(notified, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && heard >= 3,
+                       "listener notification %llu", (unsigned long long)heard);
+-                CHECK([event waitUntilSignaledValue:3 timeoutMS:10], "waitUntilSignaledValue");
++                CHECK([(id<NativeMetalSharedEventWait>)event waitUntilSignaledValue:3 timeoutMS:10], "waitUntilSignaledValue");
+             }
+         }
+         step(r, 0x660b);

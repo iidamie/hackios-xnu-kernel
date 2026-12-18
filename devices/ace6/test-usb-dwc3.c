@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+// Host integration check of the real frozen controller code, not a mock driver.
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#include <string.h>
+#include "input/TouchDiagnostics.h"
+#include "usb/UefiShim.h"
+#include "usb/UsbDmaPool.h"
+#include "uefi/files/ace6UsbPkg/Include/UsbCoreReset.h"
+#include "usb/GeneratedDwc3.inc"
+#include "uefi/files/ace6UsbPkg/Include/UsbRamContract.h"
+#include "usb/GeneratedService.inc"
+static UINT64 xu_uptime_ms(void){return 1234;}
+static void xu_log_line(const char *s){(void)s;}
+static int touch_busy;
+static int battery_unavailable;
+static int thermal_unavailable;
+static int adsp_unavailable;
+static int xu_adsp_main_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){(void)name;if(adsp_unavailable)return 0;return AsciiSPrint(out,bytes,"s=0 p=12 a=1 r=1 k=1 m=1 d=1 o=0")<bytes;}
+static int xu_adsp_dtb_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){(void)name;if(adsp_unavailable)return 0;return AsciiSPrint(out,bytes,"s=0 p=a i=1 m=1 w=1 a=1 d=1 o=0 z=1")<bytes;}
+static int xu_adsp_metadata_getvar(CHAR8 *out,UINTN bytes){if(adsp_unavailable)return 0;return AsciiSPrint(out,bytes,"s=0 p=6 n=7 a=7 i=1 m=1 d=1 o=0 z=1")<bytes;}
+static int xu_adsp_fw_getvar(CHAR8 *out,UINTN bytes){if(adsp_unavailable)return 0;return AsciiSPrint(out,bytes,"s=0 n=3a v=3a b=2680000")<bytes;}
+static int xu_adsp_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){
+ (void)name;if(adsp_unavailable)return 0;return AsciiSPrint(out,bytes,"s=0 p=1000 m=1f n=5 r=600")<bytes;
+}
+static int xu_thermal_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){
+ if(thermal_unavailable)return 0;
+ return AsciiSPrint(out,bytes,"%s",AsciiStrCmp(name,"thermal-top")==0?"cpu-0-0-0 63300mC":AsciiStrCmp(name,"thermal-state")==0?"n=1 g=2f b=f t=f744 h=1":"v=20010000 c=1 r=1 m=7fff t=f744")<bytes;
+}
+static int xu_battery_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){
+ if(battery_unavailable)return 0;
+ return AsciiSPrint(out,bytes,"%s",AsciiStrCmp(name,"battery-source")==0?"s=1 p=32 m=64 n=1":AsciiStrCmp(name,"battery-state")==0?"s=0 n=1 e=0 r=2c g=1":AsciiStrCmp(name,"battery-gpio")==0?"a=84 b=84 x=1 y=1":"t=c10 v=1e14 i=64 f=0 p=32")<bytes;
+}
+static int xu_touch_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){
+ struct ace6_touch_diagnostics d;memset(&d,0xff,sizeof(d));
+ unsigned selector=AsciiStrCmp(name,"touch-stats")==0?0:AsciiStrCmp(name,"touch-faults")==0?1:2;
+ return !touch_busy&&ace6_touch_format(selector,&d,out,bytes);
+}
+static UINT8 host_reply[65536];static UINTN host_reply_bytes;
+static EFI_STATUS EFIAPI host_transfer(EFI_USBFN_IO_PROTOCOL *u,UINT8 ep,EFI_USBFN_ENDPOINT_DIRECTION dir,UINTN *bytes,VOID *buf){
+ (void)u;(void)ep;if(dir==EfiUsbEndpointDirectionDeviceTx){assert(*bytes<=sizeof(host_reply));CopyMem(host_reply,buf,*bytes);host_reply_bytes=*bytes;}return EFI_SUCCESS;
+}
+static void host_command(const char *s){TxPending=RxPending=FALSE;CopyMem(Rx,s,AsciiStrLen(s));CommandPacket(AsciiStrLen(s));}
+static int host_prefix(const char *s){UINTN n=AsciiStrLen(s);return host_reply_bytes>=n&&AsciiStrnCmp((const char *)host_reply,s,n)==0;}
+static UINT32 model[0x100000/4];static UINTN writes;
+static void xu_assert_fail(const char *m){fprintf(stderr,"DWC3 assertion: %s\n",m);abort();}
+static void xu_fence(void){__sync_synchronize();}
+static UINT32 xu_mmio_read(UINTN a){assert(a>=ACE6_USB_CORE&&a<ACE6_USB_CORE+0x100000&&!(a&3));return model[(a-ACE6_USB_CORE)/4];}
+static void xu_mmio_write(UINTN a,UINT32 v){
+ assert(a>=ACE6_USB_CORE&&a<ACE6_USB_CORE+0x100000&&!(a&3));writes++;unsigned o=(unsigned)(a-ACE6_USB_CORE);
+ if(o==DWC3_DCTL){v&=~DWC3_DCTL_CSFTRST;if(v&DWC3_DCTL_RUN_STOP)model[DWC3_DSTS/4]&=~DWC3_DSTS_DEVCTRLHLT;else model[DWC3_DSTS/4]|=DWC3_DSTS_DEVCTRLHLT;}
+ if(o>=0xc80c&&o<0xc900&&(o&15)==12)v=(v&~DWC3_DEPCMD_CMDACT)|(1U<<16);
+ if(o==DWC3_GEVNTCOUNT(0))model[o/4]-=v;else model[o/4]=v;
+}
+static EFI_STATUS xu_stall(UINTN us){(void)us;return EFI_SUCCESS;}
+EFI_STATUS UsbfnPlatformGetData(USBFN_PLATFORM_DATA *p){ZeroMem(p,sizeof(*p));p->ControllerBase=ACE6_USB_CORE;p->MaximumSpeed=UsbBusSpeedHigh;p->SuperSpeedPhyDisabled=TRUE;p->NumEndpoints=4;return EFI_SUCCESS;}
+EFI_STATUS UsbfnPlatformPhyInit(void){return EFI_SUCCESS;}
+EFI_STATUS UsbfnPlatformPhyExit(void){return EFI_SUCCESS;}
+BOOLEAN UsbfnPlatformIsVbusPresent(void){return TRUE;}
+VOID UsbfnPlatformDriverStatus(EFI_STATUS s){xu_driver_status=s;}
+VOID UsbfnPlatformEvent(UINT32 event){(void)event;}
+int main(void){unsigned cases=0;VOID *buffer=NULL;UINTN n;EFI_STATUS s;
+#define CHECK(c) do{assert(c);cases++;}while(0)
+ xu_dma_pool.virtual_base=aligned_alloc(4096,(size_t)ACE6_XUSB_DMA_BYTES);CHECK(xu_dma_pool.virtual_base!=NULL);
+ model[DWC3_GSNPSID/4]=0x33313130;model[DWC3_DSTS/4]=DWC3_DSTS_DEVCTRLHLT;model[DWC3_GUSB2PHYCFG(0)/4]=0x00102400;
+ s=InitUsbfnAce6XnuDwc3Driver(NULL,NULL);CHECK(!EFI_ERROR(s)&&xu_protocol&&xu_driver_status==EFI_SUCCESS);
+ DWC3_DEV *d=&xu_static_device;
+ CHECK(d->EventBufferPhys==ACE6_XUSB_DMA_BASE);
+ CHECK((UINTN)d->EventBuffer!=(UINTN)d->EventBufferPhys);
+ CHECK(xu_protocol->StartController(xu_protocol)==EFI_SUCCESS);
+ CHECK(model[DWC3_GEVNTADRLO(0)/4]==(UINT32)d->EventBufferPhys&&model[DWC3_GEVNTADRHI(0)/4]==0);
+ CHECK(xu_protocol->AllocateTransferBuffer(xu_protocol,65536,&buffer)==EFI_SUCCESS);
+ CHECK(ace6_usb_dma_physical(&xu_dma_pool,buffer,65536)>=ACE6_XUSB_DMA_BASE);
+ CHECK(Ace6XnuDwc3EnableEndpoint(d,3,UsbEndpointBulk,512,FALSE)==EFI_SUCCESS);
+ n=512;CHECK(xu_protocol->Transfer(xu_protocol,1,EfiUsbEndpointDirectionDeviceTx,&n,buffer)==EFI_SUCCESS);
+ CHECK(d->Endpoints[3].TrbPool->BufferPtrLow==(UINT32)ace6_usb_dma_physical(&xu_dma_pool,buffer,512));
+ CHECK(d->Endpoints[3].TrbPool->BufferPtrHigh==0);
+ CHECK(d->Endpoints[3].TransferStarted);
+ Ace6XnuDwc3EndTransfer(d,3);n=512;UINT8 foreign[512];
+ CHECK(xu_protocol->Transfer(xu_protocol,1,EfiUsbEndpointDirectionDeviceTx,&n,foreign)==EFI_INVALID_PARAMETER);
+ CHECK(xu_protocol->StopController(xu_protocol)==EFI_SUCCESS);
+ CHECK(model[DWC3_GUSB2PHYCFG(0)/4]&DWC3_GUSB2PHYCFG_SUSPHY);
+ CHECK(xu_protocol->StartController(xu_protocol)==EFI_SUCCESS);
+ CHECK(!(model[DWC3_GUSB2PHYCFG(0)/4]&(DWC3_GUSB2PHYCFG_SUSPHY|DWC3_GUSB2PHYCFG_ENBLSLPM)));
+ CHECK(xu_protocol->StopController(xu_protocol)==EFI_SUCCESS);
+ CHECK(xu_protocol->FreeTransferBuffer(xu_protocol,buffer)==EFI_SUCCESS);
+ Usb=xu_protocol;CHECK(Usb->AllocateTransferBuffer(Usb,CHUNK,(VOID **)&Rx)==EFI_SUCCESS);
+ CHECK(Usb->AllocateTransferBuffer(Usb,CHUNK,(VOID **)&Tx)==EFI_SUCCESS);
+ CHECK(Usb->AllocateTransferBuffer(Usb,512,(VOID **)&Ctrl)==EFI_SUCCESS);
+ CHECK(Usb->AllocateTransferBuffer(Usb,CHUNK,(VOID **)&Blob)==EFI_SUCCESS);
+ Usb->Transfer=host_transfer;Configured=TRUE;ace6_usb_crc_table(CrcTable);
+ host_command("getvar:product");CHECK(host_prefix("OKAYace6-xnu-usb"));
+ host_command("getvar:kernel-state");CHECK(host_prefix("OKAYrunning"));
+ host_command("getvar:touch-stats");CHECK(host_prefix("OKAYf=ffffffff b=ffffffff")&&host_reply_bytes<=60&&Phase==Command);
+ host_command("getvar:touch-faults");CHECK(host_prefix("OKAYr=ffffffff d=ffffffff")&&host_reply_bytes<=60);
+ host_command("getvar:touch-wire");CHECK(host_prefix("OKAYh=ffffffff p=ffff t=ff v=ff")&&host_reply_bytes<=60);
+ touch_busy=1;host_command("getvar:touch-stats");CHECK(host_prefix("FAILtouch busy")&&Phase==Command);
+ host_command("getvar:touch-faults");CHECK(host_prefix("FAILtouch busy"));
+ host_command("getvar:touch-wire");CHECK(host_prefix("FAILtouch busy"));touch_busy=0;
+ host_command("getvar:battery-state");CHECK(host_prefix("OKAYs=0 n=1 e=0 r=2c g=1")&&host_reply_bytes<=60);
+ host_command("getvar:battery-raw");CHECK(host_prefix("OKAYt=c10 v=1e14")&&host_reply_bytes<=60);
+ host_command("getvar:battery-gpio");CHECK(host_prefix("OKAYa=84 b=84")&&host_reply_bytes<=60);
+ host_command("getvar:battery-source");CHECK(host_prefix("OKAYs=1 p=32 m=64 n=1")&&host_reply_bytes<=60);
+ battery_unavailable=1;host_command("getvar:battery-raw");CHECK(host_prefix("FAILbattery unavailable")&&Phase==Command);battery_unavailable=0;
+ battery_unavailable=1;host_command("getvar:battery-source");CHECK(host_prefix("FAILbattery unavailable")&&Phase==Command);battery_unavailable=0;
+ host_command("getvar:thermal-state");CHECK(host_prefix("OKAYn=1 g=2f b=f")&&host_reply_bytes<=60);
+ host_command("getvar:thermal-top");CHECK(host_prefix("OKAYcpu-0-0-0 63300mC")&&host_reply_bytes<=60);
+ for(unsigned b=0;b<4;b++){char name[32];snprintf(name,sizeof(name),"getvar:thermal-b%u",b);host_command(name);CHECK(host_prefix("OKAYv=20010000")&&host_reply_bytes<=60);}
+ thermal_unavailable=1;host_command("getvar:thermal-state");CHECK(host_prefix("FAILthermal unavailable"));
+ host_command("getvar:thermal-top");CHECK(host_prefix("FAILthermal unavailable"));thermal_unavailable=0;
+ host_command("getvar:max-download-size");CHECK(host_prefix("OKAY0x00010000"));
+ for(unsigned i=0;i<3;i++){
+  const char *names[]={"getvar:adsp-state","getvar:adsp-queues","getvar:adsp-smp2p"};host_command(names[i]);CHECK(host_prefix("OKAYs=0")&&host_reply_bytes<=60);
+  adsp_unavailable=1;host_command(names[i]);CHECK(host_prefix("FAILADSP observation unavailable")&&Phase==Command);adsp_unavailable=0;
+ }
+ host_command("getvar:adsp-fw");CHECK(host_prefix("OKAYs=0 n=3a v=3a")&&host_reply_bytes<=60);
+ adsp_unavailable=1;host_command("getvar:adsp-fw");CHECK(host_prefix("FAILADSP firmware unavailable"));adsp_unavailable=0;
+ host_command("getvar:adsp-meta");CHECK(host_prefix("OKAYs=0 p=6 n=7")&&host_reply_bytes<=60);
+ adsp_unavailable=1;host_command("getvar:adsp-meta");CHECK(host_prefix("FAILADSP metadata unavailable"));adsp_unavailable=0;
+ for(unsigned i=0;i<3;i++){const char *names[]={"getvar:adsp-dtb","getvar:adsp-power","getvar:adsp-qmp"};host_command(names[i]);CHECK(host_prefix("OKAYs=0 p=a")&&host_reply_bytes<=60);adsp_unavailable=1;host_command(names[i]);CHECK(host_prefix("FAILADSP DTB unavailable"));adsp_unavailable=0;}
+ for(unsigned i=0;i<3;i++){const char *names[]={"getvar:adsp-main","getvar:adsp-ready","getvar:adsp-call"};host_command(names[i]);CHECK(host_prefix("OKAYs=0 p=12")&&host_reply_bytes<=60);adsp_unavailable=1;host_command(names[i]);CHECK(host_prefix("FAILADSP main unavailable"));adsp_unavailable=0;}
+ host_command("download:00010001");CHECK(host_prefix("FAIL")&&Phase==Command);
+ host_command("download:00000000");CHECK(host_prefix("FAIL")&&Phase==Command);
+ host_command("flash:boot");CHECK(host_prefix("FAIL"));host_command("erase:userdata");CHECK(host_prefix("FAIL"));
+ host_command("set_active:b");CHECK(host_prefix("FAIL"));host_command("boot");CHECK(host_prefix("FAIL"));
+ host_command("download:00000009");CHECK(host_prefix("DATA00000009")&&Phase==Download);
+ TxPending=RxPending=FALSE;CopyMem(Rx,"123456789",9);ReceivedPacket(9);CHECK(BlobValid&&BlobBytes==9&&FinalCrc==0xcbf43926U&&host_prefix("OKAY"));
+ host_command("upload");CHECK(host_prefix("DATA00000009"));TxPending=FALSE;UploadNext();CHECK(host_reply_bytes==9&&AsciiStrnCmp((const char *)host_reply,"123456789",9)==0);
+ TxPending=FALSE;UploadNext();CHECK(Phase==Command&&host_prefix("OKAY"));
+ host_command("getvar:ram-crc32");CHECK(host_prefix("OKAYcbf43926"));
+ host_command("getvar:xnu-rx-bytes");CHECK(host_prefix("OKAY9"));host_command("getvar:xnu-tx-bytes");CHECK(host_prefix("OKAY9"));
+ host_command("download:00010000");CHECK(Total==65536&&Phase==Download);
+ TxPending=RxPending=FALSE;for(unsigned i=0;i<65536;i++)Rx[i]=(UINT8)i;ReceivedPacket(65536);CHECK(BlobValid&&BlobBytes==65536);
+ host_command("upload");TxPending=FALSE;UploadNext();CHECK(host_reply_bytes==65536);for(unsigned i=0;i<65536;i++)assert(host_reply[i]==(UINT8)i);cases++;
+ TxPending=FALSE;UploadNext();CHECK(Phase==Command&&host_prefix("OKAY"));
+ EFI_USB_DEVICE_REQUEST request={0x80,USB_REQ_GET_DESCRIPTOR,1<<8,0,18};TxPending=FALSE;Setup(&request);CHECK(host_reply_bytes==18&&host_reply[1]==1);
+ request=(EFI_USB_DEVICE_REQUEST){0xc0,0x20,0,5,142};Setup(&request);CHECK(host_reply_bytes==142);
+ CHECK(Usb->FreeTransferBuffer(Usb,Rx)==EFI_SUCCESS);CHECK(Usb->FreeTransferBuffer(Usb,Tx)==EFI_SUCCESS);
+ CHECK(Usb->FreeTransferBuffer(Usb,Ctrl)==EFI_SUCCESS);CHECK(Usb->FreeTransferBuffer(Usb,Blob)==EFI_SUCCESS);
+ Ace6XnuDwc3FreeResources(d);CHECK(xu_dma_pool.live==0);free(xu_dma_pool.virtual_base);
+ printf("XNU DWC3 port: %u real-controller-code DMA translation/reset integration cases PASS; writes=%zu\n",cases,(size_t)writes);return 0;
+}

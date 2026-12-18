@@ -1,0 +1,7 @@
+/build/
+/build-linux/
+/uefi/files/Binaries/
+/prebuilt/
+*.dtb
+*.img
+__pycache__/

@@ -1,0 +1,58 @@
+{
+  "mu_revision": "8471e47f5248ebbffc2e6196b683204163efe155",
+  "basecore_revision": "64f478939955e45faa632c160ae2a75a5ff7ef7f",
+  "source_profile": "build-env/artifacts/v48/usb-provenance.json",
+  "files": [
+    {
+      "file": "Dwc3Core.c",
+      "sha256": "cd02068e676b4e1de2eb799ebf9660b0337b44b0dd61fe5fb8fc2cccc2493553",
+      "source": "Mu 8471e47f / V48 actual-FD-verified staged UsbFn/Dwc3Core.c"
+    },
+    {
+      "file": "Dwc3Endpoint.c",
+      "sha256": "a54667f53a6607eabd878fe4bdcb26d434c440ef314d13747dc2bd74b0fc06ae",
+      "source": "Mu 8471e47f / V48 actual-FD-verified staged UsbFn/Dwc3Endpoint.c"
+    },
+    {
+      "file": "UsbfnDwc3Dxe.c",
+      "sha256": "1b3d86b1742619d839a0a24ea94fbf095ed22b26293ab59fe1322da405b535d9",
+      "source": "Mu 8471e47f / V48 actual-FD-verified staged UsbFn/UsbfnDwc3Dxe.c"
+    },
+    {
+      "file": "UsbfnDwc3Dxe.h",
+      "sha256": "2492b07e386dc7c25af84404408c1235e6dad0fc7f6069486f872069b0f3dbc6",
+      "source": "Mu 8471e47f / V48 actual-FD-verified staged UsbFn/UsbfnDwc3Dxe.h"
+    },
+    {
+      "file": "Dwc3.h",
+      "sha256": "62ac8e33c1e891aff337d3862ba2529e4a6c419509700b2748fab513e353cf75",
+      "source": "Mu 8471e47f / V48 staged Include/Device/Dwc3.h"
+    },
+    {
+      "file": "PlatformUsbfnLib.h",
+      "sha256": "72b814c3d033f35c3cc1351c6fdfaeb337e67cb3a92a068a1d0d73a12029890f",
+      "source": "Mu 8471e47f / V48 staged Include/Library/PlatformUsbfnLib.h"
+    },
+    {
+      "file": "UsbFunctionIo.h",
+      "sha256": "6d8bf10e83224b3adb5b50b33762c6c7e2b3af9307785cf18295ac4025f7f81e",
+      "source": "Mu_Basecore/Protocol/UsbFunctionIo.h"
+    },
+    {
+      "file": "UsbIo.h",
+      "sha256": "ef7ac56f191854d880d3409e2ffd21175ba21c03e082a26afbf9e01a8180d0ca",
+      "source": "Mu_Basecore/Protocol/UsbIo.h"
+    },
+    {
+      "file": "Usb.h",
+      "sha256": "ab5d73ebaa3f994210f1dbfb2108ebd5559fb22d46ef312f457d1870a012bd3f",
+      "source": "Mu_Basecore/IndustryStandard/Usb.h"
+    },
+    {
+      "file": "LICENSE.Mu-Silicium",
+      "sha256": "2b031880c646006165194888f9814806719ab4c91c26d330c4eb71e1983f0187",
+      "source": "Mu-Silicium root license"
+    }
+  ],
+  "scope": "Open generic USB code only; no vendor firmware or Apple material. Frozen before XNU-specific transforms."
+}

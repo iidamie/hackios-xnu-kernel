@@ -1,0 +1,16 @@
+--- a/drivers/iokit/MiniIOSurface.cpp
++++ b/drivers/iokit/MiniIOSurface.cpp
+@@ -793,6 +793,13 @@
+ 	if (bpr == 0) {
+ 		bpr = planeCount ? s->planes[0].bytesPerRow
+ 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
++	} else if (wrapped == NULL && planeCount == 0 && (bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
++		/* PLQ110 89072c1: Metal needs aligned rows. Check before common's 32-bit alignUp. */
++		if (bpr > MINISURF_MAX_ALLOC) {
++			s->release();
++			return NULL;
++		}
++		bpr = alignUp(bpr, MINISURF_ROW_ALIGN);
+ 	}
+ 	/*
+ 	 * A surface around its maker's memory gets a copy of that memory (`snapshot`, below) with four

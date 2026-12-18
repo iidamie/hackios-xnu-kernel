@@ -184,6 +184,9 @@ typedef struct {
 	efi_handle parent;
 	void *system_table;
 	efi_handle device;                      /* the device the image was loaded from: the volume to look on */
+	void *file_path, *reserved;
+	uint32_t load_options_size, pad2;
+	void *load_options;
 } efi_loaded_image;                             /* (the specification goes on; nothing more is read) */
 
 typedef struct efi_file {

@@ -1,0 +1,56 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -2052,6 +2052,8 @@
+ 	}
+ }
+ 
++#include "Ace6FramebufferProbe.inc"
++
+ void
+ MiniIOMobileFramebufferStart(IOService * provider)
+ {
+@@ -2062,6 +2064,7 @@
+ 		return;
+ 	}
+ 	if (fb->start(provider)) {
++		Ace6FramebufferProbePublish(fb);
+ 		publishDisplayNode();
+ 		publishAccelerator(provider);
+ 	} else {
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -401,6 +401,14 @@
+ }
+ 
+ /* Bring-up aid: stop here if the loader asked for checkpoint n. */
++extern int Ace6FramebufferProbe(void);
++bool Ace6FramebufferProbeRequested(void);
++bool
++Ace6FramebufferProbeRequested(void)
++{
++    return loader_stub_slot[1] != 0 && loader_stub_slot[2] == 75;
++}
++
+ void
+ loader_checkpoint(uint64_t n)
+ {
+@@ -422,6 +430,9 @@
+ 		loader_log_line(line);
+ 	}
+ 	if (loader_stub_slot[2] == n) {
++		if (n == 75 && Ace6FramebufferProbe() != 0) {
++			loader_log_line("ACE6 FB PROBE NOT CONFIRMED.\n");
++		}
+ 		loader_jump(2, n);
+ 		/* A requested stop must never fall through into later hardware init
+ 		 * if its return preconditions fail. The early exception vector logs
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -812,6 +812,7 @@
+ 	 */
+ #ifdef  MACH_BSD
+ 	loader_checkpoint(74);
++	loader_checkpoint(75);
+ 	bsd_init();
+ #endif
+ 

@@ -1,0 +1,16 @@
+--- a/annibalemetal_prewarm.inc
++++ b/annibalemetal_prewarm.inc
+@@ -749,6 +749,13 @@
+ 			mach_timebase_info(&tb);
+ 			ms = (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000;
++			/* The runtime USB snapshot does not include this process's stdout. */
++			char line[160];
++			int len = snprintf(line, sizeof(line), "ace6-prewarm: %.48s replayed=%u reused=%u pending=%u refused=%u corrupt=%u total=%u ms=%llu\n",
++			    getprogname(), replayed, cached, theirs, failed, bad, records,
++			    (unsigned long long)ms);
++			if (len > 0 && (size_t)len < sizeof(line))
++				sysctlbyname("kern.annibale.say", NULL, NULL, line, (size_t)len + 1);
+ 			rw_print("prewarm: %u replayed, %u already cached, %u left to their callers, "
+ 				 "%u refused, %u corrupt of %u harvested in %llu ms\n",
+ 				 replayed, cached, theirs, failed, bad, records,
+ 				 (unsigned long long)ms);

@@ -1,0 +1,108 @@
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -355,9 +355,10 @@
+                  struct tu_cs *cs,
+                  struct tu_cache_state *cache)
+ {
++   if (vk_command_buffer_has_error(&cmd_buffer->vk))
++      return;
++
+    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
+-   cache->flush_bits = 0;
+-
+    if (TU_DEBUG(FLUSHALL))
+       flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
+ 
+@@ -365,6 +366,17 @@
+       flushes |= TU_CMD_FLAG_WAIT_MEM_WRITES |
+                  TU_CMD_FLAG_WAIT_FOR_IDLE |
+                  TU_CMD_FLAG_WAIT_FOR_ME;
++
++   /* Reserve the cache event packets, register writes, and wait packets.
++    * A7XX can additionally emit the RTU invalidation workaround. */
++   if (flushes) {
++      VkResult result = tu_cs_reserve_space(cs, CHIP == A7XX ? 64 : 40);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd_buffer->vk, result);
++         return;
++      }
++   }
++   cache->flush_bits = 0;
+ 
+    /* Experiments show that invalidating CCU while it still has data in it
+     * doesn't work, so make sure to always flush before invalidating in case
+@@ -504,6 +516,8 @@
+    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
+ 
+    tu6_emit_flushes<CHIP>(cmd_buffer, cs, cache);
++   if (vk_command_buffer_has_error(&cmd_buffer->vk))
++      return;
+ 
+    if ((flushes & TU_CMD_FLAG_WAIT_FOR_BR) && CHIP >= A7XX &&
+        !(cmd_buffer->state.pass && cmd_buffer->state.renderpass_cb_disabled) &&
+@@ -4837,6 +4851,9 @@
+                          const VkDeviceSize *pStrides)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++   if (vk_command_buffer_has_error(&cmd->vk) || !bindingCount)
++      return;
++
+    struct tu_cs cs;
+ 
+    cmd->state.max_vbs_bound = MAX2(
+@@ -4847,9 +4864,11 @@
+                                         pStrides);
+    }
+ 
+-   cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
+-   cmd->state.vertex_buffers.iova =
+-      tu_cs_draw_state(&cmd->sub_cs, &cs, cmd->state.vertex_buffers.size).iova;
++   VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, 4 * cmd->state.max_vbs_bound, &cs);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
+ 
+    for (uint32_t i = 0; i < bindingCount; i++) {
+       if (pBuffers[i] == VK_NULL_HANDLE) {
+@@ -4869,6 +4888,7 @@
+                       A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+    }
+ 
++   cmd->state.vertex_buffers = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+    cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
+ }
+ 
+@@ -5781,8 +5801,15 @@
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+       cmd->state.shaders[MESA_SHADER_COMPUTE] =
+          pipeline->shaders[MESA_SHADER_COMPUTE];
+-      tu_cs_emit_state_ib(&cmd->cs,
+-                          pipeline->shaders[MESA_SHADER_COMPUTE]->state);
++      const struct tu_draw_state state = pipeline->shaders[MESA_SHADER_COMPUTE]->state;
++      if (state.size) {
++         VkResult result = tu_cs_reserve_space(&cmd->cs, 4);
++         if (result != VK_SUCCESS) {
++            vk_command_buffer_set_error(&cmd->vk, result);
++            return;
++         }
++         tu_cs_emit_state_ib(&cmd->cs, state);
++      }
+       cmd->state.compute_load_state = pipeline->load_state;
+       return;
+    }
+@@ -5862,7 +5889,13 @@
+    if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
+       struct tu_cs *cs = &cmd->draw_cs;
+ 
+-      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (10 + util_bitcount(set_state_mask)));
++      const uint32_t state_dwords = 3 * (10 + util_bitcount(set_state_mask));
++      VkResult result = tu_cs_reserve_space(cs, 1 + state_dwords);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, state_dwords);
+       tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
+       tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
+       tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);

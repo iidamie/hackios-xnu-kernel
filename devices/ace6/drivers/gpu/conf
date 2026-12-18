@@ -1,0 +1,71 @@
+driver ACE6_GPU_INPUTS
+	file bsd/dev/hakios.ace6_gpu_inputs.c
+	file bsd/dev/hakios.ace6_gpu_socinfo.c
+	file bsd/dev/hakios.ace6_gpu_rpmh.c
+	requires ACE6_USB ACE6_BUTTONS ACE6_S3910
+	default n
+	help Default-off read-only GPU command DB and guarded SMEM input probe; no GPU start
+
+driver ACE6_GPU_NATIVE_MEMORY
+	file iokit/Kernel/hakios.ace6_gpu_memory.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_cpu.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_memory_probe.cpp iokitcpp
+	requires ACE6_GPU_INPUTS
+	default n
+	help Adreno backend native16K CPU backing validation; no GPU MMIO or DMA
+
+driver ACE6_GPU_IRQ
+	file iokit/Kernel/hakios.ace6_gpu_irq.cpp iokitcpp
+	requires ACE6_GPU_INPUTS
+	default n
+	help Strong Adreno SPI bridge and inherited-state-restoring GIC software pulse test
+
+driver ACE6_GPU_S0
+	file iokit/Kernel/hakios.ace6_gpu_s0_board.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_s0_votes.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_s0_firmware.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_s0_sha.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_s0_parse.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_s0_probe.cpp iokitcpp
+	requires ACE6_GPU_INPUTS
+	default n
+	help Read-only S0 input preflight; pinned firmware hashes, GMU parsing and pure vote-table construction
+
+driver ACE6_GPU_RPMH
+	file bsd/dev/hakios.ace6_gpu_rpmh_probe.c
+	requires ACE6_GPU_INPUTS
+	default n
+	help Common RSC mutex bridge, idle TCS journal restoration and retained-ownership return guard
+
+driver ACE6_GPU_POWER_SURVEY
+	file bsd/dev/hakios.ace6_gpu_power_survey.c
+	requires ACE6_GPU_RPMH
+	default n
+	help Read-only RSC/GCC/GPUCC survey; inherited AHB enable required before GPUCC reads
+
+driver ACE6_GPU_CLOCK
+	file bsd/dev/hakios.ace6_gpu_clock.c
+	file bsd/dev/hakios.ace6_gpu_power.c
+	requires ACE6_GPU_RPMH
+	default n
+	help Fail-closed owned GPU GPLL0 vote lease; bounded source-vote probe without GPU domain or GMU startup
+
+driver ACE6_GPU_NATIVE_VM
+	file iokit/Kernel/hakios.ace6_gpu_native_vm.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_native_vm_core.cpp iokitcpp
+	file bsd/dev/hakios.ace6_gpu_native_vm_live.c
+	file bsd/dev/hakios.ace6_gpu_native_vm_program.c
+	file bsd/dev/hakios.ace6_gpu_native_vm_streams.c
+	requires ACE6_GPU_NATIVE_MEMORY ACE6_GPU_CLOCK
+	default n
+	help Opt-in native VM lifecycle diagnostic; no GMU or CP execution
+
+driver ACE6_GPU_NATIVE_CLIENT
+	file iokit/Kernel/hakios.ace6_gpu_native_client_iokit.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_native_client_boot.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_native_client_submit.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_native_client_core.cpp iokitcpp
+	file iokit/Kernel/hakios.ace6_gpu_native_client_timer.cpp iokitcpp
+	requires ACE6_GPU_NATIVE_VM ACE6_GPU_S0
+	default n
+	help Opt-in cold native IOService and task lifecycle; dedicated VM owner, no GPU execution

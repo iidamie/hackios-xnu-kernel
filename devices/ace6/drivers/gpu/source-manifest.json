@@ -1,0 +1,27 @@
+{
+  "output": "drivers/gpu/hakios.ace6_gpu_inputs.c",
+  "output_sha256": "0b00e6931020db727814e123267b77467b1fcc54346794c297ef392561a12fcd",
+  "parser_revision": "1a1321056ffc5428ae925f4680093718b46ca7c2",
+  "parser_body_changes": false,
+  "transaction_body_changes": false,
+  "transaction_definition_renamed_under_opt_in": true,
+  "common_rpmh_bridge_conditional": "HAKIOS_ACE6_GPU_RPMH",
+  "self_includes_inlined": true,
+  "gpu_hardware_access": false,
+  "companion_outputs": {
+    "drivers/gpu/hakios.ace6_gpu_socinfo.c": "309127bea70b3a3db9ccef397a0289b15031e951121d9c29a511e3442432a84a",
+    "drivers/gpu/hakios.ace6_gpu_rpmh.c": "01987b78cc224a91ba49399c8ec0a3500f58f81c475aa5d55ed67a0886dbf357"
+  },
+  "inputs": {
+    "references/UniXNU-Adreno830/platform/sm8750/Sm8750SocInfo.h": "beb620cbb93ee1770c9686f3e5906a2485ad80380b61c854103f0b5251ae2216",
+    "references/UniXNU-Adreno830/platform/sm8750/Sm8750Rpmh.h": "a97c2d36e6c2ea83a82a20e67f572f70d1b8e5c45e1b07ce743ab169ed3c9c44",
+    "hakios/devices/ace6/gpu/generated/Ace6GpuInputs.h": "4fc0b51e4fa5f45ae8e62530b07887cb0dd11e5cbb1af714f5e2f7fe237471de",
+    "references/UniXNU-Adreno830/platform/sm8750/Sm8750SocInfo.c": "ccbea8d9e9e30968469025322d2b4a24ad044056f1a3481d065f7cd5cbebc449",
+    "references/UniXNU-Adreno830/platform/sm8750/Sm8750Rpmh.c": "eef97a15630336631f5de30f3c3f94585256d56584cb178062b1c7f799c52376",
+    "hakios/devices/ace6/gpu/GpuInputRead.h": "f4914578be34f8247b2737753f5d637850fcb2ee46b047511dcb6ce14389159f",
+    "hakios/devices/ace6/gpu/GpuInputReturn.h": "18a1182c18488b17034ef0cf33b21001beb4a5849944eca2d815b701247d2148",
+    "hakios/devices/ace6/gpu/XnuInputRead.inc": "28fef3bf2d4b7ad86902d516a234c376fde64a6963a8c5fb2651d321e3b81e85",
+    "hakios/devices/ace6/gpu/RpmhBridge.h": "76588843f241efd4d340bde56e5fdac1dfd2a72fec46f3c17094442fc831430f",
+    "hakios/devices/ace6/gpu/XnuRpmhBinding.inc": "ecacdde4675041ff0d5fb5b0a66f2e6d9628d18d3d3d1adcc21e0d142209d56f"
+  }
+}

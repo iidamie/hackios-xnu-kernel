@@ -5,6 +5,7 @@
 #   make unpack IPSW=F   the OS files out of your own Darwin userland 16.5 IPSW into sysimage/ (sysimage/unpack.sh)
 #   make images          userland/root.apfs and userland/system.apfs (userland/build.sh)
 #   make kernel          the kernel from source (xnu/apply.sh, xnu-deps/setup.sh, xnu-build.sh)
+#   make ios26-check     check Ace 6's iOS 26 source pins and local IPSW metadata (optional IOS26_SDK=DIR)
 #   make loader          the boot loader, with identity.h made from your IPSW (xnuloader/build.sh)
 #   make firmware        the phone's firmware off the phone over adb (devices/$(DEVICE)/pull-firmware.sh)
 #   make qemu            a 20-minute session in QEMU (needs the Darwin images)
@@ -55,7 +56,7 @@ PAYLOAD ?= qemu/payload.bin
 # make u-boot-img: the payload put in the image's ramdisk with the loader (none: U-Boot waits for them over fastboot)
 UBOOT_PAYLOAD ?=
 
-.PHONY: devices help unpack images kernel loader loader-open hello qemu qemu-open qemu-u-boot u-boot u-boot-img phone prebuilt clean all doctor defconfig config savedefconfig esp
+.PHONY: devices help unpack images kernel ios26-check loader loader-open hello qemu qemu-open qemu-u-boot u-boot u-boot-img phone prebuilt clean all doctor defconfig config savedefconfig esp
 
 help:
 	@awk '{ if (!/^#/) exit; sub(/^# ?/, ""); print }' Makefile
@@ -75,6 +76,9 @@ kernel:
 	[ -d xnu-src/xnu-8796.121.2 ] || xnu/apply.sh
 	[ -e xnu-deps/host/bin/ld64 ] || xnu-deps/setup.sh
 	tools/make-kernel.sh -j$(JOBS)
+
+ios26-check:
+	python3 tools/ios26-preflight.py $(if $(IPSW),--ipsw "$(IPSW)") $(if $(IOS26_SDK),--sdk "$(IOS26_SDK)")
 
 loader:
 	xnuloader/build.sh

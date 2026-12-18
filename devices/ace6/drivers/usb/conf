@@ -1,0 +1,4 @@
+driver ACE6_USB
+	file bsd/dev/hakios.ace6_usb.c
+	default n
+	help Ace6-only polled USB2 debug RAM channel, enabled only by ace6_usb=1 in a sealed low-DMA-workspace launch profile

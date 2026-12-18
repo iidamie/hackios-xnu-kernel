@@ -1099,18 +1099,22 @@ static id
 metallib_answer(id self, id name, id extension, id found)
 {
 	const char *ext = extension != NULL ? utf8(extension) : "";
+	const char *bundle;
 
 	if (strstr(ext, "metallib") == NULL && strstr(ext, "pipelinelib") == NULL) {
 		return found;
 	}
+	bundle = utf8(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath")));
 	if (lookups_said++ < 40) {
 		id path = found != NULL ? ((id (*)(id, SEL))objc_msgSend)(found, sel_registerName("path")) : NULL;
 
 		say("hakios: %s asks bundle %s for %s.%s: %s\n", getprogname(),
-		    utf8(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("bundlePath"))), utf8(name), ext,
+		    bundle, utf8(name), ext,
 		    found != NULL ? utf8(path) : "nothing");
 	}
-	if (found == NULL && ca_metallib != NULL && name != NULL && strcmp(utf8(name), "default") == 0 &&
+	if (found == NULL && ca_metallib != NULL && bundle != NULL &&
+	    strcmp(bundle, "/System/Library/Frameworks/QuartzCore.framework") == 0 &&
+	    name != NULL && strcmp(utf8(name), "default") == 0 &&
 	    strcmp(ext, "metallib") == 0) {
 		id text = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
 		    sel_registerName("stringWithUTF8String:"), ca_metallib);

@@ -19,6 +19,7 @@ extern void             psci_smp_init(void);
 extern kern_return_t    psci_smp_start_cpu(int cpu);
 extern void             psci_smp_cpu_reached(uint32_t stage);
 extern void             psci_smp_cpu_running(void);
+extern void             psci_smp_diagnostic(void);
 extern void             psci_smp_cpu_off(void) __dead2;
 
 extern void             psci_smp_stop_others(void);
@@ -29,6 +30,7 @@ extern void             gic_v3_irq_signal(uint32_t phys_id);
 extern void             gic_v3_irq_signal_stop(uint32_t phys_id);
 extern void             gic_v3_irq_quiesce(void);
 extern void             gic_v3_irq_cpu_shutdown(void);
+extern void             gic_v3_irq_counts(int cpu, uint64_t *timer, uint64_t *signal);
 
 __END_DECLS
 

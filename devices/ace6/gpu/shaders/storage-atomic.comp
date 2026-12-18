@@ -1,0 +1,16 @@
+#version 450
+
+layout(local_size_x=64) in;
+layout(set=0,binding=1,std430) buffer Results {
+    uint counter;
+    uint winner;
+    uvec2 trace[];
+} results;
+
+void main() {
+    uint lane=gl_GlobalInvocationID.x;
+    // Each invocation writes a private trace entry; all groups contend on both words.
+    uint ticket=atomicAdd(results.counter,1u);
+    uint previous=atomicCompSwap(results.winner,0u,lane+1u);
+    results.trace[lane]=uvec2(ticket,previous);
+}

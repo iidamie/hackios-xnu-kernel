@@ -26,6 +26,18 @@
 static uint32_t touch_lat = 2;          /* 2: not yet looked up */
 
 extern void loader_log_line(const char *line);
+#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
+extern int hakios_ace6_gpu_client_prepare_return(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_CLOCK
+extern int hakios_ace6_gpu_clock_prepare_return(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_RPMH
+extern int hakios_ace6_gpu_rpmh_prepare_return(void);
+#endif
+#ifdef HAKIOS_ACE6_GPU_IRQ
+extern int hakios_ace6_gpu_irq_can_return(void);
+#endif
 
 /*
  * A "tl:" line, for the kernel's drivers: into the loader's log as it is written -- the kernel's own
@@ -77,8 +89,48 @@ static uint32_t fingers_down;           /* one bit for each finger a driver says
 static void
 exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
+#ifdef HAKIOS_ACE6_USB
+	if (!hakios_ace6_adsp_can_return()) {
+		printf("ace6: loader return blocked until main ADSP shutdown; use hardware reset\n");
+		return;
+	}
+#endif
 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
 	hakios_adreno_stop();
+#ifdef HAKIOS_ACE6_GPU_NATIVE_CLIENT
+	if (!hakios_ace6_gpu_client_prepare_return()) {
+		printf("ace6: loader return blocked until native client worker exits\n");
+		return;
+	}
+#endif
+#ifdef HAKIOS_ACE6_GPU_CLOCK
+	if (!hakios_ace6_gpu_clock_prepare_return()) {
+		printf("ace6: loader return blocked until GPU GCC vote lease is released\n");
+		return;
+	}
+#endif
+#ifdef HAKIOS_ACE6_GPU_RPMH
+	if (!hakios_ace6_gpu_rpmh_prepare_return()) {
+		printf("ace6: loader return blocked until GPU RPMh ownership is released\n");
+		return;
+	}
+#endif
+#ifdef HAKIOS_ACE6_GPU_IRQ
+	if (!hakios_ace6_gpu_irq_can_return()) {
+		printf("ace6: loader return blocked until GPU SPI ownership is released\n");
+		return;
+	}
+#endif
+#ifdef HAKIOS_ACE6_USB
+	hakios_ace6_usb_stop();
+	if (!hakios_ace6_adsp_can_return()) return;
+#endif
+#ifdef HAKIOS_ACE6_BUTTONS
+	hakios_ace6_buttons_stop();
+#endif
+#ifdef HAKIOS_ACE6_S3910
+	hakios_ace6_s3910_stop();
+#endif
 	loader_return();
 }
 
@@ -281,6 +333,15 @@ hakios_input_init(void)
 		printf("hakios-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+#ifdef HAKIOS_ACE6_S3910
+	hakios_ace6_s3910_init();
+#endif
+#ifdef HAKIOS_ACE6_BUTTONS
+	hakios_ace6_buttons_init();
+#endif
+#ifdef HAKIOS_ACE6_USB
+	hakios_ace6_usb_init();
+#endif
 	hakios_cpufreq_init();
 	hakios_virtio_input_init();
 	hakios_goodix_init();

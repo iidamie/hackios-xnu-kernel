@@ -1,0 +1,216 @@
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4659,6 +4659,9 @@
+ 
+    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+       if (u_trace_enabled(&cmd_buffer->device->trace_context)) {
++         VkResult result = tu_cs_reserve_space(&cmd_buffer->cs, 64);
++         if (result != VK_SUCCESS)
++            return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+          trace_start_cmd_buffer(&cmd_buffer->trace, &cmd_buffer->cs,
+                                 cmd_buffer, tu_env_debug_as_string(),
+                                 ir3_shader_debug_as_string());
+@@ -4683,6 +4686,10 @@
+    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+       switch (cmd_buffer->queue_family_index) {
+       case TU_QUEUE_GENERAL:
++         /* Reserve room for the hardware preamble before its first packet. */
++         result = tu_cs_reserve_space(&cmd_buffer->cs, 1024);
++         if (result != VK_SUCCESS)
++            return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+          TU_CALLX(cmd_buffer->device, tu_init_hw)(cmd_buffer, &cmd_buffer->cs);
+          break;
+       default:
+@@ -5601,6 +5608,9 @@
+ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
++
++   if (vk_command_buffer_has_error(&cmd_buffer->vk))
++      return vk_command_buffer_end(&cmd_buffer->vk);
+ 
+    /* We currently flush CCU at the end of the command buffer, like
+     * what the blob does. There's implicit synchronization around every
+@@ -5740,8 +5747,16 @@
+ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+                    VkPipelineBindPoint pipelineBindPoint,
+                    VkPipeline _pipeline)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_pipeline, pipeline, _pipeline);
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
++   if (!pipeline) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_INITIALIZATION_FAILED);
++      return;
++   }
++
+ 
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+@@ -8621,6 +8631,9 @@
+                 /* note: draw_count is 0 for indirect */
+                 uint32_t draw_count)
+ {
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return vk_command_buffer_get_record_result(&cmd->vk);
++
+    const struct tu_program_state *program = &cmd->state.program;
+    struct tu_render_pass_state *rp = &cmd->state.rp;
+ 
+@@ -8637,6 +8650,8 @@
+    if (!BITSET_IS_EMPTY(cmd->vk.dynamic_graphics_state.dirty) ||
+        (cmd->state.dirty & ~TU_CMD_DIRTY_COMPUTE_DESC_SETS)) {
+       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
++      if (vk_command_buffer_has_error(&cmd->vk))
++         return vk_command_buffer_get_record_result(&cmd->vk);
+    }
+ 
+    /* Primitive restart value works in non-indexed draws, we have to disable
+@@ -8788,11 +8803,15 @@
+                       (cmd->device->physical_device->info->props.lrz_track_quirk ? 2 : 0) +
+                       (CHIP >= A7XX ? 2 : 0); // A7XX has extra packets from LRZ_CNTL2.
+ 
+-      cmd->state.lrz_and_depth_plane_state =
+-         tu_cs_draw_state(&cmd->sub_cs, &cs, size);
++      VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);
++      if (result != VK_SUCCESS)
++         return vk_command_buffer_set_error(&cmd->vk, result);
++
+       tu6_update_simplified_stencil_state(cmd);
+       tu6_emit_lrz<CHIP>(cmd, &cs);
+       tu6_build_depth_plane_z_mode<CHIP>(cmd, &cs);
++      cmd->state.lrz_and_depth_plane_state =
++         tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+    }
+ 
+    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+@@ -8808,8 +8827,11 @@
+       }
+    }
+ 
+-   if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
++   if (dirty & TU_CMD_DIRTY_SHADER_CONSTS) {
+       cmd->state.shader_const = tu_emit_consts<CHIP>(cmd, false);
++      if (vk_command_buffer_has_error(&cmd->vk))
++         return vk_command_buffer_get_record_result(&cmd->vk);
++   }
+ 
+    if (dirty & TU_CMD_DIRTY_DESC_SETS)
+       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+@@ -8998,7 +9020,11 @@
+ 
+    if (cmd->device->physical_device->info->props.load_shader_consts_via_preamble) {
+       struct tu_cs cs;
+-      cmd->state.vs_params = tu_cs_draw_state(&cmd->sub_cs, &cs, 2);
++      VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, 2, &cs);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
+ 
+       /* CP_LOAD_STATE6_GEOM from previous draws can override consts loaded for
+        * indirect draws, causing problems like incorrect vertex index computation.
+@@ -9007,6 +9033,7 @@
+       tu_cs_emit_regs(&cs, SP_UPDATE_CNTL(CHIP,
+          .vs_state = true));
+       assert(cs.cur == cs.end);
++      cmd->state.vs_params = tu_cs_end_draw_state(&cmd->sub_cs, &cs);
+    } else {
+       cmd->state.vs_params = (struct tu_draw_state) {};
+    }
+@@ -9102,7 +9129,8 @@
+ 
+    tu6_emit_vs_params(cmd, 0, firstVertex, firstInstance);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
++   if (tu6_draw_common<CHIP>(cmd, cs, false, vertexCount) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+@@ -9142,8 +9170,9 @@
+    vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
+       tu6_emit_vs_params(cmd, i, draw->firstVertex, firstInstance);
+ 
+-      if (i == 0)
+-         tu6_draw_common<CHIP>(cmd, cs, false, max_vertex_count);
++      if (vk_command_buffer_has_error(&cmd->vk) ||
++          (i == 0 && tu6_draw_common<CHIP>(cmd, cs, false, max_vertex_count) != VK_SUCCESS))
++         return;
+ 
+       if (cmd->state.dirty & TU_CMD_DIRTY_VS_PARAMS) {
+          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+@@ -9176,7 +9205,8 @@
+ 
+    tu6_emit_vs_params(cmd, 0, vertexOffset, firstInstance);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
++   if (tu6_draw_common<CHIP>(cmd, cs, true, indexCount) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+@@ -9221,8 +9251,9 @@
+       int32_t vertexOffset = pVertexOffset ? *pVertexOffset : draw->vertexOffset;
+       tu6_emit_vs_params(cmd, i, vertexOffset, firstInstance);
+ 
+-      if (i == 0)
+-         tu6_draw_common<CHIP>(cmd, cs, true, max_index_count);
++      if (vk_command_buffer_has_error(&cmd->vk) ||
++          (i == 0 && tu6_draw_common<CHIP>(cmd, cs, true, max_index_count) != VK_SUCCESS))
++         return;
+ 
+       if (cmd->state.dirty & TU_CMD_DIRTY_VS_PARAMS) {
+          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+@@ -9275,7 +9306,8 @@
+    if (cmd->device->physical_device->info->props.indirect_draw_wfm_quirk)
+       draw_wfm(cmd);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, false, 0);
++   if (tu6_draw_common<CHIP>(cmd, cs, false, 0) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 6);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+@@ -9306,7 +9338,8 @@
+    if (cmd->device->physical_device->info->props.indirect_draw_wfm_quirk)
+       draw_wfm(cmd);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, true, 0);
++   if (tu6_draw_common<CHIP>(cmd, cs, true, 0) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 9);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+@@ -9346,7 +9379,8 @@
+     */
+    draw_wfm(cmd);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, false, 0);
++   if (tu6_draw_common<CHIP>(cmd, cs, false, 0) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 8);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+@@ -9380,7 +9414,8 @@
+ 
+    draw_wfm(cmd);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, true, 0);
++   if (tu6_draw_common<CHIP>(cmd, cs, true, 0) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDIRECT_MULTI, 11);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
+@@ -9420,7 +9455,8 @@
+ 
+    tu6_emit_vs_params(cmd, 0, 0, firstInstance);
+ 
+-   tu6_draw_common<CHIP>(cmd, cs, false, 0);
++   if (tu6_draw_common<CHIP>(cmd, cs, false, 0) != VK_SUCCESS)
++      return;
+ 
+    tu_cs_emit_pkt7(cs, CP_DRAW_AUTO, 6);
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_XFB));
+

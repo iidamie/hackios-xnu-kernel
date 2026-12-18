@@ -1,0 +1,43 @@
+--- inject26.c
++++ inject26.c
+@@ -631,11 +631,14 @@
+ static IOHIDServiceClientRef script_screen, script_buttons;
+ 
+ static void
+-script_touch(uint32_t type, double x, double y)
++script_touch(unsigned lineno, uint32_t type, double x, double y)
+ {
+ 	struct hakios_touch t = { .time = mach_absolute_time(), .type = type, .finger = SCRIPT_FINGER,
+ 		                   .x = (uint32_t)(x * 65535 / 100), .y = (uint32_t)(y * 65535 / 100) };
+ 
++	if (touch_latency && type == HAKIOS_TOUCH_DOWN) {
++		say("tl: scripted touch %u %u %u at %llu\n", lineno, t.x, t.y, micros(t.time));
++	}
+ 	send_touch(script_screen, &t);
+ }
+ 
+@@ -663,19 +666,19 @@
+ 			usleep((useconds_t)(a * 1000000));
+ 		} else if (sscanf(line, "tap %lf %lf", &a, &b) == 2) {
+ 			say("hakios: taps: %u: tap %.0f%% %.0f%%\n", lineno, a, b);
+-			script_touch(HAKIOS_TOUCH_DOWN, a, b);
++			script_touch(lineno, HAKIOS_TOUCH_DOWN, a, b);
+ 			usleep(80000);
+-			script_touch(HAKIOS_TOUCH_UP, a, b);
++			script_touch(lineno, HAKIOS_TOUCH_UP, a, b);
+ 		} else if (sscanf(line, "swipe %lf %lf %lf %lf %lf", &a, &b, &c, &d, &ms) == 5) {
+ 			unsigned steps = (unsigned)(ms / 8) + 1;
+ 
+ 			say("hakios: taps: %u: swipe %.0f,%.0f -> %.0f,%.0f in %.0f ms\n", lineno, a, b, c, d, ms);
+-			script_touch(HAKIOS_TOUCH_DOWN, a, b);
++			script_touch(lineno, HAKIOS_TOUCH_DOWN, a, b);
+ 			for (unsigned i = 1; i <= steps; i++) {
+ 				usleep(8000);
+-				script_touch(HAKIOS_TOUCH_MOVE, a + (c - a) * i / steps, b + (d - b) * i / steps);
++				script_touch(lineno, HAKIOS_TOUCH_MOVE, a + (c - a) * i / steps, b + (d - b) * i / steps);
+ 			}
+-			script_touch(HAKIOS_TOUCH_UP, c, d);
++			script_touch(lineno, HAKIOS_TOUCH_UP, c, d);
+ 		} else if (strcmp(line, "home") == 0 && script_buttons != NULL) {
+ 			struct hakios_touch press = { .time = mach_absolute_time(), .type = HAKIOS_BUTTON_DOWN,
+ 				                       .finger = HAKIOS_BUTTON_HOME };

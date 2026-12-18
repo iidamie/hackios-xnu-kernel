@@ -1,0 +1,8 @@
+{
+  "output": "drivers/power/hakios.ace6_power.cpp",
+  "output_sha256": "2045b6df6e54e68a37486c68c12ea51ffa5c32b7754da2dea09b3446aeac7d0c",
+  "inputs": {
+    "power/PowerSourceContract.h": "2d9053edf8c907d4909f868e21462f290fd624800ddc82d44e383f6a67cc87e1",
+    "power/PowerSource.cpp.inc": "8491faa8dbbd109676a2b1676519fc1759a86c3ade9530b4864b9d1474732638"
+  }
+}

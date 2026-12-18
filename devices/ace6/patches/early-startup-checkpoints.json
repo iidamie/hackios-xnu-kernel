@@ -1,0 +1,33 @@
+{
+  "xnu_base_revision": "c54f35ca767986246321eb901baf8f5ff7923f6a",
+  "applies_after": "pinned hakios.patch and xnu/files, before Ace6 kernel build",
+  "patch_sha256": "458a1e50fc00ca23f04c53d4adfbd48fc938964c8614dc15e46300284aea87f4",
+  "files": {
+    "osfmk/kern/startup.c": {
+      "before_sha256": "dbab1f36c6811246b078860f86ec2f956c2d2f419df1e0ccf11b114afae409db",
+      "after_sha256": "750ff3c6f634a0f61b06d5ee7ee094a2322d7109a76b5dfaf6e0f8660163c2ec"
+    },
+    "osfmk/arm64/loader_return.c": {
+      "before_sha256": "f20ea69ae40c30b8e4644377093b20aa08f1b22b9a99c820a587352004dd6d89",
+      "after_sha256": "946c0d0b42db72776ceb0a6f0f24c1097d3b9150123086682e2b11fbe26629c2"
+    }
+  },
+  "checkpoints": {
+    "50": "kernel_bootstrap entry",
+    "51": "vm_mem_bootstrap completed",
+    "52": "OSLOG startup completed",
+    "53": "console_init completed",
+    "54": "sched_init completed",
+    "55": "MACH_IPC startup completed",
+    "56": "machine_init completed",
+    "57": "clock_init completed",
+    "58": "task_init completed",
+    "59": "thread_init completed",
+    "60": "boot thread constructed, before load_context",
+    "70": "kernel_bootstrap_thread entry",
+    "71": "sched_startup completed",
+    "72": "PE_init_iokit completed",
+    "73": "interrupts enabled by spllo",
+    "74": "before bsd_init"
+  }
+}

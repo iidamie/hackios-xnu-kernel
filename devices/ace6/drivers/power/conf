@@ -1,0 +1,5 @@
+driver ACE6_POWER_SOURCE
+	file iokit/Kernel/hakios.ace6_power.cpp iokitcpp
+	requires ACE6_USB
+	default n
+	help Ace6 measured SN28Z729 values published as a native IOPMPowerSource; no charger control

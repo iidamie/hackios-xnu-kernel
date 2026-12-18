@@ -1,0 +1,193 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -103,6 +103,19 @@
+ struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
+ static CommitRecord gCommitRing[32];
+ static std::mutex gCommitLock;
++// Keep the desktop sample independent of the runtime and its callback locks.
++static std::atomic<unsigned> gSchedulingWaits,gCompletionWaits,gHandlerWaits,gHandlersDone;
++extern "C" void ace6_metal_progress(unsigned tick) {
++ CommitRecord last{};
++ {
++  std::unique_lock<std::mutex> lock(gCommitLock,std::try_to_lock);
++  if(lock.owns_lock())last=gCommitRing[gCommits.load()%32];
++ }
++ fprintf(stderr,"ACE6 METAL PROGRESS tick=%u commits=%llu failures=%llu callbacks=%llu handlers=%u schedulingWaits=%u completionWaits=%u handlerWaits=%u latest=%u scheduledUs=%lld callbackUs=%llu\n",
++  tick,(unsigned long long)gCommits.load(),(unsigned long long)gCommitFailures.load(),
++  (unsigned long long)gCompleted.load(),gHandlersDone.load(),gSchedulingWaits.load(),
++  gCompletionWaits.load(),gHandlerWaits.load(),last.index,(long long)last.scheduledUs,(unsigned long long)last.callbackUs);
++}
+ static std::mutex gProblemLock;
+ static char gLastProblems[2][200];
+ // dada: a line on the console as well (sandboxed Metal clients' os_log does not reach it; the kernel log is the only one a run keeps)
+@@ -960,6 +973,10 @@
+ }
+ 
+ @interface NBCommandBuffer : NBObject {
++@private
++ // AdrenoMetal 545f65b. Callers can own the public monitor across either wait.
++ std::mutex _callbackLock;
++ std::atomic<bool> _schedulingDelivered;
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+@@ -980,7 +997,7 @@
+ @property(nonatomic,strong) NSMutableSet *resourceOwners;
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+-@property(nonatomic) BOOL schedulingDelivered;
++@property(nonatomic) BOOL completionDelivered;
+ @property(atomic) BOOL holdsSlot;   // dada: one of its queue's slots, given back when it completes or goes
+ - (void)refuse:(NSString *)what;
+ @end
+@@ -1427,12 +1444,19 @@
+ // iOS/macOS 26: the render server attributes a command buffer's GPU time to its clients; the kernel driver attributes by task.
+ - (void)setResponsibleTaskIDs:(const unsigned *)ids count:(NSUInteger)count {(void)ids;(void)count;}
+ - (instancetype)init {
+- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
++ if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+  if(self)createdUs=nowUs();
+  return self;
+ }
+ - (void)dealloc {if(_holdsSlot)dispatch_semaphore_signal(_queue.slots);nmb_command_buffer_release(_handle);}
+-- (void)giveSlot {@synchronized(self){if(_holdsSlot){_holdsSlot=NO;dispatch_semaphore_signal(_queue.slots);}}}
++- (void)giveSlot {
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
++  if(!_holdsSlot)return;
++  _holdsSlot=NO;
++ }
++ dispatch_semaphore_signal(_queue.slots);
++}
+ - (id<MTLCommandQueue>)commandQueue {return (id<MTLCommandQueue>)_queue;}
+ - (BOOL)retainedReferences {return YES;}
+ // Protected content is not supported (the runtime's AppleOnlyCall::SetProtectionOptions takes Metal's default only): any other option fails
+@@ -1593,11 +1617,36 @@
+  }
+  return made;
+ }
+-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+-// A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
++- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
++ if(!block)return;
++ MTLCommandBufferHandler copy=[block copy];
++ bool already=false;
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
++  if(_schedulingDelivered)already=true;
++  else [_scheduledHandlers addObject:copy];
++ }
++ if(already)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{copy((id<MTLCommandBuffer>)self);});
++}
++- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
++ if(!block)return;
++ MTLCommandBufferHandler copy=[block copy];
++ bool already=false;
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
++  if(_completionDelivered)already=true;
++  else [_completedHandlers addObject:copy];
++ }
++ if(already){
++  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
++  dispatch_async(queue,^{copy((id<MTLCommandBuffer>)self);});
++ }
++}
+ - (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
++- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
++ [self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:duration];}];
++}
+ - (void)enqueue {}
+ - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+@@ -1616,17 +1665,18 @@
+   CommitRecord &r=gCommitRing[self.commitIndex%32];
+   if(r.index==self.commitIndex)r.scheduledUs=took;
+  }
+- NSArray *handlers;
+- @synchronized(self){
+-  _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+- }
+- void (^run)(void)=^{
++ NSArray *handlers=nil;
++ bool leave=false;
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
++  if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
++ }
++ // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
++ // deadlock checks. The queue's completionQueue routes completed handlers only.
++ if(leave){
+   for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
+   dispatch_group_leave(self->_schedulingHandlers);
+- };
+- // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
+- // deadlock checks. The queue's completionQueue routes completed handlers only.
+- run();
++ }
+ }
+ // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+ - (void)finish {
+@@ -1716,14 +1766,28 @@
+    });
+   }
+  }
++ NSArray *scheduledHandlers=nil;
++ bool leaveScheduling=false;
+  NSArray *completedHandlers;
+- @synchronized(self){
+-  // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
++ {
++  std::lock_guard<std::mutex> lock(_callbackLock);
++  // Metal guarantees scheduled handlers run (ordered before completed handlers) even when a command buffer
++  // fails with MTLCommandBufferStatusError: ANGLE Metal (Electron/QQ) advances mScheduledSerial inside
++  // addScheduledHandler: and blocks EGL_ClientWaitSyncKHR on it.
++  if(!_schedulingDelivered){
++   _schedulingDelivered=YES;leaveScheduling=true;
++   scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
++  }
++  _completionDelivered=YES;
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
++ }
++ if(leaveScheduling){
++  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
++  dispatch_group_leave(self->_schedulingHandlers);
+  }
+  void (^run)(void)=^{
+   for(MTLCommandBufferHandler block in completedHandlers)block((id<MTLCommandBuffer>)self);
++  ++gHandlersDone;
+   dispatch_group_leave(self->_handlers);
+  };
+  dispatch_queue_t queue=_queue.completionQueue;
+@@ -1782,17 +1846,27 @@
+ - (void)waitUntilCompleted {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
+- if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
++ ++gCompletionWaits;
++ if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0)
++  NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
++ --gCompletionWaits;
++ ++gHandlerWaits;
+  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
++ --gHandlerWaits;
+  gTimeWaitCompleted.add(began);
+ }
+ - (void)waitUntilScheduled {
+  if(!self.committed)return;
+  const uint64_t began=nowUs();
++ ++gSchedulingWaits;
+  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
++  --gSchedulingWaits;
+   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
+  }
++ --gSchedulingWaits;
++ ++gHandlerWaits;
+  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
++ --gHandlerWaits;
+  gTimeWaitScheduled.add(began);
+ }
+ @end

@@ -1,0 +1,139 @@
+--- a/annibalemetal.m
++++ b/annibalemetal.m
+@@ -1119,7 +1119,12 @@
+ 		index:(NSUInteger *)index;
+ @end
+ 
++static void rw_wait_buffer_uses(unsigned *uses);
++
+ @interface AnnibaleMetalBuffer : _MTLResource {
++@public
++	unsigned _pendingBufferUses;
++@protected
+ 	AnnibaleMetalDevice *_owner;
+ 	io_connect_t _gpu;        /* not owned: the device holds it */
+ 	uint32_t _handle;         /* set on the kernel path only */
+--- a/annibalemetal_buffer_pipeline.inc
++++ b/annibalemetal_buffer_pipeline.inc
+@@ -279,12 +279,6 @@
+  * Aliasing: nothing here aliases anything. Every buffer is its own GEM allocation (or its
+  * own Mesa allocation), a heap's too, and -makeAliasable does nothing, so "does this
+  * overlap that" is NO for every pair, for certain.
+- *
+- * Completion: this driver's -commit runs the recorded work and -waitUntilCompleted fences
+- * it, and nothing hands a resource back to a caller before the submission it was part of
+- * has been made. There is no per-resource completion to wait for, so YES and a return are
+- * the honest pair -- and if a second ring ever appears, these two are where it has to be
+- * answered again.
+  */
+ - (BOOL)doesAliasResource:(id)resource { (void)resource; return NO; }
+ - (BOOL)doesAliasAnyResources:(const id *)resources count:(NSUInteger)count
+@@ -297,8 +291,17 @@
+ 	(void)resources; (void)count;
+ 	return NO;
+ }
+-- (BOOL)isComplete        { return YES; }
+-- (void)waitUntilComplete { }
++/* GL's streaming allocator polls this before recycling the backing pages.
++ * A retained MTLBuffer alone does not prevent the caller writing those pages. */
++- (BOOL)isComplete
++{
++	return __atomic_load_n(&_pendingBufferUses, __ATOMIC_ACQUIRE) == 0;
++}
++
++- (void)waitUntilComplete
++{
++	rw_wait_buffer_uses(&_pendingBufferUses);
++}
+ - (BOOL)isPurgeable       { return NO; }
+ /* Protected (DRM) memory is a kernel capability this port does not have; zero is "none of
+  * the protection options", which is what this memory has. */
+--- a/annibalemetal_work.inc
++++ b/annibalemetal_work.inc
+@@ -95,6 +95,29 @@
+ 
+ @end
+ 
++/* Use the immutable bindings held by the work item. Count each binding on
++ * both paths, so overlapping submissions can finish in either order. */
++static inline void
++rw_buffer_use(id resource, Class bufferClass, bool begin)
++{
++	if (!resource || object_getClass(resource) != bufferClass) return;
++	AnnibaleMetalBuffer *buffer = resource;
++	if (begin)
++		__atomic_add_fetch(&buffer->_pendingBufferUses, 1, __ATOMIC_RELAXED);
++	else
++		__atomic_sub_fetch(&buffer->_pendingBufferUses, 1, __ATOMIC_RELEASE);
++}
++
++static inline void
++rw_work_buffer_uses(AnnibaleMetalWork *work, Class bufferClass, bool begin)
++{
++	rw_buffer_use(work->indexBuffer, bufferClass, begin);
++	for (unsigned i = 0; i < work->vertexBufferCount; i++)
++		rw_buffer_use(work->vertexBuffers[i], bufferClass, begin);
++	for (unsigned i = 0; i < work->count; i++)
++		rw_buffer_use(work->buffers[i], bufferClass, begin);
++}
++
+ /* Apple's own "this buffer still owes a signal" flag, cleared when we pay, so that its
+  * bookkeeping and ours cannot disagree about a debt that has been settled. */
+ static void
+--- a/annibalemetal_commandbuffer_submit.inc
++++ b/annibalemetal_commandbuffer_submit.inc
+@@ -347,6 +347,10 @@
+ 				pthread_mutex_unlock(&rw_commit_lock);
+ 				return;
+ 			}
++			/* Publish ownership before returning from a deferred commit. */
++			Class bufferClass = [AnnibaleMetalBuffer class];
++			for (AnnibaleMetalWork *work in _work)
++				rw_work_buffer_uses(work, bufferClass, true);
+ 			__atomic_store_n(&_status, RW_CB_COMMITTED, __ATOMIC_RELEASE);
+ 			__atomic_store_n(&_phase, RW_CB_PHASE_COMMITTED, __ATOMIC_RELEASE);
+ 			[self annibaleReturnSlot];
+@@ -414,7 +418,10 @@
+ 	 * can wait for the write (annibale_surface_writes_wait): the still pipeline's encoder
+ 	 * reads the engine's IOSurface output on the CPU, and without this the read can land
+ 	 * while the write is still in flight -- the first shot of a session came out black. */
++	Class bufferClass = [AnnibaleMetalBuffer class];
+ 	for (AnnibaleMetalWork *mark in _work) {
++		if (!on_defer_q)
++			rw_work_buffer_uses(mark, bufferClass, true);
+ 		for (unsigned i = 0; i < mark->textureCount; i++)
+ 			rw_surface_commit_mark(mark->textures[i], this_commit);
+ 		for (unsigned i = 0; i < mark->vertexTextureCount; i++)
+--- a/annibalemetal_completion.inc
++++ b/annibalemetal_completion.inc
+@@ -29,6 +29,18 @@
+ static pthread_cond_t rw_completion_done = PTHREAD_COND_INITIALIZER;   /* a buffer completed */
+ static struct rw_completion *rw_completion_head, **rw_completion_tail = &rw_completion_head;
+ static pthread_t rw_completion_tid;
++
++/* Only an explicit resource wait sleeps. Reuse the command completion
++ * broadcast and check the predicate under its lock to avoid lost wakeups. */
++static void
++rw_wait_buffer_uses(unsigned *uses)
++{
++	if (!__atomic_load_n(uses, __ATOMIC_ACQUIRE)) return;
++	pthread_mutex_lock(&rw_completion_lock);
++	while (__atomic_load_n(uses, __ATOMIC_ACQUIRE))
++		pthread_cond_wait(&rw_completion_done, &rw_completion_lock);
++	pthread_mutex_unlock(&rw_completion_lock);
++}
+ 
+ /* A processor read of an IOSurface must see what the GPU wrote into it. The commit path records
+  * which commit touched every surface-bound texture it had (reads over-marked: waiting on one is
+@@ -305,6 +317,11 @@
+ 			}
+ 		}
+ 	}
++	/* The fence and any CPU writeback have finished. Retire bindings on
++	 * error too, before waking clients or delivering completion handlers. */
++	Class bufferClass = [AnnibaleMetalBuffer class];
++	for (AnnibaleMetalWork *work in _work)
++		rw_work_buffer_uses(work, bufferClass, false);
+ 	if (!wait_failed) {
+ 		for (AnnibaleMetalWork *work in _work) {
+ 			if (work->copyKind == RW_COPY_SIGNAL_EVENT &&

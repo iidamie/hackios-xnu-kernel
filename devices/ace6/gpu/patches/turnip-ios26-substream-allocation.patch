@@ -1,0 +1,116 @@
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2839,7 +2839,7 @@
+    TU_CALLX(cs->device, tu6_emit_viewport)(cs, &vp, &state->rs);
+ }
+ 
+-static void
++static VkResult
+ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
+                       const struct vk_viewport_state *vp,
+                       const struct vk_rasterization_state *rs)
+@@ -2858,11 +2858,14 @@
+    else if (cmd->state.per_layer_viewport)
+       state.vp.viewport_count = cmd->state.max_fdm_layers;
+    unsigned size = TU_CALLX(cmd->device, tu6_viewport_size)(cmd->device, &state.vp, &state.rs);
+-   tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
++   VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
++   if (result != VK_SUCCESS)
++      return result;
+    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
+                                 fdm_apply_viewports, state);
+    cmd->state.rp.shared_viewport |= !cmd->state.per_view_viewport &&
+       !cmd->state.program.per_layer_viewport;
++   return VK_SUCCESS;
+ }
+ 
+ static const enum mesa_vk_dynamic_graphics_state tu_scissor_state[] = {
+@@ -2987,7 +2990,7 @@
+    TU_CALLX(cs->device, tu6_emit_scissor)(cs, &vp);
+ }
+ 
+-static void
++static VkResult
+ tu6_emit_scissor_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
+                      const struct vk_viewport_state *vp)
+ {
+@@ -3004,9 +3007,12 @@
+    else if (cmd->state.per_layer_viewport)
+       state.vp.scissor_count = cmd->state.max_fdm_layers;
+    unsigned size = TU_CALLX(cmd->device, tu6_scissor_size)(cmd->device, &state.vp);
+-   tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
++   VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, size, cs);
++   if (result != VK_SUCCESS)
++      return result;
+    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE, fdm_apply_scissors,
+                                 state);
++   return VK_SUCCESS;
+ }
+ 
+ static const enum mesa_vk_dynamic_graphics_state tu_sample_locations_state[] = {
+@@ -4189,7 +4195,11 @@
+        !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
+       unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
+       if (size > 0) {                                                         \
+-         tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
++         VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);  \
++         if (result != VK_SUCCESS) {                                         \
++            vk_command_buffer_set_error(&cmd->vk, result);                   \
++            return 0;                                                        \
++         }                                                                   \
+          tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
+          cmd->state.dynamic_state[id] =                                       \
+             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+@@ -4205,26 +4215,29 @@
+        !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
+       if (cmd->state.has_fdm || cmd->state.per_layer_viewport) {              \
+          tu_cs_set_writeable(&cmd->sub_cs, true);                             \
+-         tu6_emit_##name##_fdm(&cs, cmd, __VA_ARGS__);                        \
++         VkResult result = tu6_emit_##name##_fdm(&cs, cmd, __VA_ARGS__);     \
++         if (result != VK_SUCCESS) {                                         \
++            tu_cs_set_writeable(&cmd->sub_cs, false);                        \
++            vk_command_buffer_set_error(&cmd->vk, result);                   \
++            return 0;                                                        \
++         }                                                                   \
+          cmd->state.dynamic_state[id] =                                       \
+             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+          tu_cs_set_writeable(&cmd->sub_cs, false);                            \
+       } else {                                                                \
+          unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);   \
+          if (size > 0) {                                                      \
+-            tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                  \
++            VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);\
++            if (result != VK_SUCCESS) {                                      \
++               vk_command_buffer_set_error(&cmd->vk, result);                \
++               return 0;                                                     \
++            }                                                                \
+             tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                          \
+             cmd->state.dynamic_state[id] =                                    \
+                tu_cs_end_draw_state(&cmd->sub_cs, &cs);                       \
+          } else {                                                             \
+             cmd->state.dynamic_state[id] = {};                                \
+          }                                                                    \
+-         tu_cs_begin_sub_stream(&cmd->sub_cs,                                 \
+-                                tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__),  \
+-                                &cs);                                         \
+-         tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
+-         cmd->state.dynamic_state[id] =                                       \
+-            tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+       }                                                                       \
+       dirty_draw_states |= (1u << id);                                        \
+    }
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8069,7 +8069,11 @@
+       return (struct tu_draw_state) {};
+ 
+    struct tu_cs cs;
+-   tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
++   VkResult result = tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return {};
++   }
+ 
+    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
+       tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, compute);

@@ -1,0 +1,106 @@
+--- a/annibalemetal.m
++++ b/annibalemetal.m
+@@ -1154,6 +1154,26 @@
+ #include "annibalemetal_glvm.inc"
+ 
+ 
++/* ANGLE passes a borrowed task identity token for resource accounting.
++ * Keep just the PID, consistent with setResponsibleProcess:. */
++static kern_return_t
++ann_resource_owner(mach_port_t token, int *responsible)
++{
++	int pid = 0;
++	if (token != MACH_PORT_NULL) {
++		mach_port_t name = MACH_PORT_NULL;
++		kern_return_t result = task_identity_token_get_task_port(token, TASK_FLAVOR_NAME, &name);
++		if (result != KERN_SUCCESS)
++			return result;
++		result = pid_for_task(name, &pid);
++		mach_port_deallocate(mach_task_self(), name);
++		if (result != KERN_SUCCESS)
++			return result;
++	}
++	__atomic_store_n(responsible, pid, __ATOMIC_RELAXED);
++	return KERN_SUCCESS;
++}
++
+ #include "annibalemetal_device.inc"
+ #include "annibalemetal_device_caps.inc"
+ #include "annibalemetal_heap.inc"   /* -newHeapWithDescriptor: and the two size answers */
+--- a/annibalemetal_texture.inc
++++ b/annibalemetal_texture.inc
+@@ -569,9 +569,17 @@
+  * true answer is this process until somebody says otherwise, and then it is what they said. */
+ - (int)responsibleProcess
+ {
+-	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
+-}
+-- (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
++	int pid = __atomic_load_n(&_responsibleProcess, __ATOMIC_RELAXED);
++	return pid != 0 ? pid : getpid();
++}
++- (void)setResponsibleProcess:(int)pid
++{
++	__atomic_store_n(&_responsibleProcess, pid, __ATOMIC_RELAXED);
++}
++- (kern_return_t)setOwnerWithIdentity:(mach_port_t)token
++{
++	return ann_resource_owner(token, &_responsibleProcess);
++}
+ 
+ @end
+ 
+--- a/annibalemetal_buffer_pipeline.inc
++++ b/annibalemetal_buffer_pipeline.inc
+@@ -309,9 +309,17 @@
+  * only true answer is this process, and a setter that remembers what it was told. */
+ - (int)responsibleProcess
+ {
+-	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
+-}
+-- (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
++	int pid = __atomic_load_n(&_responsibleProcess, __ATOMIC_RELAXED);
++	return pid != 0 ? pid : getpid();
++}
++- (void)setResponsibleProcess:(int)pid
++{
++	__atomic_store_n(&_responsibleProcess, pid, __ATOMIC_RELAXED);
++}
++- (kern_return_t)setOwnerWithIdentity:(mach_port_t)token
++{
++	return ann_resource_owner(token, &_responsibleProcess);
++}
+ - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
+ - (void)removeAllDebugMarkers { }
+ 
+--- a/annibalemetal_commandbuffer.inc
++++ b/annibalemetal_commandbuffer.inc
+@@ -816,7 +816,7 @@
+ {
+ 	rw_print("command buffer failed: %s\n", reason);
+ 	[_error release];
+-	_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:4
++	_error = [[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+ 				  userInfo:@{ NSLocalizedDescriptionKey:
+ 					      [NSString stringWithUTF8String:reason] }] retain];
+ 	_failed = YES;
+@@ -856,7 +856,7 @@
+ 		__atomic_store_n(&fence_wait, 0, __ATOMIC_RELEASE);
+ 		rw_print("THE GPU DID NOT FINISH: %s\n", why);
+ 		[_error release];
+-		_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:3
++		_error = [[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout
+ 					  userInfo:@{ NSLocalizedDescriptionKey:
+ 						      [NSString stringWithUTF8String:why] }] retain];
+ 		_failed = YES;
+--- a/annibalemetal_completion.inc
++++ b/annibalemetal_completion.inc
+@@ -234,7 +234,7 @@
+ 	}
+ 	if (wait_failed) {
+ 		if (_error == nil) {
+-			_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:3
++			_error = [[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout
+ 					  userInfo:@{ NSLocalizedDescriptionKey:
+ 						      @"the GPU did not finish this command buffer in time" }] retain];
+ 		}

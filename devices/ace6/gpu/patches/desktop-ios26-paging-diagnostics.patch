@@ -1,0 +1,62 @@
+--- a/bsd/miscfs/apfs/apfs_vnops.c
++++ b/bsd/miscfs/apfs/apfs_vnops.c
+@@ -723,6 +723,23 @@
+  * compressed file has no block mapping at all, and a plain one is read out of the extents
+  * just as cheaply here.
+  */
++static void
++ace6_apfs_pagein_error(struct vnop_pagein_args *ap, const char *stage,
++    off_t offset, int error)
++{
++	static uint32_t failures;
++	uint32_t count = os_atomic_inc(&failures, relaxed);
++	if (count && !(count & (count - 1))) {
++		const char *name = vnode_getname(ap->a_vp);
++		printf("ACE6 APFS PAGEIN stage=%s error=%d count=%u file=%s offset=0x%llx length=0x%llx\n",
++		    stage, error, count, name ? name : "?", (unsigned long long)offset,
++		    (unsigned long long)ap->a_size);
++		if (name != NULL) {
++			vnode_putname(name);
++		}
++	}
++}
++
+ static int
+ apfs_vnop_pagein(struct vnop_pagein_args *ap)
+ {
+@@ -748,7 +765,9 @@
+ 	} else {
+ 		ino = APFS_VP(vp)->an_ino;
+ 		size = APFS_VP(vp)->an_size;
+-		if (ubc_upl_map(upl, &address) != KERN_SUCCESS) {
++		kern_return_t map_result = ubc_upl_map(upl, &address);
++		if (map_result != KERN_SUCCESS) {
++			ace6_apfs_pagein_error(ap, "upl-map", offset, map_result);
+ 			error = ENOMEM;
+ 		}
+ 	}
+@@ -796,6 +815,7 @@
+ 		apfs_unlock(am);
+ 		os_atomic_dec(&am->am_nx.requests, relaxed);
+ 		if (error) {
++			ace6_apfs_pagein_error(ap, "read", at, error);
+ 			break;
+ 		}
+ 		if (got == 0) {
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2025,6 +2025,14 @@
+ 			panic("vm_fault() KERN_FAILURE from user fault on thread %p", thread);
+ 		}
+ 
++		if (result != KERN_INVALID_ADDRESS) {
++			static uint32_t memory_errors;
++			uint32_t count = __atomic_add_fetch(&memory_errors, 1, __ATOMIC_RELAXED);
++			if (count <= 16 || !(count & (count - 1))) {
++				printf("ACE6 USER PAGE FAULT kr=%d count=%u va=0x%llx prot=0x%x\n",
++				    result, count, (unsigned long long)vm_fault_addr, fault_type);
++			}
++		}
+ 		codes[0] = result;
+ 	} else if (is_alignment_fault(fault_code)) {
+ 		kern_return_t vmfkr = KERN_SUCCESS;

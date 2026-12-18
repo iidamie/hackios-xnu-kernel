@@ -1,0 +1,19 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Ace6PlatformUsbfnLib
+  FILE_GUID = D8C94BC0-3748-480C-AAB2-02F2C4E78651
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = PlatformUsbfnLib
+[Sources]
+  PlatformUsbfnLib.c
+[Packages]
+  MdePkg/MdePkg.dec
+  ace6UsbPkg/ace6.dec
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  IoLib
+  UefiBootServicesTableLib
+[Protocols]
+  gAce6UsbReportProtocolGuid

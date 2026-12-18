@@ -1,0 +1,108 @@
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -1220,6 +1220,16 @@
+ 	adrp	x24, EXT(pac_std_keys)@page
+ 	add		x24, x24, EXT(pac_std_keys)@pageoff
+ 	PAC_STD_LOAD_KEYS x24, x9, x10
++	// EL0 and EL1 share SCTLR on this CPU. Restore the kernel ABI
++	// before the ISB and the first authenticated handler dispatch.
++	mrs		x9, SCTLR_EL1
++	tbnz	x9, #SCTLR_PACIA_ENABLED_SHIFT, Lace6_kernel_abi
++	orr		x9, x9, #SCTLR_PACIA_ENABLED
++	orr		x9, x9, #SCTLR_PACIB_ENABLED
++	orr		x9, x9, #SCTLR_PACDA_ENABLED
++	orr		x9, x9, #SCTLR_PACDB_ENABLED
++	msr		SCTLR_EL1, x9
++Lace6_kernel_abi:
+ 	isb	sy
+ 9:
+ 	/*
+@@ -2122,6 +2132,17 @@
+ 	adrp	x10, EXT(pac_std_keys)@page
+ 	add		x10, x10, EXT(pac_std_keys)@pageoff
+ 	PAC_STD_LOAD_USER_KEYS x10, x9, x11, x12, x13, x14, x15, x2, x3
++	// Honor the ABI selected by exec for this thread. Only plain arm64
++	// uses raw function and data pointers, including class_rw_t (DB).
++	// Its native frames also carry plain LR values for libunwind.
++	ldr		w11, [x9, TH_ARM_MACHINE_FLAGS]
++	tbz		w11, #ARM_MACHINE_THREAD_DISABLE_USER_JOP_SHIFT, 9f
++	mrs		x11, SCTLR_EL1
++	bic		x11, x11, #SCTLR_PACIA_ENABLED
++	bic		x11, x11, #SCTLR_PACIB_ENABLED
++	bic		x11, x11, #SCTLR_PACDA_ENABLED
++	bic		x11, x11, #SCTLR_PACDB_ENABLED
++	msr		SCTLR_EL1, x11
+ 9:
+ #endif /* HAS_STD_PAC */
+ 	mov 	x0, sp								// x0 = &pcb
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -336,25 +336,10 @@
+ }
+ 
+ /*
+- * New arm64 shared regions match with an existing arm64e region.
+- * They just get a private non-authenticating pager.
+- */
+-static inline bool
+-match_subtype(cpu_type_t cputype, cpu_subtype_t exist, cpu_subtype_t new)
+-{
+-	if (exist == new) {
+-		return true;
+-	}
+-	if (cputype == CPU_TYPE_ARM64 &&
+-	    exist == CPU_SUBTYPE_ARM64E &&
+-	    new == CPU_SUBTYPE_ARM64_ALL) {
+-		return true;
+-	}
+-	return false;
+-}
+-
+-
+-/*
++ * On standard PAC, zero identifies both the default arm64e diversifier
++ * and the plain arm64 pager. Keep separate regions so their relocated
++ * pages can never alias, even when a different task faults them in.
++ *
+  * Lookup up the shared region for the desired environment.
+  * If none is found, create a new (empty) one.
+  * Grab an extra reference on the returned shared region, to make sure
+@@ -392,7 +377,7 @@
+ 		    sr_q) {
+ 			assert(shared_region->sr_ref_count > 0);
+ 			if (shared_region->sr_cpu_type == cputype &&
+-			    match_subtype(cputype, shared_region->sr_cpu_subtype, cpu_subtype) &&
++			    shared_region->sr_cpu_subtype == cpu_subtype &&
+ 			    shared_region->sr_root_dir == root_dir &&
+ 			    shared_region->sr_64bit == is_64bit &&
+ #if __ARM_MIXED_PAGE_SIZE__
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -254,6 +254,7 @@
+ 	mach_vm_address_t       dyld_address[MWL_MAX_REGION_COUNT];
+ 	mach_vm_size_t          dyld_size[MWL_MAX_REGION_COUNT];
+ #if defined(HAS_APPLE_PAC)
++	bool                    dyld_sign_pointers;
+ 	uint64_t                dyld_a_key;
+ #endif /* defined(HAS_APPLE_PAC) */
+ };
+@@ -613,7 +614,7 @@
+ 		 * authenticates with it, so we must sign for key 0 too (same as the shared-region
+ 		 * pager -- vm_shared_region.c; docs/ARM64E.md milestone 3).
+ 		 */
+-		if (arm_user_jop_disabled()) {
++		if (!pager->dyld_sign_pointers || arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+@@ -1579,7 +1580,9 @@
+ 	pager->dyld_link_info = link_info; /* pager takes ownership of this pointer here */
+ 	pager->dyld_link_info_size = link_info_size;
+ #if defined(HAS_APPLE_PAC)
+-	pager->dyld_a_key = (task->map && task->map->pmap && !task->map->pmap->disable_jop) ? task->jop_pid : 0;
++	/* Record the mapping owner's ABI independently of its diversifier. */
++	pager->dyld_sign_pointers = task->map && task->map->pmap && !task->map->pmap->disable_jop;
++	pager->dyld_a_key = task->jop_pid;
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	vm_object_reference(backing_object);

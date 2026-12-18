@@ -1,0 +1,16 @@
+{
+  "output": "drivers/gpu/hakios.ace6_gpu_power_survey.c",
+  "output_sha256": "93651cec078bb937d3fa36a04c831470f47f807f5a8214aa1ede0422d4e49d0f",
+  "inputs": {
+    "hakios/devices/ace6/gpu/generated/Ace6GpuInputs.h": "4fc0b51e4fa5f45ae8e62530b07887cb0dd11e5cbb1af714f5e2f7fe237471de",
+    "hakios/devices/ace6/gpu/PowerSurvey.h": "51d6fc0524ccfb4fd8cfc7c2db07c95d05b8ae694d0ac894df55fb6fae2619aa",
+    "hakios/devices/ace6/gpu/IoMapWindow.h": "bb12ecba5d5e90ffe9c5684d7ac1007beb24500b36045c933ba9c7eac7129472",
+    "hakios/devices/ace6/gpu/XnuPowerSurvey.inc": "576f66da0bc6a24f6852a1fa3292fdfeedbe17596f1f67166a981e5bd5f56a5e",
+    "references/UniXNU-Adreno830/platform/sm8750/Sm8750GpuPower.c": "97e721c9d265e15b740e73a548af1012e04948a637e2ed17034fcb531e12e5bc"
+  },
+  "physical_reads": true,
+  "writes_exposed": false,
+  "gpu_core_gmu_execution_smmu_regs_accessed": false,
+  "gpucc_requires_inherited_ahb_enable": true,
+  "clk_off_is_observation_only": true
+}

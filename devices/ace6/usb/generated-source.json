@@ -1,0 +1,13 @@
+{
+  "output": "usb/GeneratedDwc3.inc",
+  "sha256": "4fb974a262316d014c0af70b083d7f16bc069c5c408ce7781d7640fadc7a8062",
+  "source_manifest_sha256": "46c1e2ecd21852621dd75dc951cb981aadb9f5a87759d8f7299af86be49b0e28",
+  "transformations": [
+    "preserve V48 gated reset",
+    "fixed private DMA pool",
+    "VA to owned PA for every data transfer",
+    "no firmware services",
+    "device namespace",
+    "normal error propagation"
+  ]
+}

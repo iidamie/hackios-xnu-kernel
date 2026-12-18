@@ -1,0 +1,31 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Ace6UsbRam
+  FILE_GUID = 4D8FE3DA-62AF-45B8-821B-DFA9AC920535
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = Ace6UsbRamEntry
+[Sources]
+  UsbRam.c
+[Packages]
+  MdePkg/MdePkg.dec
+  ace6UsbPkg/ace6.dec
+[LibraryClasses]
+  IoLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DxeServicesTableLib
+  PrintLib
+  SerialPortLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+[Protocols]
+  gEfiUsbFunctionIoProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiCpuArchProtocolGuid
+  gEfiMetronomeArchProtocolGuid
+  gAce6UsbReportProtocolGuid
+[Depex]
+  gEfiGraphicsOutputProtocolGuid AND gEfiCpuArchProtocolGuid AND gEfiMetronomeArchProtocolGuid AND gAce6UsbReportProtocolGuid

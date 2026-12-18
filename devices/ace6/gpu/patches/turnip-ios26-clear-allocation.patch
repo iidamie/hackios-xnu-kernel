@@ -1,0 +1,42 @@
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -5181,6 +5181,8 @@
+             };
+             tu_create_fdm_bin_patchpoint(cmd, cs, 3, TU_FDM_SKIP_BINNING,
+                                          fdm_apply_gmem_clear_coords, state);
++            if (vk_command_buffer_has_error(&cmd->vk))
++               return;
+       }
+ 
+       if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+@@ -5211,6 +5213,9 @@
+                              uint32_t rectCount,
+                              const VkClearRect *pRects)
+ {
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
++
+    struct tu_cs *cs = &cmd->draw_cs;
+ 
+    uint32_t clear_aspects = 0;
+@@ -5252,6 +5257,10 @@
+          for (unsigned j = 0; j < rectCount; j++) {
+             tu7_clear_attachment_generic_single_rect(
+                cmd, cs, &resolve_group, att, &pAttachments[i], a, &pRects[j]);
++            if (vk_command_buffer_has_error(&cmd->vk)) {
++               trace_end_generic_clear(&cmd->rp_trace, cs);
++               return;
++            }
+          }
+          trace_end_generic_clear(&cmd->rp_trace, cs);
+       }
+@@ -5269,6 +5278,9 @@
+                        const VkClearRect *pRects)
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++
++   if (vk_command_buffer_has_error(&cmd->vk))
++      return;
+ 
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)

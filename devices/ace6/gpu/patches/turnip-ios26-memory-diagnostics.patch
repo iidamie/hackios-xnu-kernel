@@ -1,0 +1,90 @@
+diff --git a/src/vulkan/runtime/vk_log.c b/src/vulkan/runtime/vk_log.c
+--- a/src/vulkan/runtime/vk_log.c
++++ b/src/vulkan/runtime/vk_log.c
+@@ -34,6 +34,51 @@
+ #include "util/ralloc.h"
+ #include "util/log.h"
+ 
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++static void
++vk_log_ios_memory_error(VkResult error, const char *file, int line,
++                        const char *format, va_list args)
++{
++   if (error != VK_ERROR_OUT_OF_HOST_MEMORY &&
++       error != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
++       error != VK_ERROR_OUT_OF_POOL_MEMORY)
++      return;
++
++   static unsigned reports;
++   if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) >= 12)
++      return;
++
++   const int saved_errno = errno;
++   char detail[192] = "";
++   if (format) {
++      va_list copy;
++      va_copy(copy, args);
++      vsnprintf(detail, sizeof(detail), format, copy);
++      va_end(copy);
++   }
++
++   char message[384];
++   const int length = snprintf(message, sizeof(message),
++      "ACE6 VULKAN MEMORY pid=%d %s:%d %s %s\n", getpid(), file, line,
++      vk_Result_to_str(error), detail);
++   const int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
++   if (fd >= 0) {
++      if (length > 0)
++         (void)write(fd, message, MIN2((size_t)length, sizeof(message) - 1));
++      close(fd);
++   }
++   errno = saved_errno;
++}
++#endif
++
+ static struct vk_device *
+ vk_object_to_device(struct vk_object_base *obj)
+ {
+@@ -299,6 +344,9 @@
+             const char *file, int line,
+             const char *format, va_list va)
+ {
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++   vk_log_ios_memory_error(error, file, line, format, va);
++#endif
+    struct vk_object_base *object = (struct vk_object_base *)_obj;
+    struct vk_instance *instance = vk_object_to_instance(object);
+    object = vk_object_for_error(object, error);
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -792,13 +792,19 @@
+    if (cleanup == KERN_SUCCESS) {
+       if (own_iova)   /* a lazy BO's range is its sparse VMA's, which frees it */
+          darwin_free_iova(dev, iova, size);
+-      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoMap failed: 0x%x", map_error);
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "BoMap failed: 0x%x handle=%llx iova=%llx bytes=%llu",
++                       map_error, (unsigned long long)handle,
++                       (unsigned long long)iova, (unsigned long long)size);
+    }
+    /* A failed map may have modified tables. Unknown cleanup never authorizes
+     * reusing its IOVA, even though no tu_bo could be published to the caller. */
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    pthread_mutex_lock(&retire->lock);
+-   retire->failure = vk_device_set_lost(&dev->vk, "BoMap cleanup failed: 0x%x; retaining native allocation and IOVA", cleanup);
++   retire->failure = vk_device_set_lost(&dev->vk,
++      "BoMap failed: 0x%x; cleanup failed: 0x%x; retaining handle=%llx iova=%llx bytes=%llu",
++      map_error, cleanup, (unsigned long long)handle,
++      (unsigned long long)iova, (unsigned long long)size);
+    VkResult result = retire->failure;
+    pthread_mutex_unlock(&retire->lock);
+    return result;

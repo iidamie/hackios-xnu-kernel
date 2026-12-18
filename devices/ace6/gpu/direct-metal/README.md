@@ -1,0 +1,73 @@
+# Ace 6 PLQ110 的 23G90 Direct Metal 后端
+
+`build.sh` 是 iOS 26 GPU 候选的构建入口，只生成本机使用的 RAM 包，不访问手机。旧 NativeAdreno、metal2vulkan 和 Turnip 的脚本保留给历史版本复现。
+
+## 构建
+
+在 `UniXNU-Ace6` 的 WSL 工作区根目录运行以下命令。输出目录必须是新的，已有的系统卷会被复用。
+
+```bash
+bash hakios/devices/ace6/gpu/direct-metal/build.sh hakios/ios26-work/ace6-23g90-resident/desktop-expanded-direct-metal-local
+```
+
+脚本沿用此工作区的 common 23G90 XNU 编译数据库、链接输入、SDK 26.5、Darwin 链接器、Meson 虚拟环境、23G90 解包目录、`device-info/gpu-android-v1/firmware` 和 v126 USB RAM stage1。`sources.py` 按 `sources.json` 获取缺失的社区源码并核对现有检出。`DIRECT_BUILD` 默认为 `/root/ace6-direct26/k90`，`DIRECT_BASE` 默认为 `desktop-expanded-direct-metal-system-02`。换用新基础卷目录时会重新生成 APFS，需要额外的工作空间。基础目录里的 XNUP 仅供基础卷构建，使用输出目录的 XNUP 和它清单中 `resident_root` 指向的系统卷。
+
+`ACE6_DIRECT_METAL=1` 会在 common RAM 构建中开启 `METAL=1`。打包时会核对原版 23G90 的 MPSCore、MPSImage、MPSFunctions、RenderBox 的 default 和 archive、QuartzCore 和 PortraitFilters 的 default 与 portrait_filters 共八个库，并把每个摘要写入 `system_metallib_sha256`。旧根卷缺少 MPSImage 时 SpringBoard 会在 `MPSDeviceComputePipelineState.mm:156` 触发断言。
+
+在 UFS Data 候选包上增加 `package.py --ipa-installer` 可启用 K90 TrollStore。应用、helper 和 launchd 作业随 RAM 辅助卷部署，应用容器由 UFS Data 保存。[Ace 6 IPA 侧载](../../ipa/README.md)
+
+## 移植边界
+
+- 参考 [PLQ110 的内核适配](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/ram/launchd_kernel.py) 和 [用户态打包](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/ios_volumes.py)。复用 [K90](https://github.com/iola1999/hackios-redmi-k90-annibale/tree/6356a5a01bd401c6b66f2792350189247134e3cb) 锁定的 [内核和 Metal](https://github.com/iola1999/hackios-xnu-kernel/tree/80ace494a74bba8ea6f76c5cafd75cf1da564b60) 及 [AIR 和 DRM](https://github.com/iola1999/hackios-xnu-userland/tree/51595b4ae0d0dd581d6006370e5013ff966d9711)。
+- `AnnibaleMetalDevice` 通过 `libannibaleair.dylib` 使用 AIR、NIR、IR3、Gallium freedreno 和 annibale-drm。`AnnibaleGPU` 管理 A830 BO、GPU 映射、上下文、HFI 和 HWSCHED。`gpu=0` 关闭 common 旧入口，`adreno8=23` 选择 K90 服务，`metal=1 metal_native=1` 发布插件。Mesa 的 Vulkan 驱动列表为空。
+- Data-16 接入 K90 的可拼接函数反射。启动时 Metal 从 AIR 的 `air.stitching_info` 填充 Core Image 需要的参数和返回类型。构建分别锁定 Metal 和 AIR 提交，打包时核对两份反射头文件一致，并检查驱动导入及 AIR 库导出。离线验证覆盖 23G90 的三份 Core Image 可拼接着色器库，其中 1,019 个函数能构造反射，4 项涉及 imageblock 参数，仍需扩展解析。参见 [K90 的 Metal 实现](https://github.com/iola1999/hackios-xnu-kernel/commit/7a5f113838d48cbfb7b39284238eff1dfbd7651c) 和 [AIR 实现](https://github.com/iola1999/hackios-xnu-userland/commit/3b33f37545ece83102a58a774d26643a8dde10ba)。
+- 同机型的进程注册范围为 SpringBoard、backboardd、iconservicesagent 和 MercuryPosterExtension。23G90 构建版本检查保留。库路径使用 `/hakios/lib`，输入和键盘继续使用 common 的 RAM 初始化。`fw/` 下的四个固件按来源摘要核对且不压缩。保留现有 8 核、38 位 VA、8.75 GiB 连续 RAM 窗口、2 GiB 压缩池和 S3910。GPU 与触控共享 common 的 RSC 锁。Direct Metal 构建由一个 CPU 工作线程独占 SCMI 调频通道。
+- 第七轮按 PLQ110 的 `os_ios15_package.py` 使用 1272×2800 和 455 ppi，面板几何取自 GOP。`fb_flip=2` 请求双缓冲，K90 会检查实际流水线和 DT 的 43 MiB splash 范围。`fb_dcs=0` 避免发送未验证的面板命令。120 Hz 是配置目标。
+- 沿用 K90 的四笔在途上限。GPU 服务就绪后按 `annibale_cpufreq.c` 每 50 ms 调用一次非阻塞空闲检查，实际调频由 `adreno8_hfi.c` 根据负载、温度和触控决定。每 20 次检查通过 USB 日志记录一次频率、GPU 温度、交换数与 common 内存计数。
+
+## CPU 调频和多核调度
+
+默认启动参数为 `cpus=8 cpufreq=1 cpufreq_mhz=3100 ace6_sched=1`。先核对 PLQ110 的 6+2 MPIDR 表、两簇固件档位和设置权限。每簇上限取 3100 MHz、固件持续频率和用户指定上限中的较低者，向下取已有档位。`cpufreq=2` 只读，`ace6_sched=0` 关闭选核偏好。调频器每 50 ms 按簇内最忙核心估算需求，触控提供 300 ms 加速窗口，负载下降持续 200 ms 后降档。K90 的工作间隔补丁 14、58、59 接入帧开始、更新、结束，以及 XNU 的完成通知和高优先级线程时间片用尽事件。[K90 调频器](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/dev/annibale/annibale_cpufreq.c) · [PLQ110 频率与温度限制](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/devices/ace6/xnu26/k90-gpu/bsd/dev/annibale/annibale_cpufreq.c)
+
+簇温达到 70°C 逐档限频，达到 75°C 或整簇读数失效时降至最低档。单传感器缓存最多 200 ms，低于 65°C 后每累计四个冷却周期恢复一档。电池温度可用时，42°C 和 45°C 分别限制至加速档和最低档。正常退出时由原工作线程尝试恢复启动档并核实，温控限制优先。恢复失败或线程未退出时走复位路径。
+
+`DirectSchedule.inc` 在 XNU 的空闲核选择和上次执行核提示两处生效。普通分时线程基础优先级 32–47 优先选空闲的 CPU6–7，20 及以下优先 CPU0–5。候选受推荐核与迁移避让掩码约束。绑定线程、实时线程、平台已有偏好、目标簇忙或热限制生效时沿用原调度路径。八核均可参与负载分配。
+
+在 WSL 中构建内核后运行 `python3 -B hakios/devices/ace6/gpu/direct-metal/test-cpu.py`，复用固定 K90 版本的 CPUCP、时钟和 TSENS 模拟器，直接编译本次构建的暂存源码。`--profile` 的 CSV 均以 XNU 的微秒时钟与帧时间线对齐。
+
+- `cpu-cores.csv` 每约一秒记录八核分窗口利用率和偏好掩码。缺失的核心样本留空。
+- `cpu-samples.csv` 每簇记录采样时最近一轮最忙核的利用率、请求与固件回读档位、有效上限、温度和拒绝状态。回读表示 SCMI 档位对应的 kHz。回读失败或温度未知时留空。
+- `cpu-changes.csv` 按时间和簇记录固件接受的变频请求。触摸、工作间隔和超期加速分别对应位 1、2、4。`performance.json` 的 `cpu` 字段汇总有效回读、限频样本和各核平均及峰值利用率。
+- data-15 起，退出时仅在 SCMI 设频成功且首次回读为有效的其他档位时等待 1 ms，再回读一次。每簇最多发出一次设频请求。设频失败、回读失败或温控拦截时保留复位路径。`cpu.restore_verified` 取自工作线程的最终确认，缺少确认时为 null。`cpu.restore_lines` 保留各簇的原始诊断，first 和 final 为 0 表示该次回读缺失或无效。
+
+## 日志与退出
+
+Direct Metal 构建从同机型 PLQ110 的 `plq110-input.c` 和 `plq110-s3910-runtime.inc` 提取按键、触控 SPMI 事务和 S3910 短延迟。锁内用绝对时钟轮询，超时 2 ms。已有稀疏检出需包含 `devices/ace6/xnu26`。参见 [osios15 和 osios16 实机记录](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/HANDOFF.md#L440)。
+
+亮屏时同时短按电源键与任一音量键，然后松开。两键须在约 120 毫秒内按下，组合按住 500 毫秒会交回系统的长按处理。驱动把短按组合转换为发往 SpringBoard 的 HID Snapshot 按键。第十五轮在 23G90 上验证了两组按键，用户已打开相册核对截图画面。
+
+需要追踪截图时，可用 `package.py --trace-screenshot` 采集 SpringBoard、backboardd 和 ScreenshotServicesService 日志。内核选项 `build-kernel.py --trace-screenshot-ipc` 记录 QuartzCore 显示渲染和捕获请求、回复状态，以及显示渲染请求中的显示名称和处理线程上 IOSurface 端口查询的结果。
+
+第八轮确认请求传入内屏的 UUID，主 IOSurface 端口有效，辅助端口为空。backboardd 将这个 UUID 登记为内屏 `LCD` 的系统标识。第九至十一轮的用户态候选均未改变发出的请求，也未生成截图。复核 23G90 的 MIG 布局后，将诊断中的渲染模式和选项改为从请求尾部读取。第八至十一轮旧日志的 `options` 一栏来自另一参数，无法用于判定显示查找方式。
+
+第十二轮确认两组按键的原始请求均使用内屏 UUID、模式 `0` 和选项 `0x1002`，返回 `KERN_FAILURE`。第十五轮中，原生快照为空时，`ScreenshotSurface.inc` 用 `LCD`、选项 `0` 和行距为 5120 字节的 1272×2800 BGRA IOSurface 重试。渲染返回成功，生成的 UIImage 交由系统预览和保存。
+
+`package.py --profile --ramlog` 额外启用 PLQ110 退出日志。主机启动前用 Android root 只读核对设备、ramoops 参数和预留区。内核在 `ufs=0` 时预映射 `0x880000000` 起的 256 KiB 控制台，退出时保存一次 panic 前缀与实时日志尾部。使用同机型 PLQ1LOG5 格式，24 份各 8 KiB。Android 恢复后核对 FNV-1a 和 USB 启动标记，成功时写入 `ramoops-exit.txt`。硬件复位可能清空这段 RAM。
+
+第九轮起，主核在停止副核后尝试接管空闲的 DWC3 轮询，最长 3 秒。只处理日志及其读取所需的查询，主机收到带退出标记的包时另存 `usb-exit.txt`，避免把重复的尾部片段计入帧率。USB 工作线程忙、正在执行停止命令或已关闭控制器时跳过该窗口。
+
+性能记录包括 `hardware-samples.csv`、`memory-samples.csv` 和 `metal-timing.csv`。内存报告的可用量包含可回收的文件页。Metal 每个活跃进程的计数按 K90 的 `annibalemetal_timing.inc` 聚合，按进程、PID 和时间去重。命令缓冲区的完成与内核提交、面板交换各自计数。温度无效时留空。启动后第 15 至 90 秒每半秒采一次控制台。
+
+UFS 根配合 `--profile` 时，`joint-windows.csv` 和 `performance.json` 的 `joint_windows` 用同一内核时钟对齐 CPU 簇负载与回读频率、GPU 频率与观测到的提交、面板锁存 P95，以及 UFS 读写、刷新和 DMA 队列等待。每个窗口由相邻 UFS 快照界定，吞吐量使用实际窗口长度。命令耗时累计成功传输的提交到完成时间。排队耗时累计各等待者，多个线程可同时等待，数值可能超过窗口长度。缺少 CPU、GPU 或锁存样本的字段留空。GPU 提交计数以捕获到的日志为准。
+
+`--ufs-queue-mutex` 启用 XNU 互斥锁交接，供 UFS 根使用。运行时的块传输、Data 缓存刷新和 NVRAM 提交共用这把锁。直接复位和有时限的控制器交还继续使用原有的原子互锁。A/B 以缺省轮询包和互斥锁包分别测试，均从同一 23G90 System 及 Direct Metal 用户态启动。锁的用法参考 [K90 `annibale_ufs.c`](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/dev/annibale/annibale_ufs.c)。
+
+`package.py --profile` 开启 K90 的 `gpu_log=1 touch_lat=1`，`--trace-init` 另开 USB 初始化阶段诊断。`test-resident-ramboot.py` 采集后自动写入 `performance.json`，也可执行 `python -B performance.py 运行记录目录` 回放。`test-performance.py` 的主机用例覆盖无帧、日志重叠、采样缺口、长停顿和稀疏采样。
+
+`first_frame` 记录内核时钟读数，含进入 XNU 前已经走过的时间。`gestures` 使用 K90 的手势窗口，只有前后两个时间点都在窗口内才纳入统计。`gpu-submissions.csv` 记录实际收到的 Q 事件，包括进程、时间、栅栏和命令字数。`missing_overlap_before` 列出日志断点。提交记录只代表发起工作，不能判定最后显示的像素由谁写入。
+
+统计沿用 K90 的 90 ms 动画间隔阈值。`software_copy` 记录显示驱动开始复制的间隔。`latch_observation` 只使用连续 swap 且面板计数增量有效时的硬件锁存观察时间，可能晚于物理锁存。每组同时输出含停顿与排除长停顿后的帧率，缺数据时为 null。`frame-timing.csv`、`frame-windows.csv`、`gpu-windows.csv` 与 `draw-samples.csv` 仅在有相应记录时写出。`gpu_log=0` 时逐笔 Q 记录可能缺失，不能从日志条数推断总提交量。
+
+USB 的 `gpu-batch-stage` 显示 Adreno8 当前阶段，23 只表示已进入该阶段。验证时要分别查看 `AnnibaleGPU registered with A830 BOs`、`sbmetal26: backboardd` 的设备注册结果、GPU 提交及实际帧变化。`AC6F` 标志位 2（掩码 4）代表 Direct Metal 路径，`direct_surface_fence` 同时覆盖读写，不能据此认定某帧由 GPU 绘制。显示端只采集未启用 DPU 缩放的 BGRA 目标。`test-resident-ramboot.py` 的 Direct 分支不按旧版完成令牌判断 GPU 活跃。
+
+主动停止之前先收取运行日志，USB 回复完成后才请求结束。180 秒定时器和主机命令共用退出流程。GPU 初始化未结束、仍占用内存、需要冷复位或屏幕恢复不确定时，禁止 UEFI 重用内存。K90 在正常启用 A830 后也会设置需要复位的标记，因此要预期直接重启，可能没有 UEFI 最终日志或截图。主机只把确认停止后重回 Android 记作仅有运行日志，无法据此证明复位原因或完整退场。镜像、identity 和设备固件留在本机。

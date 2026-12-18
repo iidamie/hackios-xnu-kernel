@@ -1,0 +1,6 @@
+diff --git a/tests/test_start.cpp b/tests/test_start.cpp
+--- a/tests/test_start.cpp
++++ b/tests/test_start.cpp
+@@ -550,1 +550,1 @@
+-static uint8_t buffers[GpuBufferCount][0x1c000];
++alignas(4096) static uint8_t buffers[GpuBufferCount][0x1c000];

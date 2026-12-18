@@ -105,6 +105,7 @@ __pycache__/
 
 # made at build time from the device tree of the builder's own IPSW (xnuloader/mkidentity.sh)
 /xnuloader/identity.h
+!/xnuloader/return-path.h
 !/xnuloader/im4p.py
 !/xnuloader/mkidentity.sh
 
@@ -121,6 +122,7 @@ __pycache__/
 !/devices/manifest.conf
 !/devices/README.md
 !/devices/qemu/
+!/devices/ace6/
 
 # Android platform-tools for xl on a Mac (tools/macos-bin/README.md): not part of the repository
 /tools/macos-bin/platform-tools

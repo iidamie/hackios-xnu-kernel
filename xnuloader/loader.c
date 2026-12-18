@@ -10,12 +10,22 @@
  *   - exits boot services, turns the MMU off and jumps to the kernel entry
  */
 #include "efi.h"
+#include "cpu-topology.h"
 #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
+#ifdef HAKIOS_ACE6_ADSP_FIRMWARE
+#include "../devices/ace6/power/AdspFirmwarePlacement.h"
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
 
+#ifdef HAKIOS_ACE6_EARLY
+#include "../devices/ace6/early-loader-contract.h"
+#define PAYLOAD_BASE ACE6_PAYLOAD_BASE
+static void (*ace6_console_putc)(char);
+#else
 #define PAYLOAD_BASE        0xF0000000ULL
+#endif
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
@@ -24,7 +34,11 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL /* boot_args.virtBase */
 #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
 #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
+#ifdef HAKIOS_ACE6_EARLY
+#define MAX_MEM_SIZE (ACE6_KERNEL_END - ACE6_KERNEL_BASE)
+#else
 #define MAX_MEM_SIZE        0x180000000ULL        /* 6 GB; the kernel's bootstrap page tables cover 8 */
+#endif
 /*
  * A root image too big for the payload area is placed here, at a fixed
  * offset inside the kernel's memory window, once; it then survives any
@@ -179,11 +193,16 @@ static int screen_quiet_before_run;
 static void
 put_char(char c)
 {
+#ifndef HAKIOS_ACE6_EARLY
 	char16 w[3] = { 0, 0, 0 };
+#endif
 
 	if (log_len < sizeof(log_buf) - 1) {
 		log_buf[log_len++] = c;
 	}
+#ifdef HAKIOS_ACE6_EARLY
+	if (ace6_console_putc && !screen_quiet) ace6_console_putc(c);
+#else
 	if (ST->con_out != NULL && !screen_quiet) {
 		if (c == '\n') {
 			w[0] = '\r', w[1] = '\n';
@@ -192,6 +211,7 @@ put_char(char c)
 		}
 		ST->con_out->output_string(ST->con_out, w);
 	}
+#endif
 }
 
 /* printf subset: %s %x %d (64-bit values), %% */
@@ -347,7 +367,11 @@ static void hc_take_back(const char *when);
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
+#ifdef HAKIOS_ACE6_EARLY
+	efi_block_io *bio = NULL; /* RAM/console only, regardless of available protocols. */
+#else
 	efi_block_io *bio = find_log_partition();
+#endif
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
@@ -554,11 +578,14 @@ struct platform {
 	const char *name;
 	uint64_t io_base, io_size;       /* one window covering the SoC peripherals */
 	uint64_t gic_dist, gic_redist;   /* GICv3 */
+	uint64_t gic_redist_size, gic_redist_stride; /* zero keeps the generic defaults */
 	uint64_t uart;                   /* PL011, 0 if none */
 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
 	int cores;                       /* at most this many processor cores, numbered from 0 ... */
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
+	const uint32_t *cpu_affinity;     /* explicit Aff2.Aff1.Aff0 table, or NULL for a linear layout */
+	int require_psci_off;            /* never reuse a secondary whose firmware OFF state is unknown */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 };
@@ -588,186 +615,41 @@ static const struct platform platform_redwood = {
 	.small_cores = 0x0f,
 };
 
+#ifdef HAKIOS_ACE6_EARLY
+#include "../devices/ace6/smp/Topology.h"
+#ifndef HAKIOS_ACE6_SMP_CORES
+#define HAKIOS_ACE6_SMP_CORES 1
+#endif
+#if HAKIOS_ACE6_SMP_CORES < 1 || HAKIOS_ACE6_SMP_CORES > 8
+#error Invalid Ace6 CPU count
+#endif
+static const struct platform platform_ace6_early = {
+	.name = "ace6-early", .io_base = 0x00400000, .io_size = 0x3FC00000,
+	.gic_dist = 0x16000000, .gic_redist = 0x16080000,
+	.gic_redist_size = ACE6_GICR_SIZE, .gic_redist_stride = ACE6_GICR_STRIDE,
+	.cores = HAKIOS_ACE6_SMP_CORES, .core_shift = 8, .psci_hvc = 0,
+	.cpu_affinity = ace6_cpu_affinity, .require_psci_off = 1,
+};
+#endif
+
 /* ------------------------------------------------------------------------ */
 
 static void
 reboot(void)
 {
+#ifdef HAKIOS_ACE6_EARLY
+	print("Ace6 diagnostic halt; restart with hardware keys.\n");
+	for (;;) __asm__ volatile ("wfi");
+#else
 	hc_take_back("before the reset");
 	flush_log();
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
 	}
+#endif
 }
 
-/*
- * Return-from-kernel support.
- *
- * Boot services are never exited: UEFI stays resident outside XNU's memory
- * window. loader_save_ctx() records the UEFI execution environment and
- * returns 0. When the kernel is done it jumps to loader_return_stub (mapped
- * 1:1 or with the MMU off) with x0 = PA of its log, x1 = length, x2 = reason
- * (0 = orderly, 1 = early exception, then x3..x7 = ESR, ELR, FAR, LR, SP).
- * The stub switches the MMU off, reinstates the saved environment and makes
- * loader_save_ctx() return a second time, with 1.
- *
- * The EL1 physical timer (CNTP_*) is deliberately left alone: the Qualcomm
- * hypervisor traps it. The CTX_CNTP_* slots are unused.
- */
-enum {
-	CTX_TTBR0, CTX_TCR, CTX_MAIR, CTX_SCTLR, CTX_VBAR, CTX_CPACR, CTX_SP, CTX_SPSEL, CTX_DAIF,
-	CTX_CNTV_CTL, CTX_CNTV_CVAL, CTX_CNTP_CTL, CTX_CNTP_CVAL, CTX_CNTKCTL,
-	CTX_X18, CTX_X19, /* ... x30 */
-	CTX_LOG_PA = CTX_X19 + 12, CTX_LOG_LEN, CTX_REASON, CTX_ESR, CTX_ELR, CTX_FAR, CTX_LR, CTX_KSP,
-	CTX_TPIDR_EL1, CTX_TPIDR_EL0, CTX_TPIDRRO_EL0, CTX_SP_EL0, CTX_CONTEXTIDR, CTX_MDSCR, CTX_FPCR, CTX_FPSR,
-	CTX_ICC_PMR, CTX_ICC_IGRPEN1, CTX_ICC_BPR1, CTX_COUNT
-};
-uint64_t loader_ctx[CTX_COUNT];
-int loader_save_ctx(void);
-void loader_return_stub(void);
-
-__asm__ (
-        ".text\n"
-        ".balign 64\n"
-        ".globl loader_save_ctx\n"
-        "loader_save_ctx:\n"
-        "  adrp x10, loader_ctx\n"
-        "  add  x10, x10, :lo12:loader_ctx\n"
-        "  mrs x9, ttbr0_el1\n   str x9, [x10, #0]\n"
-        "  mrs x9, tcr_el1\n     str x9, [x10, #8]\n"
-        "  mrs x9, mair_el1\n    str x9, [x10, #16]\n"
-        "  mrs x9, sctlr_el1\n   str x9, [x10, #24]\n"
-        "  mrs x9, vbar_el1\n    str x9, [x10, #32]\n"
-        "  mrs x9, cpacr_el1\n   str x9, [x10, #40]\n"
-        "  mov x9, sp\n          str x9, [x10, #48]\n"
-        "  mrs x9, spsel\n       str x9, [x10, #56]\n"
-        "  mrs x9, daif\n        str x9, [x10, #64]\n"
-        "  mrs x9, cntv_ctl_el0\n  str x9, [x10, #72]\n"
-        "  mrs x9, cntv_cval_el0\n str x9, [x10, #80]\n"
-        "  mrs x9, cntkctl_el1\n   str x9, [x10, #104]\n"
-        /* Qualcomm's UEFI has its own thread scheduler and keeps its current-thread
-         * pointer in TPIDR_EL1; the kernel overwrites it, so it must come back intact. */
-        "  mrs x9, tpidr_el1\n     str x9, [x10, #280]\n"
-        "  mrs x9, tpidr_el0\n     str x9, [x10, #288]\n"
-        "  mrs x9, tpidrro_el0\n   str x9, [x10, #296]\n"
-        "  mrs x9, contextidr_el1\n str x9, [x10, #312]\n"
-        "  mrs x9, mdscr_el1\n     str x9, [x10, #320]\n"
-        "  mrs x9, s3_3_c4_c4_0\n          str x9, [x10, #328]\n"
-        "  mrs x9, s3_3_c4_c4_1\n          str x9, [x10, #336]\n"
-        /* GICv3 CPU interface: the kernel reprograms it for its own interrupts */
-        "  mrs x9, icc_pmr_el1\n     str x9, [x10, #344]\n"
-        "  mrs x9, icc_igrpen1_el1\n str x9, [x10, #352]\n"
-        "  mrs x9, icc_bpr1_el1\n    str x9, [x10, #360]\n"
-        "  mrs x9, spsel\n"
-        "  cbz x9, 1f\n"                  /* SP_EL0 is only accessible while running on SP_EL1 */
-        "  mrs x9, sp_el0\n        str x9, [x10, #304]\n"
-        "1:\n"
-        "  str x18, [x10, #112]\n"
-        "  stp x19, x20, [x10, #120]\n"
-        "  stp x21, x22, [x10, #136]\n"
-        "  stp x23, x24, [x10, #152]\n"
-        "  stp x25, x26, [x10, #168]\n"
-        "  stp x27, x28, [x10, #184]\n"
-        "  stp x29, x30, [x10, #200]\n"
-        "  mov x0, #0\n"
-        "  ret\n"
-        ".balign 64\n"
-        ".globl loader_return_stub\n"
-        "loader_return_stub:\n"
-        "  msr daifset, #0xf\n"
-        /* PSTATE bits the kernel may have left set. PAN in particular is fatal:
-         * UEFI maps its memory as EL0-accessible, so with PAN every data access
-         * (including the exception handler's own stack push) faults. */
-        "  .inst 0xd500409f\n"          /* msr PAN, #0 */
-        "  .inst 0xd500407f\n"          /* msr UAO, #0 */
-        "  mrs x9, sctlr_el1\n"
-        "  bic x9, x9, #0x1\n"
-        "  bic x9, x9, #0x4\n"
-        "  bic x9, x9, #0x1000\n"
-        "  msr sctlr_el1, x9\n"
-        "  isb\n"
-        "  adrp x10, loader_ctx\n"
-        "  add  x10, x10, :lo12:loader_ctx\n"
-        "  ldr x9, [x10, #0]\n   msr ttbr0_el1, x9\n"
-        "  ldr x9, [x10, #8]\n   msr tcr_el1, x9\n"
-        "  ldr x9, [x10, #16]\n  msr mair_el1, x9\n"
-        "  ldr x9, [x10, #32]\n  msr vbar_el1, x9\n"
-        "  ldr x9, [x10, #40]\n  msr cpacr_el1, x9\n"
-        "  isb\n"
-        "  tlbi vmalle1\n"
-        "  dsb sy\n"
-        "  ic iallu\n"
-        "  isb\n"
-        "  ldr x9, [x10, #24]\n  msr sctlr_el1, x9\n"
-        "  isb\n"
-        "  ldr x9, [x10, #56]\n"
-        "  cbz x9, 1f\n"
-        "  msr spsel, #1\n"
-        "  ldr x9, [x10, #304]\n msr sp_el0, x9\n"
-        "  b 2f\n"
-        "1:\n"
-        "  msr spsel, #0\n"
-        "2:\n"
-        "  ldr x9, [x10, #48]\n  mov sp, x9\n"
-        "  ldr x9, [x10, #280]\n msr tpidr_el1, x9\n"
-        "  ldr x9, [x10, #288]\n msr tpidr_el0, x9\n"
-        "  ldr x9, [x10, #296]\n msr tpidrro_el0, x9\n"
-        "  ldr x9, [x10, #312]\n msr contextidr_el1, x9\n"
-        "  ldr x9, [x10, #320]\n msr mdscr_el1, x9\n"
-        "  ldr x9, [x10, #344]\n msr icc_pmr_el1, x9\n"
-        "  ldr x9, [x10, #360]\n msr icc_bpr1_el1, x9\n"
-        "  ldr x9, [x10, #352]\n msr icc_igrpen1_el1, x9\n"
-        "  ldr x9, [x10, #328]\n msr s3_3_c4_c4_0, x9\n"
-        "  ldr x9, [x10, #336]\n msr s3_3_c4_c4_1, x9\n"
-        "  ldr x9, [x10, #104]\n msr cntkctl_el1, x9\n"
-        "  ldr x9, [x10, #80]\n  msr cntv_cval_el0, x9\n"
-        "  ldr x9, [x10, #72]\n  msr cntv_ctl_el0, x9\n"
-        "  ldr x18, [x10, #112]\n"
-        "  ldp x19, x20, [x10, #120]\n"
-        "  ldp x21, x22, [x10, #136]\n"
-        "  ldp x23, x24, [x10, #152]\n"
-        "  ldp x25, x26, [x10, #168]\n"
-        "  ldp x27, x28, [x10, #184]\n"
-        "  ldp x29, x30, [x10, #200]\n"
-        "  stp x0, x1, [x10, #216]\n"   /* kernel log PA and length, stored with caches on */
-        "  stp x2, x3, [x10, #232]\n"   /* reason, ESR */
-        "  stp x4, x5, [x10, #248]\n"   /* ELR, FAR */
-        "  stp x6, x7, [x10, #264]\n"   /* LR, SP */
-        "  ldr x9, [x10, #64]\n  msr daif, x9\n"
-        "  mov x0, #1\n"
-        "  ret\n"
-        );
-
-__attribute__((noreturn)) static void
-jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
-{
-	__asm__ volatile (
-                "msr daifset, #0xf\n"
-                /* Last thing before the MMU goes off: write this stack back to RAM
-                 * (dirty cache lines do not survive, and we come back to this frame). */
-                "mov x2, sp\n"
-                "sub x2, x2, #0x400\n"
-                "bic x2, x2, #63\n"
-                "add x3, x2, #0x4000\n"
-                "1: dc cvac, x2\n"
-                "add x2, x2, #64\n"
-                "cmp x2, x3\n"
-                "b.lo 1b\n"
-                "dsb sy\n"
-                "mrs x2, sctlr_el1\n"
-                "bic x2, x2, #0x1\n"    /* M: MMU off */
-                "bic x2, x2, #0x4\n"    /* C: data cache off */
-                "bic x2, x2, #0x1000\n" /* I: instruction cache off */
-                "msr sctlr_el1, x2\n"
-                "isb\n"
-                "ic iallu\n"
-                "dsb sy\n"
-                "isb\n"
-                "mov x0, %1\n"
-                "br %0\n"
-                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3");
-	__builtin_unreachable();
-}
+#include "return-path.h"
 
 /* ------------------------------------------------------------------------ */
 /* The kernel on another core.                                               */
@@ -2764,8 +2646,14 @@ choose_window(const struct payload_info *pi)
 	static uint8_t map_buf[65536];
 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
 	uint32_t desc_ver;
+
+#ifndef HAKIOS_ACE6_HIGH_RAM
 	uint64_t best_base = 0, best_size = 0;
 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+#endif
+#ifdef HAKIOS_ACE6_EARLY
+	if (pi->forced_base) return 0;
+#endif
 
 	if (win_size != 0) {
 		return 1;
@@ -2774,12 +2662,34 @@ choose_window(const struct payload_info *pi)
 		print("GetMemoryMap failed\n");
 		return 0;
 	}
+	if (map_size > sizeof(map_buf) || desc_size < sizeof(efi_memory_descriptor) ||
+	    map_size % desc_size != 0) return 0;
+#ifdef HAKIOS_ACE6_HIGH_RAM
+	// The high-profile DXE launcher owns the entire range before StartImage.
+	// Never fall back to other free RAM or try to claim an already owned range.
+	for (uint64_t off = 0; off < map_size; off += desc_size) {
+		const efi_memory_descriptor *d = (const void *)(map_buf + off);
+		if (ace6_kernel_claim_valid(d->type, d->phys_start, d->pages)) {
+			win_base = ACE6_KERNEL_BASE;
+			win_size = ACE6_KERNEL_END - ACE6_KERNEL_BASE;
+			print("DXE-owned high phys window %x size %x\n", win_base, win_size);
+			return 1;
+		}
+	}
+	print("High window ownership missing; kernel not started\n");
+	return 0;
+#else
 	for (uint64_t off = 0; off < map_size; off += desc_size) {
 		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
 		if (d->type != EfiConventionalMemory) {
 			continue;
 		}
 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
+#ifdef HAKIOS_ACE6_EARLY
+		if (hi < lo || hi <= ACE6_KERNEL_BASE || lo >= ACE6_KERNEL_END) continue;
+		if (lo < ACE6_KERNEL_BASE) lo = ACE6_KERNEL_BASE;
+		if (hi > ACE6_KERNEL_END) hi = ACE6_KERNEL_END;
+#endif
 		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
 		if (lo < pay_hi && hi > pay_lo) {
 			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
@@ -2803,6 +2713,7 @@ choose_window(const struct payload_info *pi)
 	if (best_size > MAX_MEM_SIZE) {
 		best_size = MAX_MEM_SIZE;
 	}
+	if (best_size == 0) return 0;
 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
 	uint64_t claim = best_base;
 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
@@ -2813,6 +2724,7 @@ choose_window(const struct payload_info *pi)
 	win_base = best_base;
 	win_size = best_size;
 	return 1;
+#endif
 }
 
 /*
@@ -2837,6 +2749,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
 	}
+#ifdef HAKIOS_ACE6_SMP_CHECKPOINT
+#if HAKIOS_ACE6_SMP_CHECKPOINT != 74
+#error Ace6 SMP diagnostic profile must stop before BSD at checkpoint 74
+#endif
+	checkpoint = HAKIOS_ACE6_SMP_CHECKPOINT;
+	print("ACE6 SMP DIAGNOSTIC: forced checkpoint 74 before BSD; no desktop test\n");
+#endif
 	const uint8_t *kernel = pi.kernel;
 	const struct mach_header_64 *mh = (const struct mach_header_64 *)kernel;
 	if (pi.kernel_size < sizeof(*mh) || mh->magic != MH_MAGIC_64) {
@@ -2960,6 +2879,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
+#ifdef HAKIOS_ACE6_ADSP_FIRMWARE
+	dt_pa = af_dt_address(rd1_pa, rd1_size, phys_base, phys_base + win_size);
+	if (!dt_pa) {
+		print("ACE6 ADSP firmware static placement rejected\n");
+		return 0;
+	}
+	print("ACE6 ADSP FIRMWARE RESERVED base=%x bytes=%x end=%x; APFS extent unchanged\n", ACE6_ADSP_FW_BASE, ACE6_ADSP_FW_BYTES, dt_pa);
+#endif
 	uint64_t dt_max = 0x10000;
 	uint64_t ba_pa = dt_pa + dt_max;
 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
@@ -3013,8 +2940,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_probe_requested = 0;
 	block_enabled = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
-		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ')) {
+			if (c[8] < '0' || c[8] > '7' || (c[9] != 0 && c[9] != ' ') ||
+			    !loader_cpu_mpidr(PLAT->cpu_affinity, PLAT->cores, PLAT->core_shift, c[8] - '0', &kernel_mpidr)) {
+				print("invalid or unavailable bootcpu; kernel not started\n");
+				return 0;
+			}
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -3244,6 +3175,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "display-rotation", 0);
 	/* how the kernel is to ask the firmware for more cores (PSCI) */
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
+	if (plat->require_psci_off) dt_prop_u32(&w, "psci-require-off", 1);
+#ifdef HAKIOS_ACE6_SMP_PROBE
+	dt_prop_u32(&w, "smp-diagnostic-no-drivers", 1);
+#endif
 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
 	uint64_t epoch = firmware_epoch();
 	if (epoch != 0) {
@@ -3361,20 +3296,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = loader_cpu_index(plat->cpu_affinity, plat->cores, plat->core_shift, kernel_mpidr);
+	if (!loader_cpu_topology_valid(plat->cpu_affinity, plat->cores, plat->core_shift) || boot_core < 0) {
+		print("invalid CPU topology; kernel not started\n");
+		return 0;
+	}
 
 	if (more_cores) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
+				uint64_t mpidr;
 				int64_t state;
 
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+				if (!loader_cpu_mpidr(plat->cpu_affinity, plat->cores, plat->core_shift, core, &mpidr) || mpidr == this_mpidr) {
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
-				if (state == 1 || state == PSCI_NOT_SUPPORTED) {
+				if (state == 1 || (!plat->require_psci_off && state == PSCI_NOT_SUPPORTED)) {
 					cpu_mpidr[cpu_count++] = mpidr;
 				} else if (state >= 0) {
 					print("core %x is not off (the firmware says %d): not the kernel's to take\n", mpidr, (uint64_t)state);
@@ -3403,7 +3342,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		int physical_index = loader_cpu_index(plat->cpu_affinity, plat->cores, plat->core_shift, cpu_mpidr[i]);
+		if (physical_index >= 0 && (plat->small_cores & (1u << physical_index))) {
 			dt_prop_u32(&w, "small-core", 1);
 		}
 		dt_end(&w);
@@ -3428,8 +3368,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
-	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
+	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
+	    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	if (plat->gic_redist_stride) dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
 	dt_end(&w);
 	if (plat->uart != 0) {
 		dt_begin(&w, "uart0");
@@ -3542,6 +3484,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
 	for (int i = 1; i < cpu_count; i++) {
 		int64_t state = psci_call(PSCI_AFFINITY_INFO, cpu_mpidr[i], 0, 0);
+		if (plat->require_psci_off && state != 1) {
+			print("ACE6 SMP RETURN BLOCKED: core %x state=%d; hardware restart required\n", cpu_mpidr[i], (uint64_t)state);
+			for (;;) __asm__ volatile ("wfi");
+		}
+		if (plat->require_psci_off) print("ACE6 SMP LOADER OFF VERIFIED: MPIDR=%x\n", cpu_mpidr[i]);
 
 		if (state != 1 && state != PSCI_NOT_SUPPORTED) {
 			print("THE KERNEL LEFT CORE %x RUNNING (the firmware says %d): restart before running another\n", cpu_mpidr[i],
@@ -3594,6 +3541,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			set_result("returned", klog_len, 0);
 		}
 	}
+#ifdef HAKIOS_ACE6_EARLY
+	if (!ace6_return_log_valid((uint64_t)(uintptr_t)klog, klog_len, win_base, win_size)) {
+		print("Returned log outside owned kernel window; rejected\n");
+		return 0;
+	}
+#endif
 	write_logs(klog, klog_len);
 	return 1;
 }
@@ -4178,6 +4131,7 @@ ramfb_phone_screen(void)
  * Only the kernel and a root image that fits in the payload come this way; the big Darwin system image does not
  * (docs/uefi-boot.md says what does).
  */
+#ifndef HAKIOS_ACE6_EARLY
 static uint64_t volume_payload_bytes;           /* 0: nothing was read; else the payload's size */
 static const char *volume_payload_note;         /* why not, if it was looked for */
 
@@ -4308,6 +4262,13 @@ print_banner(void)
 	print("\n");
 }
 
+#endif
+
+#ifdef HAKIOS_ACE6_FULL_USERLAND
+#include "../devices/ace6/full-boot-entry.h"
+#elif defined(HAKIOS_ACE6_EARLY)
+#include "../devices/ace6/early-loader-entry.h"
+#else
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -4368,3 +4329,4 @@ efi_main(efi_handle image, efi_system_table *st)
 	reboot();
 	return 0;
 }
+#endif

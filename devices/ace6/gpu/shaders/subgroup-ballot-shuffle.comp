@@ -1,0 +1,35 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint source[]; };
+layout(set=0,binding=1,std430) writeonly buffer Destination { uint destination[]; };
+
+void main() {
+    uint relative=gl_SubgroupInvocationID;
+    uint size=gl_SubgroupSize;
+    // Use subgroup order rather than assuming a mapping to local invocation IDs.
+    uint lane=gl_SubgroupID*size+relative;
+    uint value=source[lane];
+    uvec4 ballot=subgroupBallot((value&1u)!=0u);
+    uint indexed=subgroupShuffle(value,(relative*5u+3u)&(size-1u));
+    uint opposite=subgroupShuffleXor(value,size>>1u);
+    uint previous=subgroupShuffleUp(value,1u);
+    uint next=subgroupShuffleDown(value,1u);
+    uint base=lane*11u;
+    destination[base+0u]=ballot.x;
+    destination[base+1u]=ballot.y;
+    destination[base+2u]=ballot.z;
+    destination[base+3u]=ballot.w;
+    destination[base+4u]=subgroupBallotBitCount(ballot);
+    destination[base+5u]=subgroupBallotFindLSB(ballot);
+    destination[base+6u]=subgroupBallotExclusiveBitCount(ballot);
+    destination[base+7u]=indexed;
+    destination[base+8u]=opposite;
+    // Discard the undefined relative result at each subgroup boundary.
+    destination[base+9u]=relative==0u?value:previous;
+    destination[base+10u]=relative+1u==size?value:next;
+}

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Ace6PlatformSecLib
+  FILE_GUID = CB71EB45-841C-49A5-9760-783FAF3E49A9
+  MODULE_TYPE = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = PlatformSecLib
+[Sources]
+  PlatformSecLib.c
+[Sources.AArch64]
+  PlatformEntry.S
+[Packages]
+  MdePkg/MdePkg.dec

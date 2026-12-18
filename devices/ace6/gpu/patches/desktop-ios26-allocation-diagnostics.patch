@@ -1,0 +1,149 @@
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -831,6 +831,32 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++/* The caller holds the map interlock. Return sizes only, never addresses. */
++static vm_map_size_t
++ace6_kmem_largest_shared_gap(vm_map_t map, vm_map_offset_t mask)
++{
++	vm_map_offset_t cursor, end;
++	vm_map_size_t largest = 0;
++	mach_vm_range_load(kmem_range(KMEM_RANGE_ID_DATA_SHARED), cursor, end);
++
++	for (vm_map_entry_t e = vm_map_first_entry(map);
++	    e != vm_map_to_entry(map) && cursor < end; e = e->vme_next) {
++		if (e->vme_end <= cursor) {
++			continue;
++		}
++		if (e->vme_start >= end) {
++			break;
++		}
++		vm_map_offset_t aligned = (cursor + mask) & ~mask;
++		if (aligned < e->vme_start && e->vme_start - aligned > largest) {
++			largest = e->vme_start - aligned;
++		}
++		cursor = e->vme_end;
++	}
++	vm_map_offset_t aligned = (cursor + mask) & ~mask;
++	return aligned < end && end - aligned > largest ? end - aligned : largest;
++}
++
+ static kmem_return_t
+ kmem_alloc_guard_internal(
+ 	vm_map_t                map,
+@@ -852,6 +878,7 @@
+ 	vm_map_kernel_flags_t   vmk_flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
+ 	bool                    skip_guards;
+ 	kmem_return_t           kmr = { };
++	const char             *failure_stage = "policy";
+ 
+ 	vmlp_api_start(KMEM_ALLOC_GUARD_INTERNAL);
+ 
+@@ -943,6 +970,7 @@
+ 	skip_guards = (flags & (KMA_KOBJECT | KMA_COMPRESSOR)) ||
+ 	    map->never_faults;
+ 
++	failure_stage = "guard";
+ 	if (flags & KMA_GUARD_FIRST) {
+ 		vmk_flags.vmkf_guard_before = true;
+ 		fill_start += PAGE_SIZE;
+@@ -975,6 +1003,7 @@
+ 		}
+ 	}
+ 
++	failure_stage = "physical-pages";
+ 	if (!(flags & (KMA_VAONLY | KMA_PAGEABLE))) {
+ 		if (alloc_pages) {
+ 			kmr.kmr_return = alloc_pages(fill_size, flags,
+@@ -1032,9 +1061,27 @@
+ 	}
+ 	kmem_apply_security_policy(map, flags, guard, &vmk_flags);
+ 
++	failure_stage = "virtual-range";
+ 	vm_map_ilk_lock(map);
+ 	kmr.kmr_return = kmem_find_space(map, map_size, mask, vmk_flags, &entry);
++	uint32_t shared_failure = 0;
++	vm_map_size_t largest_shared_gap = 0;
++	if (kmr.kmr_return == KERN_NO_SPACE && map == kernel_map &&
++	    guard.kmg_tag == VM_KERN_MEMORY_IOKIT &&
++	    vmk_flags.vmkf_range_id == KMEM_RANGE_ID_DATA_SHARED) {
++		static uint32_t shared_failures;
++		shared_failure = ++shared_failures;
++		if (shared_failure && !(shared_failure & (shared_failure - 1))) {
++			largest_shared_gap = ace6_kmem_largest_shared_gap(map, mask);
++		}
++	}
+ 	vm_map_ilk_unlock(map);
++	if (shared_failure && !(shared_failure & (shared_failure - 1))) {
++		printf("ACE6 IOKIT SHARED-VA failure=%u capacity=%llu largest-gap=%llu requested=%llu align-mask=%llx\n",
++		    shared_failure, (unsigned long long)kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED),
++		    (unsigned long long)largest_shared_gap, (unsigned long long)map_size,
++		    (unsigned long long)mask);
++	}
+ 
+ 	if (__improbable(KERN_SUCCESS != kmr.kmr_return)) {
+ 		vm_object_deallocate(object);
+@@ -1146,6 +1193,16 @@
+ 	return kmr;
+ 
+ out_error:
++	if (map == kernel_map && guard.kmg_tag == VM_KERN_MEMORY_IOKIT) {
++		static _Atomic uint32_t iokit_failures;
++		uint32_t failure = os_atomic_inc(&iokit_failures, relaxed);
++		if (failure && !(failure & (failure - 1))) {
++			printf("ACE6 IOKIT KMEM failure=%u stage=%s kr=%d bytes=%llu flags=0x%x range=%u free=%u wired=%u\n",
++			    failure, failure_stage, kmr.kmr_return, (unsigned long long)size,
++			    (unsigned)flags, (unsigned)vmk_flags.vmkf_range_id,
++			    vm_page_free_count, vm_page_wire_count);
++		}
++	}
+ 	if (flags & KMA_NOFAIL) {
+ 		__kmem_failed_panic(map, size, flags, kmr.kmr_return, "alloc");
+ 	}
+--- a/iokit/Kernel/IOBufferMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOBufferMemoryDescriptor.cpp
+@@ -179,6 +179,18 @@
+ 	return nullptr;
+ }
+ 
++
++static void
++logAce6IobmdFailure(const char *stage, mach_vm_size_t size, IOOptionBits options,
++    mach_vm_address_t physicalMask)
++{
++	static uint32_t failures;
++	const uint32_t count = __atomic_add_fetch(&failures, 1, __ATOMIC_RELAXED);
++	if (count && !(count & (count - 1))) {
++		IOLog("ACE6 IOBMD failure=%u stage=%s bytes=%llu options=0x%x physical-mask=%llx\n",
++		    count, stage, (unsigned long long)size, options, (unsigned long long)physicalMask);
++	}
++}
+ 
+ bool
+ IOBufferMemoryDescriptor::initWithPhysicalMask(
+@@ -407,6 +419,7 @@
+ 			/* END IGNORE CODESTYLE */
+ 		}
+ 		if (!_buffer) {
++			logAce6IobmdFailure("kernel-backing", capacity, options, highestMask);
+ 			return false;
+ 		}
+ 	}
+@@ -449,6 +462,7 @@
+ 		    /* task */ inTask ?: kernel_task,
+ 		    /* options */ iomdOptions,
+ 		    /* System mapper */ NULL)) {
++		logAce6IobmdFailure("descriptor-init", capacity, options, highestMask);
+ 		return false;
+ 	}
+ 
+@@ -462,6 +476,7 @@
+ 	// give any system mapper the allocation params
+ 	if (kIOReturnSuccess != dmaCommandOperation(kIOMDAddDMAMapSpec,
+ 	    &mapSpec, sizeof(mapSpec))) {
++		logAce6IobmdFailure("dma-spec", capacity, options, highestMask);
+ 		return false;
+ 	}
+ 

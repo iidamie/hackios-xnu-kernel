@@ -62,8 +62,9 @@ extern void loader_return(void);
 extern void loader_log_putc(char c);
 extern unsigned long gVirtBase, gPhysBase;
 
-/* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
+/* Chosen PSCI method; zero is SMC. start.s also reads this at its physical address. */
 uint32_t psci_smp_hvc;
+static bool psci_smp_require_off;
 
 /*
  * Left by a core that took an exception between its first instruction and the kernel's vectors
@@ -93,10 +94,10 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 
 	if (psci_smp_hvc) {
 		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
-                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
 	} else {
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
-                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+                    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
 	}
 	return (int64_t)x0;
 }
@@ -124,6 +125,11 @@ psci_smp_init(void)
 	    size >= 3 && strncmp((const char *)prop, "hvc", 3) == 0) {
 		psci_smp_hvc = 1;
 	}
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	    SecureDTGetProperty(chosen, "psci-require-off", &prop, &size) == kSuccess &&
+	    size == sizeof(uint32_t) && *(const uint32_t *)prop == 1) psci_smp_require_off = true;
+	printf("psci: method=%s require_off=%u cpus=%u\n", psci_smp_hvc ? "hvc" : "smc",
+	    psci_smp_require_off, ml_get_cpu_count());
 }
 
 /* A processor other than the boot processor says how far it has come. */
@@ -198,7 +204,8 @@ psci_smp_start_cpu(int cpu)
 	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
 	do {
 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
-		if (stage >= PSCI_SMP_CPU_RUNNING) {
+		if (stage == PSCI_SMP_CPU_RUNNING) {
+			printf("psci: cpu %d MPIDR=0x%x JOINED scheduler\n", cpu, phys_id);
 			return KERN_SUCCESS;
 		}
 		/* memory, not this processor's copy of it */
@@ -217,7 +224,9 @@ psci_smp_start_cpu(int cpu)
 		printf("psci: cpu %d (MPIDR 0x%llx) took an exception on its way in and has switched itself off: "
 		    "ESR 0x%llx ELR 0x%llx FAR 0x%llx LR 0x%llx SP 0x%llx (ELR and LR as kernel addresses: 0x%llx 0x%llx)\n",
 		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr, f->sp, f->elr + to_virtual, f->lr + to_virtual);
-		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
+		/* An exception report precedes CPU_OFF: keep tracking until firmware proves it is off. */
+		if (psci_call(PSCI_AFFINITY_INFO, phys_id, 0, 0) == PSCI_AFFINITY_OFF)
+			os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);
 	} else {
 		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
 		    cpu, phys_id, PSCI_SMP_START_SECONDS,
@@ -258,6 +267,49 @@ psci_smp_note(const char *what, int cpu)
 	for (const char *c = what; *c; c++) {
 		loader_log_putc(*c);
 	}
+}
+
+static void
+psci_smp_log_counts(int cpu, uint32_t phys_id, int64_t state)
+{
+	char line[192];
+	uint64_t timer, signal;
+	gic_v3_irq_counts(cpu, &timer, &signal);
+	snprintf(line, sizeof(line), "\nACE6 SMP CPU cpu=%d MPIDR=0x%x stage=%u timer=%llu ipi=%llu firmware=%lld\n",
+	    cpu, phys_id, os_atomic_load(&psci_smp_cpu_stage[cpu], acquire), timer, signal, state);
+	for (const char *c = line; *c; c++) loader_log_putc(*c);
+}
+
+/* Opt-in early platform test. The matching loader profile and build review
+ * require all device drivers disabled, before the platform publishes graphics. */
+void
+psci_smp_diagnostic(void)
+{
+	DTEntry chosen;
+	void const *prop;
+	unsigned int size;
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "smp-diagnostic-no-drivers", &prop, &size) != kSuccess ||
+	    size != sizeof(uint32_t) || *(const uint32_t *)prop != 1) return;
+	psci_smp_note(" begins isolated secondary/IPI probe; no device drivers built\n", cpu_number());
+	uint64_t duration = __builtin_arm_rsr64("CNTFRQ_EL0") / 100;
+	for (unsigned round = 0; round < 5; round++) {
+		for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
+			cpu_data_t *cdp = cpu_datap(cpu);
+			if (cdp != NULL && os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_RUNNING)
+				gic_v3_irq_signal(cdp->cpu_phys_id);
+		}
+		uint64_t start = __builtin_arm_rsr64("CNTVCT_EL0");
+		while (__builtin_arm_rsr64("CNTVCT_EL0") - start < duration) __asm__ volatile ("yield");
+	}
+	for (int cpu = 0; cpu <= ml_get_max_cpu_number(); cpu++) {
+		cpu_data_t *cdp = cpu_datap(cpu);
+		if (cdp != NULL) psci_smp_log_counts(cpu, cdp->cpu_phys_id,
+		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0));
+	}
+	psci_smp_note(" isolated probe finished; requesting verified secondary OFF and UEFI return\n", cpu_number());
+	loader_return();
+	for (;;) __builtin_arm_wfi();
 }
 
 /* Tell every core but this one to switch itself off (psci_smp_stop_here() is where they hear it). */
@@ -340,22 +392,25 @@ psci_smp_stop_others(void)
 		if (cpu == me || cdp == NULL || !(psci_smp_started & (1u << cpu))) {
 			continue;
 		}
-		while (now < deadline) {
-			if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF) {
-				/* it has said it is going; the firmware knows when it has gone (if it can tell at all) */
-				int64_t state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
-
-				if (state == PSCI_AFFINITY_OFF || state < 0) {
-					break;
-				}
-			}
+		int64_t state;
+		do {
+			state = psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0);
+			if (state == PSCI_AFFINITY_OFF || (!psci_smp_require_off && state < 0 &&
+			    os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) == PSCI_SMP_CPU_OFF)) break;
 			now = mach_absolute_time();
-		}
-		if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF &&
-		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
+		} while (now < deadline);
+		if (psci_smp_require_off) {
+			psci_smp_log_counts(cpu, cdp->cpu_phys_id, state);
+			if (state != PSCI_AFFINITY_OFF) {
+				psci_smp_note(" OFF UNPROVEN; return blocked; hardware restart required\n", cpu);
+				for (;;) __builtin_arm_wfi();
+			}
+			psci_smp_note(" FIRMWARE OFF VERIFIED\n", cpu);
+		} else if (os_atomic_load(&psci_smp_cpu_stage[cpu], acquire) != PSCI_SMP_CPU_OFF && state != PSCI_AFFINITY_OFF) {
 			psci_smp_note(" did not stop: it is left running\n", cpu);
 		}
 	}
+	if (psci_smp_require_off) psci_smp_log_counts(me, cpu_datap(me)->cpu_phys_id, 0);
 }
 
 /*

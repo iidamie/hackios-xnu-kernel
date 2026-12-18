@@ -1,0 +1,163 @@
+--- a/annibalemetal_work.inc
++++ b/annibalemetal_work.inc
+@@ -1,3 +1,22 @@
++/* A caller may release an object after binding it, before the first draw
++ * or dispatch. The current binding and each recorded command own separate
++ * references, including when two slots refer to the same object. */
++static inline void
++rw_replace_binding(id *slot, id value)
++{
++	id old = *slot;
++	if (old == value) return;
++	*slot = [value retain];
++	[old release];
++}
++
++static void
++rw_clear_bindings(id *slots, unsigned *count)
++{
++	while (*count)
++		rw_replace_binding(&slots[--*count], nil);
++}
++
+ /* Encoders fill borrowed references; recording owns them until the command buffer
+  * releases this work item. A discarded, unrecorded item owns no resources. Each slot
+  * owns its reference independently, including repeated objects in different slots. */
+--- a/annibalemetal_compute_argencoder.inc
++++ b/annibalemetal_compute_argencoder.inc
+@@ -27,7 +27,7 @@
+ 
+ - (void)setComputePipelineState:(id)state
+ {
+-	_pipeline = state;
++	rw_replace_binding((id *)&_pipeline, state);
+ }
+ 
+ - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+@@ -44,7 +44,7 @@
+ 	 * library takes a `constant` binding at any offset (uploading the block when the
+ 	 * GPU cannot fetch from that offset) and refuses a `device` one the GPU cannot
+ 	 * fetch from, by name, where the shader's own address space is in hand. */
+-	_buffers[index] = buffer;
++	rw_replace_binding(&_buffers[index], buffer);
+ 	_offsets[index] = offset;
+ 	if (index + 1 > _highest) {
+ 		_highest = (unsigned)index + 1;
+@@ -68,7 +68,7 @@
+ 			 (unsigned long)((NSUInteger(*)(id, SEL))objc_msgSend)(
+ 			     texture, sel_registerName("iosurfacePlane")), (unsigned long)index);
+ 	}
+-	_textures[index] = texture;
++	rw_replace_binding(&_textures[index], texture);
+ 	if (index + 1 > _highestTexture) {
+ 		_highestTexture = (unsigned)index + 1;
+ 	}
+@@ -88,7 +88,7 @@
+ 		         (unsigned long)index, RW_MAX_BUFFERS);
+ 		return;
+ 	}
+-	_samplers[index] = sampler;
++	rw_replace_binding(&_samplers[index], sampler);
+ 	if (index + 1 > _highestSampler) {
+ 		_highestSampler = (unsigned)index + 1;
+ 	}
+@@ -566,8 +566,23 @@
+ {
+ 	if (_ended) return;
+ 	_ended = YES;
++	[self annibaleClearBindings];
+ 	[super endEncoding];
+ 	_commandBuffer = nil;
++}
++
++- (void)annibaleClearBindings
++{
++	rw_replace_binding((id *)&_pipeline, nil);
++	rw_clear_bindings(_buffers, &_highest);
++	rw_clear_bindings(_textures, &_highestTexture);
++	rw_clear_bindings(_samplers, &_highestSampler);
++}
++
++- (void)dealloc
++{
++	[self annibaleClearBindings];
++	[super dealloc];
+ }
+ 
+ @end
+--- a/annibalemetal_renderencoder.inc
++++ b/annibalemetal_renderencoder.inc
+@@ -512,7 +512,7 @@
+ 
+ - (id)device { return [_commandBuffer device]; }
+ 
+-- (void)setRenderPipelineState:(id)state { _pipeline = state; }
++- (void)setRenderPipelineState:(id)state { rw_replace_binding((id *)&_pipeline, state); }
+ 
+ /*
+  * One table, two meanings, and the offset is no longer thrown away.
+@@ -533,7 +533,7 @@
+ 		_complained = YES;
+ 		return;
+ 	}
+-	_vertexBuffers[index] = buffer;
++	rw_replace_binding(&_vertexBuffers[index], buffer);
+ 	_vertexBufferOffsets[index] = offset;
+ 	if (index + 1 > _vertexBufferCount) {
+ 		_vertexBufferCount = (unsigned)index + 1;
+@@ -560,7 +560,7 @@
+ 		_complained = YES;
+ 		return;
+ 	}
+-	_fragmentBuffers[index] = buffer;
++	rw_replace_binding(&_fragmentBuffers[index], buffer);
+ 	_fragmentBufferOffsets[index] = offset;
+ 	if (index + 1 > _fragmentBufferCount) {
+ 		_fragmentBufferCount = (unsigned)index + 1;
+@@ -591,7 +591,7 @@
+ {
+ 	if (index >= RW_MAX_BUFFERS)
+ 		return;
+-	slots[index] = object;
++	rw_replace_binding(&slots[index], object);
+ 	*count = MAX(*count, (unsigned)index + 1);
+ }
+ 
+@@ -658,7 +658,7 @@
+ 		         class_getName(object_getClass(state)));
+ 		state = nil;
+ 	}
+-	_depthStencilState = state;
++	rw_replace_binding(&_depthStencilState, state);
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
+ {
+--- a/annibalemetal_renderencoder_spi.inc
++++ b/annibalemetal_renderencoder_spi.inc
+@@ -745,12 +745,26 @@
+ 		_resolveTo[i] = nil;
+ 	}
+ 	_ended = YES;
++	[self annibaleClearBindings];
+ 	[super endEncoding];
+ 	_commandBuffer = nil;
+ }
+ 
++- (void)annibaleClearBindings
++{
++	rw_replace_binding((id *)&_pipeline, nil);
++	rw_replace_binding(&_depthStencilState, nil);
++	rw_clear_bindings(_vertexBuffers, &_vertexBufferCount);
++	rw_clear_bindings(_vertexTextures, &_vertexTextureCount);
++	rw_clear_bindings(_vertexSamplers, &_vertexSamplerCount);
++	rw_clear_bindings(_fragmentBuffers, &_fragmentBufferCount);
++	rw_clear_bindings(_fragmentTextures, &_fragmentTextureCount);
++	rw_clear_bindings(_fragmentSamplers, &_fragmentSamplerCount);
++}
++
+ - (void)dealloc
+ {
++	[self annibaleClearBindings];
+ 	for (unsigned i = 0; i < 8; i++) {
+ 		[_color[i] release];
+ 		[_resolve[i] release];

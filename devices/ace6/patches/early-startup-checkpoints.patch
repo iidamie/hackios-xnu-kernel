@@ -1,0 +1,167 @@
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -177,6 +177,9 @@
+ #include <i386/pmCPU.h>
+ static void             kernel_bootstrap_thread(void);
+ 
++/* Ace 6 RAM-only bring-up; numbers documented in the device patch manifest. */
++extern void loader_checkpoint(uint64_t n);
++
+ static void             load_context(
+ 	thread_t        thread);
+ 
+@@ -427,12 +430,15 @@
+ 	thread_t        thread;
+ 	char            namep[16];
+ 
++	loader_checkpoint(50);
++
+ 	printf("%s\n", version); /* log kernel version */
+ 
+ 	scale_setup();
+ 
+ 	kernel_bootstrap_log("vm_mem_bootstrap");
+ 	vm_mem_bootstrap();
++	loader_checkpoint(51);
+ 
+ 	machine_info.memory_size = (uint32_t)mem_size;
+ #if XNU_TARGET_OS_OSX
+@@ -449,6 +455,7 @@
+ 	atm_init();
+ #endif
+ 	kernel_startup_initialize_upto(STARTUP_SUB_OSLOG);
++	loader_checkpoint(52);
+ 
+ #if CONFIG_UBSAN_MINIMAL
+ 	kernel_bootstrap_log("UBSan minimal runtime init");
+@@ -477,12 +484,14 @@
+ 
+ 	kernel_bootstrap_log("console_init");
+ 	console_init();
++	loader_checkpoint(53);
+ 
+ 	kernel_bootstrap_log("stackshot_init");
+ 	stackshot_init();
+ 
+ 	kernel_bootstrap_log("sched_init");
+ 	sched_init();
++	loader_checkpoint(54);
+ 
+ #if CONFIG_MACF
+ 	kernel_bootstrap_log("mac_policy_init");
+@@ -490,6 +499,7 @@
+ #endif
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_MACH_IPC);
++	loader_checkpoint(55);
+ 
+ 	/*
+ 	 * As soon as the virtual memory system is up, we record
+@@ -503,12 +513,14 @@
+ 
+ 	kernel_bootstrap_log("machine_init");
+ 	machine_init();
++	loader_checkpoint(56);
+ 
+ 	kernel_bootstrap_log("thread_machine_init_template");
+ 	thread_machine_init_template();
+ 
+ 	kernel_bootstrap_log("clock_init");
+ 	clock_init();
++	loader_checkpoint(57);
+ 
+ 	/*
+ 	 *	Initialize the IPC, task, and thread subsystems.
+@@ -529,9 +541,11 @@
+ 
+ 	kernel_bootstrap_log("task_init");
+ 	task_init();
++	loader_checkpoint(58);
+ 
+ 	kernel_bootstrap_log("thread_init");
+ 	thread_init();
++	loader_checkpoint(59);
+ 
+ 	kernel_bootstrap_log("restartable_init");
+ 	restartable_init();
+@@ -576,6 +590,7 @@
+ 	thread_deallocate(thread);
+ 
+ 	kernel_bootstrap_log("load_context - done");
++	loader_checkpoint(60);
+ 	load_context(thread);
+ 	/*NOTREACHED*/
+ }
+@@ -595,6 +610,8 @@
+ {
+ 	processor_t processor = current_processor();
+ 
++	loader_checkpoint(70);
++
+ #if (DEVELOPMENT || DEBUG)
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_KERNEL_BOOTSTRAP);
+ #endif
+@@ -613,6 +630,7 @@
+ 	 */
+ 	kernel_bootstrap_thread_log("sched_startup");
+ 	sched_startup();
++	loader_checkpoint(71);
+ 
+ 	/*
+ 	 * Thread lifecycle maintenance (teardown, stack allocation)
+@@ -688,6 +706,7 @@
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
++	loader_checkpoint(72);
+ #endif
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+@@ -703,6 +722,7 @@
+ 	ml_spin_debug_clear_self();
+ #endif
+ 	(void) spllo();         /* Allow interruptions */
++	loader_checkpoint(73);
+ 
+ 	/*
+ 	 * This will start displaying progress to the user, start as early as possible
+@@ -791,6 +811,7 @@
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
++	loader_checkpoint(74);
+ 	bsd_init();
+ #endif
+ 
+--- a/osfmk/arm64/loader_return.c
++++ b/osfmk/arm64/loader_return.c
+@@ -404,8 +404,29 @@
+ void
+ loader_checkpoint(uint64_t n)
+ {
++	/* The ordinary DEVELOPMENT kprintf route may be disabled or have no
++	 * serial device. Record bounded checkpoints directly, without UART MMIO.
++	 * No effect when no checkpoint test was requested by the loader. */
++	if (loader_stub_slot[1] != 0 && loader_stub_slot[2] != 0) {
++		char line[48] = "[ace6 checkpoint ";
++		unsigned at = sizeof("[ace6 checkpoint ") - 1;
++		char digits[20];
++		unsigned count = 0;
++		uint64_t value = n;
++		do {
++			digits[count++] = '0' + value % 10;
++			value /= 10;
++		} while (value != 0);
++		while (count != 0) line[at++] = digits[--count];
++		line[at++] = ']'; line[at++] = '\n'; line[at] = 0;
++		loader_log_line(line);
++	}
+ 	if (loader_stub_slot[2] == n) {
+ 		loader_jump(2, n);
++		/* A requested stop must never fall through into later hardware init
++		 * if its return preconditions fail. The early exception vector logs
++		 * this BRK and returns to the loader instead. */
++		__builtin_trap();
+ 	}
+ }
+ 

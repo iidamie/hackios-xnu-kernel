@@ -1,0 +1,13 @@
+{
+  "output": "drivers/input/hakios.ace6_s3910.c",
+  "output_sha256": "8c83e7e28bc5e8d0caf37615884ffada82935ea7c04d0334e0e8ae8b72878a06",
+  "inputs": {
+    "uefi/files/ace6UsbPkg/Include/TouchClock.h": "67b7a4d07af3e49123a1c28038a764dd6767d21c33e672f7fc20ee6b2e53052e",
+    "input/S3910Identify.h": "9a0e3f2f3a6987c2bc0af00a0ce6c725bf1877c444c68912d986985dc57ac259",
+    "uefi/files/ace6UsbPkg/Include/TouchPower.h": "6d29d94fba9a82a02d732b1eaaf5cf58312183d05aed4bb85eed02ba85fe874d",
+    "uefi/files/ace6UsbPkg/Include/TouchIdentify.h": "7cc618eff90ccd9bf14d992eb7abffe0e47810cc2a54e7e265f03a8be8242bb4",
+    "input/S3910Contacts.h": "fd5cbfbd5688ca54576c8e928a58a38dd560dd08795fcb1d874e0a68ae2b5a86",
+    "input/TouchDiagnostics.h": "00591006b341338952ca02c466da8575d7075bbf47ca5f4c51d011191d1486e8",
+    "input/XnuS3910.inc": "a8483470ea8102b54207de2693e8b5b66596f2bb33b7c3fc15bc80226db3697a"
+  }
+}

@@ -1,0 +1,279 @@
+{
+  "device": "ace6",
+  "soc": "sm8750",
+  "controller": "Synaptics S3910",
+  "transport": "Qualcomm GENI SPI through Oplus HBP",
+  "device_node": "/soc/synaptics@0",
+  "bus_node": "/soc/qcom,qupv3_1_geni_se@ac0000/spi@a90000/hbp_spi@0",
+  "controller_node": "/soc/qcom,qupv3_1_geni_se@ac0000/spi@a90000",
+  "wrapper_node": "/soc/qcom,qupv3_1_geni_se@ac0000",
+  "serial_engine_base": "0xa90000",
+  "serial_engine_bytes": "0x4000",
+  "controller_gic_intid": 389,
+  "declared_spi_max_hz": 19000000,
+  "declared_spi_mode": 0,
+  "actual_spi_rate_hz": null,
+  "chip_select": 0,
+  "irq_gpio": 162,
+  "irq_type": 8,
+  "reset_gpio": 161,
+  "tlmm_base": "0xf000000",
+  "tlmm_gpio_register_offset": "0x100000",
+  "tlmm_gpio_stride": "0x1000",
+  "spi_pins": [
+    48,
+    49,
+    50,
+    51
+  ],
+  "spi_mux": 1,
+  "gcc_base": "0x100000",
+  "gcc_bytes": "0x1f4200",
+  "clock_vote_offset": "0x52008",
+  "clock_vote_mask": "0x4300000",
+  "se_clock_cbcr_offset": "0x183cc",
+  "m_ahb_cbcr_offset": "0x23140",
+  "s_ahb_cbcr_offset": "0x23144",
+  "input_range_counts": [
+    20352,
+    44800
+  ],
+  "panel_pixels": [
+    1272,
+    2800
+  ],
+  "android_units_per_pixel": 16,
+  "pinctrl_states": {
+    "default": {
+      "/soc/pinctrl@f000000/pmx_ts_int_active/ts_int_active": {},
+      "/soc/pinctrl@f000000/pmx_ts_int_active/ts_int_active/mux": {
+        "pins": [
+          "gpio162"
+        ],
+        "function": [
+          "gpio"
+        ]
+      },
+      "/soc/pinctrl@f000000/pmx_ts_int_active/ts_int_active/config": {
+        "pins": [
+          "gpio162"
+        ],
+        "drive-strength": [
+          8
+        ],
+        "bias-disable": []
+      },
+      "/soc/pinctrl@f000000/pmx_ts_reset_active/ts_reset_active": {},
+      "/soc/pinctrl@f000000/pmx_ts_reset_active/ts_reset_active/mux": {
+        "pins": [
+          "gpio161"
+        ],
+        "function": [
+          "gpio"
+        ]
+      },
+      "/soc/pinctrl@f000000/pmx_ts_reset_active/ts_reset_active/config": {
+        "pins": [
+          "gpio161"
+        ],
+        "drive-strength": [
+          8
+        ],
+        "output-high": [],
+        "bias-disable": []
+      }
+    },
+    "ts_reset_active": {
+      "/soc/pinctrl@f000000/pmx_ts_reset_active/ts_reset_active": {},
+      "/soc/pinctrl@f000000/pmx_ts_reset_active/ts_reset_active/mux": {
+        "pins": [
+          "gpio161"
+        ],
+        "function": [
+          "gpio"
+        ]
+      },
+      "/soc/pinctrl@f000000/pmx_ts_reset_active/ts_reset_active/config": {
+        "pins": [
+          "gpio161"
+        ],
+        "drive-strength": [
+          8
+        ],
+        "output-high": [],
+        "bias-disable": []
+      }
+    },
+    "ts_reset_idle": {
+      "/soc/pinctrl@f000000/pmx_ts_reset_idle/ts_reset_idle": {},
+      "/soc/pinctrl@f000000/pmx_ts_reset_idle/ts_reset_idle/mux": {
+        "pins": [
+          "gpio161"
+        ],
+        "function": [
+          "gpio"
+        ]
+      },
+      "/soc/pinctrl@f000000/pmx_ts_reset_idle/ts_reset_idle/config": {
+        "pins": [
+          "gpio161"
+        ],
+        "drive-strength": [
+          8
+        ],
+        "output-low": [],
+        "bias-disable": []
+      }
+    },
+    "ts_resume": {
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_miso_active": {},
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_miso_active/mux": {
+        "pins": [
+          "gpio48"
+        ],
+        "function": [
+          "qup1_se4_l0"
+        ]
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_miso_active/config": {
+        "pins": [
+          "gpio48"
+        ],
+        "drive-strength": [
+          6
+        ],
+        "bias-pull-down": [],
+        "bias-disable": []
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_mosi_active": {},
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_mosi_active/mux": {
+        "pins": [
+          "gpio49"
+        ],
+        "function": [
+          "qup1_se4_l1"
+        ]
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_mosi_active/config": {
+        "pins": [
+          "gpio49"
+        ],
+        "drive-strength": [
+          4
+        ],
+        "bias-pull-down": [],
+        "bias-disable": []
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_clk_active": {},
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_clk_active/mux": {
+        "pins": [
+          "gpio50"
+        ],
+        "function": [
+          "qup1_se4_l2"
+        ]
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_clk_active/config": {
+        "pins": [
+          "gpio50"
+        ],
+        "drive-strength": [
+          6
+        ],
+        "bias-pull-down": [],
+        "bias-disable": []
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_cs_active": {},
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_cs_active/mux": {
+        "pins": [
+          "gpio51"
+        ],
+        "function": [
+          "qup1_se4_l3"
+        ]
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_cs_active/config": {
+        "pins": [
+          "gpio51"
+        ],
+        "drive-strength": [
+          4
+        ],
+        "bias-pull-down": [],
+        "bias-disable": []
+      }
+    },
+    "ts_suspend": {
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_sleep": {},
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_sleep/mux": {
+        "pins": [
+          "gpio48",
+          "gpio49",
+          "gpio50"
+        ],
+        "function": [
+          "gpio"
+        ]
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_sleep/config": {
+        "pins": [
+          "gpio48",
+          "gpio49",
+          "gpio50"
+        ],
+        "drive-strength": [
+          4
+        ],
+        "bias-pull-down": [],
+        "bias-disable": []
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_cs_sleep": {},
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_cs_sleep/mux": {
+        "pins": [
+          "gpio51"
+        ],
+        "function": [
+          "gpio"
+        ]
+      },
+      "/soc/pinctrl@f000000/qupv3_se4_spi_pins/qupv3_se4_spi_cs_sleep/config": {
+        "pins": [
+          "gpio51"
+        ],
+        "drive-strength": [
+          4
+        ],
+        "bias-disable": [],
+        "output-high": []
+      }
+    },
+    "ts_avdd_on": {
+      "/soc/qcom,spmi@c42d000/qcom,pm8550ve@8/pinctrl@8800/ts_gpio_avdd_on-state": {
+        "pins": [
+          "gpio3"
+        ],
+        "function": [
+          "normal"
+        ],
+        "output-high": []
+      }
+    },
+    "ts_avdd_off": {
+      "/soc/qcom,spmi@c42d000/qcom,pm8550ve@8/pinctrl@8800/ts_gpio_avdd_off-state": {
+        "pins": [
+          "gpio3"
+        ],
+        "function": [
+          "normal"
+        ],
+        "output-low": []
+      }
+    }
+  },
+  "legacy_spi_touch_node_enabled": false,
+  "module": "oplus_bsp_tp_hbp_syna_s3910",
+  "android_service": "vendor-oplus-hardware-touch-V2-hbp5-service",
+  "source_module_commit": "b8d60e4ca773ae7ffcfa62fe9611f2454561b556",
+  "source_kernel_commit": "affd9c73e846c6a0e4c8d564f5baedd448a65570",
+  "qualification": "Facts/read-only Android evidence only. No HakiOS touch transport or contacts qualified."
+}

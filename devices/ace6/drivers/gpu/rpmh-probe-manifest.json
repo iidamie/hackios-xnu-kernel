@@ -1,0 +1,22 @@
+{
+  "output": "drivers/gpu/hakios.ace6_gpu_rpmh_probe.c",
+  "output_sha256": "4c5b0a7c135720981ba97cbcc50664f04451acce184e0e8a603671a0cbb872ad",
+  "inputs": {
+    "references/UniXNU-Adreno830/platform/sm8750/Sm8750Rpmh.h": "a97c2d36e6c2ea83a82a20e67f572f70d1b8e5c45e1b07ce743ab169ed3c9c44",
+    "hakios/devices/ace6/gpu/RpmhBridge.h": "76588843f241efd4d340bde56e5fdac1dfd2a72fec46f3c17094442fc831430f",
+    "hakios/devices/ace6/gpu/RpmhRamModel.h": "c5cc5d9d3d1a41834b89b744f8442914f4327c0875887563e8bcde9ef41b863e",
+    "hakios/devices/ace6/gpu/IoMapWindow.h": "bb12ecba5d5e90ffe9c5684d7ac1007beb24500b36045c933ba9c7eac7129472",
+    "hakios/devices/ace6/gpu/HostRailProbe.h": "00d9a75518907c21fbe76124f00fb9824e7d738506776dbf653c9e88e9ee918c",
+    "hakios/devices/ace6/gpu/GxRailPlan.h": "d5bd400f80b54f7d948696c9306b4645f3b97e85f2c1b38b4bc5bf022a369f3b",
+    "hakios/devices/ace6/gpu/XnuRpmhProbe.inc": "f6746aef47afdb4d92a6ac0e0357df007b1c164faa7719e197ef40292111f8f7",
+    "hakios/devices/ace6/gpu/XnuHostRailProbe.inc": "e2ec9eafde6f870b20d26f0a2c65fb63bcf74a6a621c52419faa1dddaf78de4f",
+    "hakios/devices/ace6/gpu/XnuGxRailProbe.inc": "cb57d17d8c452e9324ecc350281078217c597b27b9cd4fc70370f8b022706e90"
+  },
+  "physical_rsc_mapped": true,
+  "physical_rsc_writes": true,
+  "default_off": true,
+  "ram_only_mode": 1,
+  "physical_host_rail_mode": 2,
+  "host_votes": "table maximum, retained until hardware reset",
+  "no_gpu_clock_domain_firmware_or_dma": true
+}

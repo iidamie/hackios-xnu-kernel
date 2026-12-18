@@ -33,9 +33,13 @@
  * recent part (a ring); room is left for what is appended on the way out (the kernel message
  * buffer, a panic's text). loader_log_linearize() puts the pieces in order before returning.
  */
-#define LOADER_LOG_SIZE (1536 * 1024)
+#define LOADER_LOG_SIZE (7168 * 1024)
 #define LOADER_LOG_HEAD (256 * 1024)
-#define LOADER_LOG_RING (1024 * 1024)
+#define LOADER_LOG_RING (2 * 1024 * 1024)
+#define LOADER_MSGBUF_LIMIT (4096 * 1024)
+/* Keep the kernel log plus the loader's 32 KiB log and 8 KiB framing below the 7 MiB buffer and 8 MiB export limits. */
+_Static_assert(LOADER_LOG_HEAD + LOADER_LOG_RING + LOADER_MSGBUF_LIMIT +
+    256 * 1024 + 4096 + 32768 + 8192 < LOADER_LOG_SIZE, "return log export budget");
 
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
@@ -75,6 +79,7 @@ static uint32_t loader_log_ring_at;      /* where the next character goes in the
 static bool     loader_log_wrapped;
 static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
 static char     loader_log_scratch[LOADER_LOG_RING];
+static uint32_t loader_log_dropped;
 
 /*
  * Characters come from every processor, and from interrupt handlers on top of whatever was
@@ -141,6 +146,8 @@ loader_log_put_locked(char c)
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
 			loader_log[loader_log_len++] = c;
+		} else {
+			loader_log_dropped++;
 		}
 	} else {
 		loader_log[LOADER_LOG_HEAD + loader_log_ring_at] = c;
@@ -158,7 +165,7 @@ loader_log_put_locked(char c)
 static void
 loader_log_linearize(void)
 {
-	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
+	static const char note[] = "\n\n[... the log between the first 256 KB and the last 2 MB was dropped ...]\n\n";
 	uint32_t older = LOADER_LOG_RING - loader_log_ring_at, n = LOADER_LOG_HEAD;
 
 	if (loader_log_linear) {
@@ -335,6 +342,20 @@ loader_log_puts(const char *s)
 	}
 }
 
+static void
+loader_log_decimal(uint32_t value)
+{
+	char digits[10];
+	uint32_t count = 0;
+	do {
+		digits[count++] = '0' + value % 10;
+		value /= 10;
+	} while (value != 0);
+	while (count != 0) {
+		loader_log_putc(digits[--count]);
+	}
+}
+
 /*
  * Everything printf()/IOLog()/os_log wrote ends up in the kernel message
  * buffer (what dmesg shows), whether or not a console displayed it.
@@ -343,10 +364,19 @@ static void
 loader_log_append_msgbuf(void)
 {
 	struct msgbuf *mb = msgbufp;
+	uint32_t copied = 0;
+	uint32_t console_bytes = loader_log_len;
 
 	if (mb == NULL || mb->msg_bufc == NULL || mb->msg_size <= 0 || mb->msg_bufx < 0 || mb->msg_bufx > mb->msg_size) {
 		return;
 	}
+	loader_log_puts("\nACE6 RETURN LOG capacity=");
+	loader_log_decimal(LOADER_LOG_SIZE);
+	loader_log_puts(" console-bytes=");
+	loader_log_decimal(console_bytes);
+	loader_log_puts(" msgbuf-capacity=");
+	loader_log_decimal((uint32_t)mb->msg_size);
+	loader_log_puts("\n");
 	loader_log_puts("\n--- kernel message buffer ---\n");
 	/* oldest data first: [bufx, size) is only meaningful once the buffer has wrapped */
 	for (int pass = 0; pass < 2; pass++) {
@@ -355,9 +385,19 @@ loader_log_append_msgbuf(void)
 		for (int i = from; i < to; i++) {
 			if (mb->msg_bufc[i] != 0) {
 				loader_log_putc(mb->msg_bufc[i]);
+				copied++;
 			}
 		}
 	}
+	loader_log_puts("\nACE6 RETURN MSGBUF copied=");
+	loader_log_decimal(copied);
+	loader_log_puts(" capacity=");
+	loader_log_decimal((uint32_t)mb->msg_size);
+	loader_log_puts(" dropped=");
+	loader_log_decimal(loader_log_dropped);
+	loader_log_puts(" within-budget=");
+	loader_log_decimal(mb->msg_size <= LOADER_MSGBUF_LIMIT);
+	loader_log_puts("\n");
 }
 
 void
@@ -370,6 +410,18 @@ loader_return(void)
 	 * on that processor only (on another one it has it call loader_return() in its turn).
 	 */
 	psci_smp_stop_others();
+#endif
+#ifdef HAKIOS_ACE6_USB
+	extern void hakios_ace6_usb_quiesce(void);
+	hakios_ace6_usb_quiesce();
+#endif
+#ifdef HAKIOS_ACE6_BUTTONS
+	extern void hakios_ace6_buttons_quiesce(void);
+	hakios_ace6_buttons_quiesce();
+#endif
+#ifdef HAKIOS_ACE6_S3910
+	extern void hakios_ace6_s3910_quiesce(void);
+	hakios_ace6_s3910_quiesce();
 #endif
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
@@ -397,15 +449,53 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
+	uint32_t bytes_before_marker = loader_log_len;
+	loader_log_puts("\nACE6 RETURN LOG END bytes-before-marker=");
+	loader_log_decimal(bytes_before_marker);
+	loader_log_puts(" dropped=");
+	loader_log_decimal(loader_log_dropped);
+	loader_log_puts("\n");
 	loader_jump(0, 0);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
+extern int Ace6FramebufferProbe(void);
+bool Ace6FramebufferProbeRequested(void);
+bool
+Ace6FramebufferProbeRequested(void)
+{
+    return loader_stub_slot[1] != 0 && loader_stub_slot[2] == 75;
+}
+
 void
 loader_checkpoint(uint64_t n)
 {
+	/* The ordinary DEVELOPMENT kprintf route may be disabled or have no
+	 * serial device. Record bounded checkpoints directly, without UART MMIO.
+	 * No effect when no checkpoint test was requested by the loader. */
+	if (loader_stub_slot[1] != 0 && loader_stub_slot[2] != 0) {
+		char line[48] = "[ace6 checkpoint ";
+		unsigned at = sizeof("[ace6 checkpoint ") - 1;
+		char digits[20];
+		unsigned count = 0;
+		uint64_t value = n;
+		do {
+			digits[count++] = '0' + value % 10;
+			value /= 10;
+		} while (value != 0);
+		while (count != 0) line[at++] = digits[--count];
+		line[at++] = ']'; line[at++] = '\n'; line[at] = 0;
+		loader_log_line(line);
+	}
 	if (loader_stub_slot[2] == n) {
+		if (n == 75 && Ace6FramebufferProbe() != 0) {
+			loader_log_line("ACE6 FB PROBE NOT CONFIRMED.\n");
+		}
 		loader_jump(2, n);
+		/* A requested stop must never fall through into later hardware init
+		 * if its return preconditions fail. The early exception vector logs
+		 * this BRK and returns to the loader instead. */
+		__builtin_trap();
 	}
 }
 

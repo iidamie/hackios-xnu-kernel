@@ -1,0 +1,64 @@
+--- a/annibalemetal_device.inc
++++ b/annibalemetal_device.inc
+@@ -56,6 +56,9 @@
+ 
+ + (void)load
+ {
++	/* Ask AppleMetalGLRenderer for drawable coordinates in Metal's native
++	 * origin. GLD then adjusts viewport and scissor together, before drawing. */
++	setenv("AGX_GL_VIEWPORT_INVERT_CONFIG", "UPPER_LEFT", 0);
+ 	ensure_spi(self);
+ 	/*
+ 	 * Diagnostic only, paired with the kernel's `annibale: <comm> bad access at ... pc ...` line
+@@ -497,6 +500,18 @@
+ 			shape.vertex_layout[k].step_function = (unsigned)[l stepFunction];
+ 			shape.vertex_layout[k].step_rate = (unsigned)[l stepRate];
+ 		}
++		if (shape.opengl_mode_enabled && configured) {
++			static unsigned layouts;
++			if (__atomic_fetch_add(&layouts, 1, __ATOMIC_RELAXED) < 8) {
++				for (unsigned i = 0; i < RWA_MAX_VERTEX_ATTRIBUTES; i++) {
++					const struct rwa_vertex_attribute *attr = &shape.vertex_attribute[i];
++					if (attr->format && attr->buffer_index < RWA_MAX_VERTEX_BUFFERS)
++						rw_print("ace6-gl: attribute %u fmt=%u slot=%u offset=%u stride=%u\n",
++						    i, attr->format, attr->buffer_index, attr->offset,
++						    shape.vertex_layout[attr->buffer_index].stride);
++				}
++			}
++		}
+ 		if (configured > 0) {
+ 			rw_print("this pipeline's vertex descriptor configures %u "
+ 			         "attribute%s, the highest from buffer index %u\n", configured,
+--- a/annibalemetal_renderencoder.inc
++++ b/annibalemetal_renderencoder.inc
+@@ -861,6 +861,19 @@
+ 			break;
+ 		}
+ 	}
++	if (_passOpenGLModeEnabled && firstColor) {
++		static unsigned draws;
++		unsigned n = __atomic_add_fetch(&draws, 1, __ATOMIC_RELAXED);
++		if (n < 5 || n % 2048 == 0) {
++			id<MTLTexture> target = firstColor;
++			id<MTLTexture> source = _fragmentTextureCount ? _fragmentTextures[0] : nil;
++			rw_print("ace6-gl: draw %u %lux%lu viewport=%d,%d,%d,%d src=%lux%lu fmt=%lu count=%lu base=%ld\n",
++			    n, (unsigned long)[target width], (unsigned long)[target height],
++			    (int)_viewportRect[0], (int)_viewportRect[1], (int)_viewportRect[2], (int)_viewportRect[3],
++			    (unsigned long)[source width], (unsigned long)[source height], (unsigned long)[source pixelFormat],
++			    (unsigned long)count, (long)baseVertex);
++		}
++	}
+ 	rw_pipeline_note(_pipeline, _colorCount, _depth != nil ? 1u : 0u,
+ 	                 firstColor != nil ? (unsigned)[firstColor width] : 0u,
+ 	                 firstColor != nil ? (unsigned)[firstColor height] : 0u,
+--- a/annibalemetal_device_caps.inc
++++ b/annibalemetal_device_caps.inc
+@@ -477,7 +477,7 @@
+ 				[[function name] UTF8String], &info, why, sizeof(why));
+ 			if (compute != NULL)
+ 				rw_compute_pipe_keep(_mesa, key, compute, &info);
+-			else
++			else if (rw_log_verbose)
+ 				air_dump([air bytes], [air length], "compute", [[function name] UTF8String], false);   /* (not counted: MapKit takes the four at boot) */
+ 		}
+ 	}
