@@ -49,6 +49,8 @@ def compile_unit(unit, args, config, database):
         if path.suffix == ".c":
             flags.extend(("-include", "vm/vm_kern_xnu.h"))
         flags.extend(("-Dannibale_tl=hakios_tl", "-Dannibale_battery_temperature=hakios_battery_temperature"))
+        if path.name == "annibale_audio_board.c":
+            flags.append(f"-I{BOARD / 'power'}")
         if path.name == "mhi_pcie_power.c":
             flags.append(f"-I{BOARD / 'power'}")
         if path.name == "adreno8_hfi.c":

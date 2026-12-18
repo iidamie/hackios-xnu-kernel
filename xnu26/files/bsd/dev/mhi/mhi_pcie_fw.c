@@ -158,6 +158,10 @@ dma_open(void)
 	}
 	dma.pa = low;
 	dma.size = mb << 20;
+	uint32_t speaker = 0;
+	if (PE_parse_boot_argn("speaker", &speaker, sizeof(speaker)) && speaker == 1) {
+		dma.size -= ANNIBALE_AUDIO_LOW_DMA_BYTES;
+	}
 	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
 	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
 	return dma.va != 0;

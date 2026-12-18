@@ -23,7 +23,12 @@
 #include <sys/annibale_mpss_discovery.h>
 #include <sys/systm.h>
 
+#ifdef ACE6_WIFI
 #define printf annibale_wifi_say
+#else
+extern void hakios_tl(const char *, ...) __printflike(1, 2);
+#define printf hakios_tl
+#endif
 
 #define ANNIBALE_QRTR_MAX        8192            /* the most a datagram holds, either way */
 #define QRTR_US                 1u

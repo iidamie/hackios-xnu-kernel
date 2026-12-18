@@ -3,8 +3,12 @@
 #ifdef ACE6_DIRECT_SCM
 #include <sys/annibale_scm.h>
 #endif
-static struct ai_plan am_main,am_dtb;static struct ap_result am_result;
-static vm_offset_t am_mapping;static unsigned am_enabled,am_zeroed,am_revalidated;
+static struct ai_plan am_main,am_dtb;
+static vm_offset_t am_mapping;
+#ifndef ACE6_ADSP_RUNTIME
+static struct ap_result am_result;
+static unsigned am_enabled,am_zeroed,am_revalidated;
+#endif
 static unsigned am_auth_profile,am_auth_authorized,am_main_profile,am_main_authorized;
 static uint32_t am_main_unsafe;
 static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_request q){
@@ -20,7 +24,7 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
       (am_main_profile&&q.function==0x42000206&&q.arginfo==1&&q.first==1&&!q.second&&!q.third)||
       (am_main_authorized&&q.function==0x42000205&&q.arginfo==1&&q.first==1&&!q.second&&!q.third))){r.status=-1;return r;}
  if(q.function==0x42000205&&q.first==1)__atomic_store_n(&am_main_unsafe,1,__ATOMIC_RELEASE);
-#ifdef ACE6_DIRECT_SCM
+#if defined(ACE6_ADSP_RUNTIME) || defined(ACE6_DIRECT_SCM)
  const uint64_t args[] = {q.first, q.second, q.third, 0};
  Sm8750SmcResult reply;
  int32_t status = annibale_scm_call(q.function, q.arginfo, args, &reply);
@@ -39,6 +43,7 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
  if(q.function==0x42000206&&q.first==1&&ap_done(r))__atomic_store_n(&am_main_unsafe,0,__ATOMIC_RELEASE);
  return r;
 }
+#ifndef ACE6_ADSP_RUNTIME
 static void am_init(void){
  uint32_t enabled=0;PE_parse_boot_argn("ace6_adsp_metadata",&enabled,sizeof(enabled));if(enabled!=1)return;am_enabled=1;am_result.code=10;
  if(!af_enabled||af_observed.code||!ap_workspace(0xc0000000,8,0x4000000,ACE6_XUSB_DMA_BASE,ACE6_XUSB_DMA_BYTES,AP_METADATA_BASE,AP_METADATA_BYTES))return;
@@ -61,3 +66,4 @@ static void am_init(void){
 static int xu_adsp_metadata_getvar(CHAR8 *out,UINTN bytes){
  if(!am_enabled||bytes<56)return 0;int n=snprintf(out,bytes,"s=%x p=%x n=%x a=%x i=%x m=%x d=%x o=%x z=%x",am_result.code,am_result.phase,am_result.calls,am_result.available,am_result.init_accepted,am_result.setup_accepted,am_result.shutdown_accepted,am_result.metadata_pinned,am_zeroed);return n>=0&&(UINTN)n<bytes;
 }
+#endif

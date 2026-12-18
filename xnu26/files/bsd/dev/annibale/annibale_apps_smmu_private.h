@@ -10,6 +10,11 @@
  */
 void annibale_apps_smmu_lock(void);
 void annibale_apps_smmu_unlock(void);
+void annibale_apps_smmu_set_ready(void);
+bool annibale_apps_smmu_ready(void);
+
+/* The speaker owns the final 128 KiB of the loader's low-DMA arena. */
+#define ANNIBALE_AUDIO_LOW_DMA_BYTES 0x20000u
 
 /* Read under the route mutex. This bank remains assigned on camera close. */
 bool annibale_camera_smmu_bank_retained(uint32_t bank);

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Sun DTB authentication probe. Normal operating votes retained until reset.
+// Sun DTB authentication and AOSS mailbox transport.
 extern lck_mtx_t hakios_rsc_lock,hakios_aop_mailbox_lock;
 struct ad_map {uint64_t pa,size;vm_offset_t va;};
 static struct ad_map ad_maps[]={{0x81c60000,0x20000,0},{0x16520000,0x2000,0},{0xc300000,0x1000,0},{0x406000,0x1000,0}};
-static struct ax_power ad_power;static struct aq_state ad_qmp;static struct ad_result ad_state;
+#ifndef ACE6_ADSP_RUNTIME
+static struct ax_power ad_power;
+#endif
+static struct aq_state ad_qmp;static struct ad_result ad_state;
 static vm_offset_t ad_image;static const uint8_t *ad_source;static unsigned ad_enabled,ad_bad,ad_loaded_bytes,ad_metadata_zeroed,ad_aop_locked;
 static uint32_t ad_read(void *ctx,uint64_t a){
  (void)ctx;if(!xu_io_allowed()||a&3){ad_bad++;return UINT32_MAX;}
@@ -15,9 +18,11 @@ static void ad_write(void *ctx,uint64_t a,uint32_t value){
  if(a==0x40600c&&value==0)allowed=1;
  if((a==0xc300010||a==0xc300018||a==0xc300024||a==0xc30002c)&&(value==0xffff||value==0xffff0000))allowed=1;
  if(ad_qmp.frame_bytes==AQ_ADSP_FRAME&&ad_qmp.box>=AQ_HEADER&&ad_qmp.box<=AQ_BYTES-4-AQ_ADSP_FRAME&&a>=AQ_BASE+ad_qmp.box&&a<=AQ_BASE+ad_qmp.box+AQ_ADSP_FRAME&&!(a&3))allowed=1;
+#ifndef ACE6_ADSP_RUNTIME
  if(a==0x16520d00||a==0x16520d08)allowed=1;
  static const unsigned off[]={0x20,0x24,0x2c,0x34,0x38,0x3c,0x4c,0x50,0x54,0x64,0x68,0x6c};
  if(ad_power.tcs<3)for(unsigned i=0;i<12;i++)if(a==0x16520d00+0x2a0*ad_power.tcs+off[i])allowed=1;
+#endif
  if(!allowed||a&3){ad_bad++;return;}
  for(unsigned i=0;i<4;i++)if(a>=ad_maps[i].pa&&a-ad_maps[i].pa<=ad_maps[i].size-4){xu_fence();*(volatile uint32_t *)(ad_maps[i].va+(vm_offset_t)(a-ad_maps[i].pa))=value;xu_fence();return;}
  ad_bad++;
@@ -26,10 +31,12 @@ static void ad_delay(void *ctx,unsigned us){(void)ctx;if(us>1000){ad_bad++;retur
 static const struct aq_io ad_mailbox={NULL,ad_read,ad_write,ad_delay};
 static int ad_prepare(void *ctx){
  (void)ctx;
+#ifndef ACE6_ADSP_RUNTIME
  struct ax_io power_bus={NULL,ad_read,ad_write,ad_delay};
  lck_mtx_lock(&hakios_rsc_lock);ax_vote(&power_bus,&ad_power);lck_mtx_unlock(&hakios_rsc_lock);
  hakios_tl("ace6-adsp-power: code=%u version=%x config=%x tcs=%u triggered=%u restored=%u status=%x/%x/%x votes=%x:%u/%x:%u/%x:%u\n",ad_power.code,ad_power.version,ad_power.config,ad_power.tcs,ad_power.triggered,ad_power.restored,ad_power.status[0],ad_power.status[1],ad_power.status[2],ad_power.address[0],ad_power.position[0],ad_power.address[1],ad_power.position[1],ad_power.address[2],ad_power.position[2]);
  if(ad_power.code||!ad_power.restored||ad_bad)return 0;
+#endif
  lck_mtx_lock(&hakios_aop_mailbox_lock);ad_aop_locked=1;
  int open=aq_open(&ad_mailbox,&ad_qmp,AQ_ADSP_FRAME);
  int on=open&&aq_send(&ad_mailbox,&ad_qmp,1);
@@ -42,9 +49,9 @@ static int ad_load(void *ctx){
  for(unsigned i=0;i<am_dtb.memory_bytes;i++)dst[i]=0;
  for(unsigned n=0;n<am_dtb.segments;n++){
   const struct ai_segment *s=&am_dtb.segment[n];for(unsigned i=0;i<s->bytes;i++)dst[s->offset+i]=ad_source[s->source+i];
-  __asm__ volatile("dsb sy":::"memory");SHA256_CTX digest;SHA256_Init(&digest);uint8_t scratch[1024],actual[32],expected[32];
-  for(unsigned at=0;at<s->bytes;){unsigned bytes=s->bytes-at;if(bytes>sizeof(scratch))bytes=sizeof(scratch);for(unsigned i=0;i<bytes;i++)scratch[i]=dst[s->offset+at+i];SHA256_Update(&digest,scratch,bytes);at+=bytes;}
-  SHA256_Final(actual,&digest);af_xnu_digest(ad_source+s->source,s->bytes,expected);if(memcmp(actual,expected,32))return 0;
+  __asm__ volatile("dsb sy":::"memory");af_digest_decl(digest);af_digest_init(digest);uint8_t scratch[1024],actual[32],expected[32];
+  for(unsigned at=0;at<s->bytes;){unsigned bytes=s->bytes-at;if(bytes>sizeof(scratch))bytes=sizeof(scratch);for(unsigned i=0;i<bytes;i++)scratch[i]=dst[s->offset+at+i];af_digest_update(digest,scratch,bytes);at+=bytes;}
+  af_digest_final(digest,actual);af_xnu_digest(ad_source+s->source,s->bytes,expected);if(memcmp(actual,expected,32))return 0;
   for(unsigned i=s->bytes;i<s->memory;i++)if(dst[s->offset+i])return 0;ad_loaded_bytes+=s->bytes;
  }
  // No destination reads or writes are performed after AUTH_AND_RESET.
@@ -64,6 +71,7 @@ static int ad_finish(void *ctx){
  if(ad_state.shutdown||ad_state.phase<4){volatile uint8_t *p=(void *)am_mapping;for(unsigned i=0;i<AP_METADATA_BYTES;i++)p[i]=0;__asm__ volatile("dsb sy":::"memory");ad_metadata_zeroed=1;for(unsigned i=0;i<AP_METADATA_BYTES;i++)if(p[i])ad_metadata_zeroed=0;}
  return ok&&ad_metadata_zeroed&&!ad_bad;
 }
+#ifndef ACE6_ADSP_RUNTIME
 static void ad_init(void){
  uint32_t option=0;PE_parse_boot_argn("ace6_adsp_dtb_auth",&option,sizeof(option));if(option!=1)return;ad_enabled=1;ad_state.code=20;
  if(!af_enabled||af_observed.code||!ap_workspace(0xc0000000,8,0x4000000,ACE6_XUSB_DMA_BASE,ACE6_XUSB_DMA_BYTES,AP_METADATA_BASE,AP_METADATA_BYTES))return;
@@ -88,3 +96,4 @@ static int xu_adsp_dtb_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){
  else if(AsciiStrCmp(name,"adsp-qmp")==0)n=snprintf(out,bytes,"s=%x b=%x n=%x on=%x off=%x p=%x c=%x",ad_qmp.code,ad_qmp.box,ad_qmp.size,ad_qmp.on_sent,ad_qmp.off_sent,ad_qmp.pending,ad_qmp.closed);
  else return 0;return n>=0&&(UINTN)n<bytes;
 }
+#endif

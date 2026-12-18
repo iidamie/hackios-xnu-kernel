@@ -3,9 +3,10 @@
 #ifndef ACE6_ADSP_POWER_H
 #define ACE6_ADSP_POWER_H
 struct ax_io {void *ctx;uint32_t (*read)(void *,uint64_t);void (*write)(void *,uint64_t,uint32_t);void (*delay)(void *,unsigned);};
-struct ax_power {unsigned code,tcs,triggered,restored;uint32_t version,config,address[3],position[3],status[3];};
 static uint32_t ax_rd(struct ax_io *io,uint64_t a){return io->read(io->ctx,a);}
 static int ax_wr(struct ax_io *io,uint64_t a,uint32_t v){io->write(io->ctx,a,v);return ax_rd(io,a)==v;}
+#ifndef ACE6_ADSP_RUNTIME
+struct ax_power {unsigned code,tcs,triggered,restored;uint32_t version,config,address[3],position[3],status[3];};
 static int ax_database(struct ax_io *io,struct ax_power *r){
  const uint64_t b=0x81c60000;const char names[3][8]={"lcx.lvl","lmx.lvl","xo.lvl"};const uint32_t expected[3]={0x30030,0x30040,0x300e0};
  static const uint16_t levels[3][16]={{0,16,56,64,128,192,256,384},{0,16,192,256,384},{0,32,80,128}};unsigned mask=0;
@@ -49,4 +50,5 @@ restore:
  if(r->triggered)io->write(io->ctx,tb+8,mask);ok=ax_wr(io,tb,irq)&&ok;r->restored=ok;if(!ok)r->code=7;
  // The operating votes remain held until reset; this restores TCS registers only.
 }
+#endif
 #endif

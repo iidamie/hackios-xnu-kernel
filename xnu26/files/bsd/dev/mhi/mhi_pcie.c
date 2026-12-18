@@ -236,6 +236,8 @@ static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
 #define MHI_STATUS                0x48              /* [15:8] what the device is, bit 2 SYS_ERR */
 
 /* SM8750 apps SMMU, device-tree reg 0x15000000+0x100000. */
+#include "../annibale/annibale_apps_smmu_private.h"
+
 #define APPS_SMMU_PHYS             0x15000000UL
 #define APPS_SMMU_SIZE             0x00100000UL
 #define SMMU_SCR0                  0x000
@@ -825,6 +827,7 @@ read_apps_smmu_header(void)
 	}
 	printf("pcie: step 6: apps SMMU SCR0 %#010x (client port %s) IDR0 %#010x IDR1 %#010x\n", scr0,
 	    (scr0 & SMMU_SCR0_CLIENTPD) ? "disabled, all SIDs pass through" : "enabled", idr0, idr1);
+	annibale_apps_smmu_set_ready();
 	mhi_pcie_pause("step 6: read apps SMMU GBPA and global fault status");
 	gbpa = rd(smmu + SMMU_GBPA);
 	gfsr = rd(smmu + SMMU_GFSR);

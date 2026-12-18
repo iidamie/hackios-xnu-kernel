@@ -53,6 +53,7 @@ void annibale_qmi_set_transport(const struct annibale_qrtr_ops *ops);
  */
 extern const struct annibale_qrtr_ops annibale_qrtr;
 void annibale_qrtr_attach(int (*send)(const void *data, uint32_t length));
+void annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint32_t length));
 void annibale_qrtr_input(const void *data, uint32_t length);
 void annibale_qrtr_fresh(void);
 /* Returns the selected announcement's generation, or zero if the service is absent. */

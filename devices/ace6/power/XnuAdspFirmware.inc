@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Validate an immutable loader-reserved staging object. No PAS/QMP/ADSP MMIO.
-#include <libkern/crypto/sha2.h>
 static struct af_result af_observed;static unsigned af_enabled;
-static void af_xnu_digest(const void *p,size_t bytes,uint8_t out[32]){SHA256_CTX c;SHA256_Init(&c);SHA256_Update(&c,p,bytes);SHA256_Final(out,&c);}
 static void af_init(void){
  uint32_t enabled=0;PE_parse_boot_argn("ace6_adsp_fw_validate",&enabled,sizeof(enabled));if(enabled!=1)return;
  af_enabled=1;static const uint8_t expected[32]=ACE6_ADSP_FW_SHA256_BYTES;

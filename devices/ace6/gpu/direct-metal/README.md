@@ -40,6 +40,24 @@ bash tools/build-direct-metal.sh out/desktop-expanded-direct-metal
 - `cpu-changes.csv` 按时间和簇记录固件接受的变频请求。触摸、工作间隔和超期加速分别对应位 1、2、4。`performance.json` 的 `cpu` 字段汇总有效回读、限频样本和各核平均及峰值利用率。
 - data-15 起，退出时仅在 SCMI 设频成功且首次回读为有效的其他档位时等待 1 ms，再回读一次。每簇最多发出一次设频请求。设频失败、回读失败或温控拦截时保留复位路径。`cpu.restore_verified` 取自工作线程的最终确认，缺少确认时为 null。`cpu.restore_lines` 保留各簇的原始诊断，first 和 final 为 0 表示该次回读缺失或无效。
 
+## 内置扬声器
+
+已部署 UFS System 的候选包可增加 `--speaker-firmware`。打包器接受本地 PLQ110 `adsp-firmware.tar` 或 `adsp-fw.bin`，把经 SHA-256 核对的容器放入新生成的 RAM Boot APFS，并回读验证。启动参数 `speaker=1` 启用这条路径。
+
+启用扬声器时同样传入 `--wifi-firmware`。当前由 PCIe 初始化确认 Apps SMMU 可访问，扬声器从加载器预留的低地址 DMA 内存末端单独取得 128 KiB。SMMU 只向 LPASS 映射其中的 64 KiB PCM 缓冲区。PLQ110 的 LPASS 发出非特权访问，页表按该权限映射。
+
+前期在 PLQ110 23G90 上校验了固件容器内的 58 个文件，初始化两路 TFA9866，AudioReach 播放图完成了 4 个静音 PCM 缓冲。此前的退出试验确认播放图停止、DSP 侧解除缓冲映射、GLINK 音频通道关闭、SSCTL 就绪。主 ADSP 的 PAS 调用在 509 毫秒超时，内核保留 AP 侧 SMMU 和 DMA。
+
+内核复用 K90 的 `adsp_apps` GLINK/GPR、48 kHz 双声道 AudioReach 图和异步 PCM 完成处理，继续使用现有 `HakiosAudio.driver` 与 `/dev/hakios-audio`。PLQ110 的 secondary MI2S 使用 GPIO121–124。两路 TFA986x 接在 I²C4 的 0x34 / 0x35，复位 GPIO 为 164 / 2，供电为 1.8 V `ldob15`。AudioReach 使用独立的 SMMU 映射，ADSP 确认停止后再释放 DMA。[K90 音频源码](https://github.com/iola1999/hackios-xnu-kernel/tree/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/dev/annibale) · [PLQ110 板级配置](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/ram/k90_board_kernel.py)
+
+启动阶段为 LCX、LMX、XO 和 `rproc_ddr` 提交代理请求，在 SMP2P 通知 ADSP 接管时撤销。PAS 启动和关停期间另行申请 `crypto_ddr` 带宽。两条路径各自维护 RPMh 请求，共用的互连由 RPMh 汇总。[OnePlus PAS 驱动](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/remoteproc/qcom_q6v5_pas.c) · [Sun 互连拓扑](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/interconnect/qcom/sun.c)
+
+内核通过 K90 的 IPCRTR/QRTR 路径向 ADSP 的 SSCTL 实例发送关停请求。只有 PAS 完成后才收回 DSP 仍可能访问的内存和 SMMU 映射。[K90 IPCRTR](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc) · [OnePlus SysMon](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/remoteproc/qcom_sysmon.c)
+
+音频 feeder 收到 HAL 的首个音量状态前保持 PCM 静音，冷启动校准使用零幅 PCM。音量衰减在 PCM 路径执行，静音切换会核对两路 TFA9866 的寄存器操作。任一路切换失败即停止播放，并请求两路功放下电。宿主回归覆盖仅更新衰减、静音与解除静音、任一路写失败，以及总线不可用。
+
+PLQ110 System03 的 RAM 镜像完成低音量扬声器播放，用户确认实际出声。HAL 记录此次播放持续 110.01 秒，向 `/dev/hakios-audio` 写入时未丢帧。AudioReach 提交和完成各 5,557 个 PCM 周期，排空时积压、在途和完成错误均为零，随后功放下电。运行态 USB 双向各 65,536 字节校验通过。带 Wi-Fi 的 77 个和无 Wi-Fi 的 61 个内核编译单元及链接均通过。音频验收期间定时返回关闭，设备留在 iOS。PAS 关停超时沿用现有失败及资源保留处理，本轮未触发退出。
+
 ## AOSS、RPMh 和 SCM 公共平台层
 
 | 组件 | 协议与资源生命周期 | 硬件覆盖 |

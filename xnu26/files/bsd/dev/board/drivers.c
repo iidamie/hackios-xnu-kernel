@@ -17,6 +17,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
+
+extern void ace6_adsp_speaker_init(void);
 #include <sys/board/input.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
@@ -169,6 +171,7 @@ hakios_drivers_init(void)
 
 	/* sound, and the parts that are looked at or switched by hand */
 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
+	ace6_adsp_speaker_init();
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}

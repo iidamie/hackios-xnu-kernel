@@ -1,14 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Bounded main-firmware start/stop probe. No GLINK clients. USB remains polled.
 extern lck_mtx_t hakios_smem_alloc_lock;
+#ifndef ACE6_ADSP_RUNTIME
 static bool xu_poll(void);
+#endif
 static struct ab_state ma_state;static struct av_state ma_shared;
-static unsigned ma_enabled,ma_pending,ma_running,ma_done,ma_smem_bad,ma_lock_owned,ma_lock_released;
-static vm_offset_t ma_main_image,ma_hwlock,ma_gic;static uint32_t ma_main_bytes,ma_gic_enable;
+static unsigned ma_smem_bad,ma_lock_owned,ma_lock_released;
+#ifndef ACE6_ADSP_RUNTIME
+static unsigned ma_enabled,ma_pending,ma_running,ma_done;
+#endif
+static vm_offset_t ma_main_image,ma_hwlock;
+static uint32_t ma_main_bytes;
+#ifndef ACE6_ADSP_RUNTIME
+static vm_offset_t ma_gic;
+static uint32_t ma_gic_enable;
+#endif
 static uint64_t ma_started_ms,ma_ready_ms,ma_stop_ms;
+#ifndef ACE6_ADSP_RUNTIME
 static int ma_allow_gauge(void){return !ma_running&&!__atomic_load_n(&am_main_unsafe,__ATOMIC_ACQUIRE);}
 int hakios_ace6_adsp_can_return(void){return !__atomic_load_n(&am_main_unsafe,__ATOMIC_ACQUIRE);}
 static void ma_pump(void){if(Usb&&xu_io_allowed())(void)xu_poll();}
+#else
+static void ma_pump(void) {}
+#endif
 static uint32_t ma_sm_read(void *ctx,uint32_t off){(void)ctx;if(!ag_mapping||(off&3)||off>0x200000-4){ma_smem_bad++;return UINT32_MAX;}xu_fence();uint32_t v=*(volatile uint32_t *)(ag_mapping+off);xu_fence();return v;}
 static int ma_sm_write(void *ctx,uint32_t off,uint32_t v){
  (void)ctx;int allowed=ma_shared.allocating&&ma_lock_owned&&((off>=ma_shared.entry&&off-ma_shared.entry<360)||off==ma_shared.partition+12);
@@ -20,7 +34,10 @@ static void ma_barrier(void *ctx){(void)ctx;__asm__ volatile("dsb osh":::"memory
 static void ma_ring(void *ctx){(void)ctx;xu_fence();*(volatile uint32_t *)(ad_maps[3].va+0xc)=0x30002;xu_fence();}
 static struct av_io ma_share_io={NULL,ma_sm_read,ma_sm_write,ma_barrier,ma_ring};
 static int ma_allocate(void *ctx){
- (void)ctx;if(!ag_enabled||ag_observed.code||!ma_hwlock)return 0;
+ (void)ctx;if(!ma_hwlock)return 0;
+#ifndef ACE6_ADSP_RUNTIME
+ if(!ag_enabled||ag_observed.code)return 0;
+#endif
  lck_mtx_lock(&hakios_smem_alloc_lock);
  for(unsigned i=0;i<10000;i++){*(volatile uint32_t *)ma_hwlock=1;xu_fence();if(*(volatile uint32_t *)ma_hwlock==1){ma_lock_owned=1;break;}ad_delay(NULL,10);}
  if(ma_lock_owned){av_allocate(&ma_share_io,&ma_shared);if(*(volatile uint32_t *)ma_hwlock==1){*(volatile uint32_t *)ma_hwlock=0;xu_fence();ma_lock_released=1;}ma_lock_owned=0;}
@@ -36,12 +53,12 @@ static int ma_load(void *ctx){
   for(;at<s->memory;at++){dst[at]=0;if(!(at&65535))ma_pump();}
   at=0;if(!(s->offset&7))for(;s->bytes-at>=8;at+=8){uint64_t v;memcpy(&v,ad_source+s->source+at,8);*(volatile uint64_t *)(dst+at)=v;if(!(at&65535))ma_pump();}
   for(;at<s->bytes;at++){dst[at]=ad_source[s->source+at];if(!(at&65535))ma_pump();}
-  __asm__ volatile("dsb sy":::"memory");SHA256_CTX digest;SHA256_Init(&digest);uint64_t scratch[128];uint8_t actual[32],expected[32];
+  __asm__ volatile("dsb sy":::"memory");af_digest_decl(digest);af_digest_init(digest);uint64_t scratch[128];uint8_t actual[32],expected[32];
   for(at=0;at<s->bytes;){unsigned count=s->bytes-at;if(count>sizeof(scratch))count=sizeof(scratch);unsigned i=0;
    if(!((s->offset+at)&7))for(;count-i>=8;i+=8)scratch[i/8]=*(volatile uint64_t *)(dst+at+i);
-   for(;i<count;i++)((uint8_t *)scratch)[i]=dst[at+i];SHA256_Update(&digest,scratch,count);at+=count;if(!(at&65535))ma_pump();
+   for(;i<count;i++)((uint8_t *)scratch)[i]=dst[at+i];af_digest_update(digest,scratch,count);at+=count;if(!(at&65535))ma_pump();
   }
-  SHA256_Final(actual,&digest);af_xnu_digest(ad_source+s->source,s->bytes,expected);if(memcmp(actual,expected,32))return 0;
+  af_digest_final(digest,actual);af_xnu_digest(ad_source+s->source,s->bytes,expected);if(memcmp(actual,expected,32))return 0;
   at=s->bytes;for(;at<s->memory&&((s->offset+at)&7);at++)if(dst[at])return 0;
   for(;s->memory-at>=8;at+=8){if(*(volatile uint64_t *)(dst+at))return 0;if(!(at&65535))ma_pump();}
   for(;at<s->memory;at++)if(dst[at])return 0;
@@ -61,6 +78,7 @@ static int ma_stop(void *ctx){
 static int ma_finish(void *ctx){
  (void)ctx;ad_state.shutdown=ma_state.dtb_shutdown;return ad_finish(NULL);
 }
+#ifndef ACE6_ADSP_RUNTIME
 static void ma_probe(void){
  ma_running=1;ma_pending=0;ma_state.code=20;ad_enabled=1;
  ad_source=(const void *)ml_static_ptovirt(ACE6_ADSP_FW_BASE);static const uint8_t expected[32]=ACE6_ADSP_FW_SHA256_BYTES;struct af_result fresh;
@@ -91,3 +109,4 @@ static int xu_adsp_main_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes){
  else if(AsciiStrCmp(name,"adsp-call")==0)n=snprintf(out,bytes,"s=%x v=%llx c=%llx",(unsigned)ma_state.last.status,(unsigned long long)ma_state.last.value,(unsigned long long)ma_state.last.context);
  else return 0;return n>=0&&(UINTN)n<bytes;
 }
+#endif

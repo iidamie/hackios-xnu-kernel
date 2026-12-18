@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zlib
 
@@ -99,16 +100,50 @@ def check_boot(root, system):
         full.close()
 
 
-def dictionary_boot(root, system, original, tmp, output):
+def stage_speaker_firmware(source, destination):
+    layout = (BOARD / 'power/AdspFirmwareLayout.h').read_text()
+    expected = re.search(r'ACE6_ADSP_FW_SHA256_BYTES \{([^}]+)\}', layout).group(1)
+    expected = bytes(int(value, 0) for value in expected.split(',')).hex()
+    if tarfile.is_tarfile(source):
+        with tarfile.open(source) as archive:
+            members = sorted(archive.getmembers(), key=lambda member: member.name)
+            require(len(members) == len({member.name for member in members}) == 58,
+                    'incomplete PLQ110 ADSP firmware archive')
+            require(all(member.isfile() and 0 < member.size < 64 << 20 and
+                        re.fullmatch(r'adsp(?:_dtb)?\.(?:mdt|b[0-9]{2})', member.name) for member in members)
+                    and sum(member.size for member in members) < 64 << 20,
+                    'unexpected PLQ110 ADSP firmware member')
+            table_bytes = 64 * len(members)
+            data_start = (64 + table_bytes + 4095) & ~4095
+            blob = bytearray(data_start)
+            for index, member in enumerate(members):
+                data = archive.extractfile(member).read()
+                offset = (len(blob) + 15) & ~15
+                blob.extend(bytes(offset - len(blob)))
+                blob.extend(data)
+                struct.pack_into('<16sQQ32s', blob, 64 + index * 64, member.name.encode(),
+                                 offset, len(data), hashlib.sha256(data).digest())
+            blob.extend(bytes((-len(blob)) % 16384))
+            struct.pack_into('<8sIIIIQ32s', blob, 0, b'ACE6ADSP', 1, len(members), table_bytes,
+                             data_start, len(blob), hashlib.sha256(memoryview(blob)[64:]).digest())
+        destination.write_bytes(blob)
+    else:
+        shutil.copyfile(source, destination)
+    require(sha(destination) == expected, 'expected the PLQ110 ADSP firmware container')
+    return expected
+
+
+def rebuild_boot(root, system, original, tmp, output, dictionaries=False, speaker_firmware=None):
     # system-02 predates the UFS dictionary set. Carry it on the read-only
     # Boot volume until the next System deployment, outside the XNUP buffer.
-    resident = runpy.run_path(str(BOARD / 'mkresident-ios26.py'))
-    container = P['Container'](system)
-    try:
-        volume = P['pick_volume'](container, 'System')
-        require(not volume.lookup('/System/Library/LinguisticData'), 'System already has dictionaries')
-    finally:
-        container.close()
+    if dictionaries:
+        resident = runpy.run_path(str(BOARD / 'mkresident-ios26.py'))
+        container = P['Container'](system)
+        try:
+            volume = P['pick_volume'](container, 'System')
+            require(not volume.lookup('/System/Library/LinguisticData'), 'System already has dictionaries')
+        finally:
+            container.close()
     tree = tmp / 'boot'
     for name in ('sbin', 'dev', 'flash', 'hakios'):
         (tree / name).mkdir(parents=True)
@@ -120,13 +155,26 @@ def dictionary_boot(root, system, original, tmp, output):
         stage.chmod(0o755)
     finally:
         boot.close()
-    resident['stage_dictionaries'](original, tree / 'LinguisticData')
-    subprocess.run([sys.executable, P['APFS_TOOLS'] / 'mkapfs.py', '-z', '-o', output,
+    if dictionaries:
+        resident['stage_dictionaries'](original, tree / 'LinguisticData')
+    if speaker_firmware:
+        (tree / 'fw').mkdir()
+        shutil.copyfile(speaker_firmware, tree / 'fw/ace6-adsp.bin')
+    subprocess.run([sys.executable, P['APFS_TOOLS'] / 'mkapfs.py', '-z', '--plain', 'fw', '-o', output,
                     f'Boot={tree}'], env={**os.environ, 'APFS_WORKERS': '4'}, check=True)
     size = (output.stat().st_size + 16383) & ~16383
-    require(size <= 0x138000000, 'Boot with dictionaries exceeds the RAM window')
+    require(size <= 0x138000000, 'Boot APFS exceeds the RAM window')
     os.truncate(output, size)
     check_boot(output, system)
+    if speaker_firmware:
+        container = P['Container'](output)
+        try:
+            volume = P['pick_volume'](container, 'Boot')
+            inode = volume.inode(volume.lookup('/fw/ace6-adsp.bin')[0])
+            require(not inode.decmpfs and P['digest'](inode.contents()) == sha(speaker_firmware),
+                    'ADSP firmware APFS readback mismatch')
+        finally:
+            container.close()
     return size
 
 
@@ -520,6 +568,7 @@ def main():
     parser.add_argument('--profile', action='store_true', help='K90 frame-split touch_lat timeline')
     parser.add_argument('--ramlog', action='store_true', help='PLQ110 reserved RAM exit log, requires rooted Android for retrieval')
     parser.add_argument('--trace-init', action='store_true', help='Allow time to read USB logs during GPU initialization')
+    parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
     parser.add_argument('--wifi-test', type=Path, help='JSON credentials for a one-boot WPA2 test network')
     parser.add_argument('--ipa-installer', action='store_true', help='Stage K90 TrollStore on UFS Data boots')
@@ -570,6 +619,7 @@ def main():
     args = parser.parse_args()
     require(not args.ufs_data or args.ufs_root, '--ufs-data requires --ufs-root')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
+    require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     require(not args.wifi_firmware or args.ufs_data, '--wifi-firmware requires the UFS Data volume')
     require(not args.wifi_test or args.wifi_firmware, '--wifi-test requires --wifi-firmware')
     require(not args.ipa_installer or args.ufs_data, '--ipa-installer requires the UFS Data volume')
@@ -747,8 +797,6 @@ def main():
         cmd += ' ace6_dictionaries=1'
     if args.profile:
         cmd += ' gpu_log=1 touch_lat=1'
-    else:
-        cmd += ' gpu_log=0'
     if args.ramlog:
         require(b'ace6_ramlog' in raw, 'missing PLQ110 RAM diagnostic overlay')
         cmd += ' ace6_ramlog=1'
@@ -770,6 +818,9 @@ def main():
         cmd += f' ace6_wifi=1 wifi_mac={mac}'
         if wifi['bdf'] != 'bdwlan.elf':
             cmd += ' pcie_bdf=' + wifi['bdf']
+    if args.speaker_firmware:
+        require(b'ace6-speaker: ADSP and GPR ready' in raw, 'kernel lacks the PLQ110 AudioReach speaker path')
+        cmd += ' speaker=1'
     limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
     if wifi:
         limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')
@@ -780,9 +831,14 @@ def main():
             'wrong USB stage1')
     with tempfile.TemporaryDirectory(dir=out.parent) as staging, tempfile.TemporaryDirectory() as scratch:
         target = Path(staging)
-        if args.boot_dictionaries:
+        speaker_firmware = None
+        if args.speaker_firmware:
+            speaker_firmware = Path(scratch) / 'ace6-adsp.bin'
+            speaker_digest = stage_speaker_firmware(args.speaker_firmware, speaker_firmware)
+        if args.boot_dictionaries or speaker_firmware:
             local_boot = target / root.name
-            size = dictionary_boot(root, system, args.original, Path(scratch), local_boot)
+            size = rebuild_boot(root, system, args.original, Path(scratch), local_boot,
+                                args.boot_dictionaries, speaker_firmware)
             hashes[root.name] = sha(local_boot)
             root = out / local_boot.name
         image = target / 'auxiliary.apfs'
@@ -819,6 +875,8 @@ def main():
             if args.wifi_test:
                 metadata['wifi_test'] = 'ram-only-wpa2'
             metadata['boot_args'] = cmd.replace(mac, '<factory Wi-Fi address>')
+        if args.speaker_firmware:
+            metadata['speaker_firmware_sha256'] = speaker_digest
         if ipa_files:
             metadata['trollstore'] = ipa_files
         if args.tap_script is not None:
