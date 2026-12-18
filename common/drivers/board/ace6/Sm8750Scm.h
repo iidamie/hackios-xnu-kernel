@@ -18,6 +18,7 @@ extern "C" {
  *    polled every millisecond; with it, polling also starts once a wait has gone Sm8750ScmWaitqIrqGraceUs
  *    without our wake (an attached interrupt that is never delivered must not turn every wait into a
  *    timeout).
+ *  - WAITQ_WAKE (x0 = 3): signal x1 with the wake flags in x3, then acknowledge the call context in x2.
  *  - EBUSY (x0 = -12): release the lock, sleep 30 ms, reissue the request; at most 20 times.
  *  - Any other non-zero x0 is the request's error; x1 is the result of calls that return one (PAS).
  *    As in Linux, INTERRUPTED/WAITQ_SLEEP/EBUSY are compared as 64-bit values, but the final error code
@@ -43,7 +44,8 @@ enum {
     Sm8750ScmBootSetRemoteStateCmd = 0x0a,
     Sm8750ScmPasInitImageCmd = 0x01, Sm8750ScmPasMemSetupCmd = 0x02, Sm8750ScmPasAuthAndResetCmd = 0x05,
     Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01, Sm8750ScmCpSmmuApertureCmd = 0x1b,
-    Sm8750ScmWaitqResumeCmd = 0x02, Sm8750ScmWaitqGetWqCtxCmd = 0x03, Sm8750ScmWaitqGetInfoCmd = 0x04,
+    Sm8750ScmWaitqAckCmd = 0x01, Sm8750ScmWaitqResumeCmd = 0x02,
+    Sm8750ScmWaitqGetWqCtxCmd = 0x03, Sm8750ScmWaitqGetInfoCmd = 0x04,
     Sm8750ScmGpuInitRegsCmd = 0x01,
     Sm8750ScmGpuPasId = 13,                                   /* GPU_PAS_ID (the ZAP shader) */
     Sm8750ScmZapShaderResume = 0,                             /* SCM_GPU_ZAP_SHADER_RESUME: SET_REMOTE_STATE state */
@@ -60,6 +62,7 @@ enum {
 #define SM8750_SCM_PAS_IS_SUPPORTED SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasIsSupportedCmd)    /* 0x42000207 */
 #define SM8750_SCM_SET_REMOTE_STATE SM8750_SCM_FID(0, Sm8750ScmSvcBoot, Sm8750ScmBootSetRemoteStateCmd) /* 0x4200010a */
 #define SM8750_SCM_WAITQ_RESUME SM8750_SCM_FID(0, Sm8750ScmSvcWaitq, Sm8750ScmWaitqResumeCmd)         /* 0x42002402 */
+#define SM8750_SCM_WAITQ_ACK SM8750_SCM_FID(0, Sm8750ScmSvcWaitq, Sm8750ScmWaitqAckCmd)
 #define SM8750_SCM_WAITQ_GET_WQ_CTX SM8750_SCM_FID(1, Sm8750ScmSvcWaitq, Sm8750ScmWaitqGetWqCtxCmd)   /* 0xc2002403 */
 #define SM8750_SCM_WAITQ_GET_INFO SM8750_SCM_FID(1, Sm8750ScmSvcWaitq, Sm8750ScmWaitqGetInfoCmd)      /* 0xc2002404 */
 
@@ -68,6 +71,7 @@ enum {
     Sm8750ScmX0Ok = 0,
     Sm8750ScmX0Interrupted = 1,
     Sm8750ScmX0WaitqSleep = 2,
+    Sm8750ScmX0WaitqWake = 3,
     Sm8750ScmX0Error = -1,
     Sm8750ScmX0InvalidArg = -2,
     Sm8750ScmX0InvalidAddr = -3,
@@ -116,7 +120,8 @@ typedef enum {
     Sm8750ScmBusy,            /* still EBUSY after the retries or the budget */
     Sm8750ScmTimeout,         /* budget or call limit reached while INTERRUPTED or in WAITQ */
     Sm8750ScmResultError,     /* x0 == 0 but the call's result in x1 is not (PAS) */
-    Sm8750ScmWaitqError,      /* WAITQ_SLEEP with a bad context, or WAITQ_SLEEP from a fast call */
+    Sm8750ScmWaitqError,      /* Invalid WAITQ reply or continuation from a fast call */
+    Sm8750ScmStalled,        /* A previous request still owns a secure-world continuation. */
 } Sm8750ScmStatus;
 
 /* Outcome of one request; kept for the status block (x0/x1/calls/wq of the S2 and S7 rows). */
@@ -129,6 +134,7 @@ typedef struct {
     uint32_t interrupted;       /* INTERRUPTED continuations */
     uint32_t waitq;             /* WAITQ_SLEEP returns */
     uint32_t busy;              /* EBUSY retries (sleeps) */
+    uint32_t unfinished;        /* Secure-world completion could not be established. */
     uint32_t wq_ctx, call_ctx;  /* the last WAITQ_SLEEP's contexts */
     uint32_t elapsed_us;
     int32_t status;             /* Sm8750ScmStatus */
@@ -146,6 +152,7 @@ typedef struct {
     const Sm8750ScmOps *ops;
     uint32_t budget_us;                     /* per yielding request; 0 = Sm8750ScmDefaultBudgetUs */
     uint32_t irq_attached;                  /* Sm8750ScmSetIrqAttached */
+    uint32_t stalled;                       /* Protected by the yielding-call lock. */
     /* Wait-queue bookkeeping, updated with atomics by the interrupt handler or by GET_WQ_CTX polls. */
     uint32_t wakes[Sm8750ScmWaitqContexts];  /* wakes reported per wait-queue context */
     uint32_t irqs;                           /* wait-queue interrupts taken */
@@ -169,6 +176,9 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
  * Busy: x0[31:0] is EBUSY after the retries; Error: any other nonzero x0. */
 Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                               Sm8750SmcResult *out);
+/* The caller supplies a mapped little-endian extended argument buffer in args[3] (x5). */
+Sm8750ScmStatus Sm8750ScmCallExtended(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                                      Sm8750SmcResult *out);
 /* A fast (atomic) call: fid bit 31 set. No lock, no sleep, not recorded in the history. */
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                   Sm8750SmcResult *out);

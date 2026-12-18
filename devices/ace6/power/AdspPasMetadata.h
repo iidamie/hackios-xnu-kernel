@@ -7,7 +7,8 @@ struct ap_reply {int64_t status;uint64_t value,context,flags;unsigned calls;};
 struct ap_request {uint32_t function,arginfo;uint64_t first,second,third;};
 struct ap_io {void *ctx;struct ap_reply (*call)(void *,struct ap_request);};
 struct ap_result {uint32_t code,phase,calls,available,init_accepted,setup_accepted,shutdown_accepted,metadata_pinned;struct ap_reply last;};
-static int ap_done(struct ap_reply r){return r.status==0&&r.value==0;}
+/* The SCM PAS helpers return res.result[0] as a 32-bit int. */
+static int ap_done(struct ap_reply r){return r.status==0&&(uint32_t)r.value==0;}
 static int ap_uncertain(struct ap_reply r){return r.status>0;}
 static struct ap_reply ap_call(struct ap_io *io,struct ap_result *r,struct ap_request q){r->last=io->call(io->ctx,q);r->calls+=r->last.calls;return r->last;}
 static void ap_dtb_metadata(struct ap_io *io,uint64_t metadata,uint32_t bytes,uint64_t image,uint32_t memory,struct ap_result *r){

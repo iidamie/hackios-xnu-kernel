@@ -38,6 +38,7 @@
 
 #include "mhi_pcie_private.h"
 #include "mhi_pcie_phy_seq.h"
+#include "AdspQmp.h"
 
 #include <kern/locks.h>
 extern lck_mtx_t hakios_aop_mailbox_lock;
@@ -50,10 +51,9 @@ extern void hakios_spmi_unlock(void);
 #define wr mhi_pcie_wr
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
 static const struct mhi_pcie_windows *w;
-static vm_offset_t rsc, cmd_db, tcsr;
+static vm_offset_t rsc, tcsr;
 
 static void
 sleep_us(uint32_t us)
@@ -81,57 +81,12 @@ poll(vm_offset_t reg, uint32_t mask, uint32_t value, uint32_t step_us, uint32_t 
 
 #define RSC_PHYS                0x16520000UL        /* apps RSC, DRV2 (the same one annibale_goodix.c uses) */
 #define RSC_SIZE                0x10000UL
-#define CMD_DB_PHYS             0x81c60000UL        /* aop_cmd_db_region, as annibale_goodix.c's board_setup() */
-#define CMD_DB_SIZE             0x20000UL
 
 #define VRM_VOLTAGE             0                   /* millivolts */
 #define VRM_ENABLE              4
 #define VRM_MODE                8
 #define VRM_MODE_LDO_HPM        7
 #define CMD_DB_VRM              4                   /* the slave id in bits 19:16 of a regulator's address */
-
-struct cmd_db_slave {
-	uint16_t id, header_offset, data_offset, count, version, reserved[3];
-};
-struct cmd_db_header {
-	uint32_t version;
-	uint8_t magic[4];
-	struct cmd_db_slave slave[8];
-	uint32_t checksum, reserved;
-	uint8_t data[];
-};
-struct cmd_db_entry {
-	char id[8];
-	uint32_t priority[2];
-	uint32_t address;
-	uint16_t length, offset;
-};
-
-static uint32_t
-rpmh_address(const char *name)
-{
-	const struct cmd_db_header *db = (const struct cmd_db_header *)cmd_db;
-	char id[8] = { 0 };
-
-	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
-		return 0;
-	}
-	strlcpy(id, name, sizeof(id));
-	for (unsigned s = 0; s < 8; s++) {
-		const struct cmd_db_slave *slave = &db->slave[s];
-		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
-
-		if (slave->id == 0 || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
-			continue;
-		}
-		for (unsigned i = 0; i < slave->count; i++) {
-			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
-				return entry[i].address;
-			}
-		}
-	}
-	return 0;
-}
 
 /*
  * The supplies, in the order the vendor's cnss driver turns the card's on (io, io12, ant-share, vdd,
@@ -167,15 +122,15 @@ supplies_found(uint32_t *found, uint32_t *xo)
 	bool all = true;
 
 	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
-		found[i] = rpmh_address(supplies[i].name);
+		found[i] = annibale_cmd_db_lookup(supplies[i].name, NULL, NULL);
 		printf("pcie: power: %s for the %s at RPMh %#x\n", supplies[i].name, supplies[i].what, found[i]);
-		if (found[i] == 0 || (found[i] >> 16 & 0xf) != CMD_DB_VRM) {
+		if ((found[i] >> 16 & 7u) != CMD_DB_VRM || (found[i] & 0xfu)) {
 			all = false;
 		}
 	}
-	*xo = rpmh_address(XO_NAME);
+	*xo = annibale_cmd_db_lookup(XO_NAME, NULL, NULL);
 	printf("pcie: power: %s for the card's crystal at RPMh %#x\n", XO_NAME, *xo);
-	if (*xo == 0 || (*xo >> 16 & 0xf) != CMD_DB_VRM) {
+	if ((*xo >> 16 & 7u) != CMD_DB_VRM || (*xo & 0xfu)) {
 		all = false;
 	}
 	if (!all) {
@@ -230,25 +185,7 @@ supplies_on(const uint32_t *found, uint32_t xo)
  * qcom,ipcc@406000; aoss_qmp's mboxes: client 0, signal 0), with mainline qcom_aoss.c's protocol.
  * AOP takes a message by setting its length back to 0 and answers nothing else.
  */
-#define AOSS_PHYS               0x0c300000UL
-#define AOSS_SIZE               0x400UL
-#define IPCC_PHYS               0x00406000UL
-#define IPCC_SEND               0x0c
-#define QMP_MAGIC               0x00
-#define QMP_MAGIC_VALUE         0x4d41494c
-#define QMP_VERSION             0x04
-#define QMP_THEIR_LINK          0x0c
-#define QMP_THEIR_LINK_ACK      0x10
-#define QMP_THEIR_CHANNEL       0x14
-#define QMP_THEIR_CHANNEL_ACK   0x18
-#define QMP_OUR_LINK            0x24
-#define QMP_OUR_LINK_ACK        0x28
-#define QMP_OUR_CHANNEL         0x2c
-#define QMP_OUR_CHANNEL_ACK     0x30
-#define QMP_OUR_BOX_SIZE        0x34
-#define QMP_OUR_BOX             0x38
-#define QMP_UP                  0x0000ffffu
-#define QMP_MESSAGE             64                  /* cnss2's CNSS_MBOX_MSG_MAX_LEN */
+#define WLAN_QMP_FRAME 64u /* cnss2 CNSS_MBOX_MSG_MAX_LEN */
 
 static const char *const pdc_messages[] = {
 	"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1856}",
@@ -269,86 +206,56 @@ static const char *const pdc_messages[] = {
 
 static vm_offset_t aoss, ipcc;
 
-static void
-aop_ring(void)
-{
-	wr(ipcc + IPCC_SEND, 0);
-}
-
-/* Linux's qmp_open(); a mailbox found open (the boot firmware, or a kernel before this one) is used as it is */
 static uint32_t
-aop_open(void)
+aop_read(__unused void *ctx, uint64_t address)
 {
-	uint32_t box, size;
-
-	aoss = ml_io_map(AOSS_PHYS, AOSS_SIZE);
-	ipcc = ml_io_map(IPCC_PHYS, 0x1000);
-	if (aoss == 0 || ipcc == 0) {
-		printf("pcie: power: the AOP mailbox cannot be mapped\n");
-		return 0;
-	}
-	box = rd(aoss + QMP_OUR_BOX);
-	size = rd(aoss + QMP_OUR_BOX_SIZE);
-	printf("pcie: power: AOP mailbox: magic %#x version %u, ours at %#x (%u bytes); links %#x %#x, channels %#x %#x\n",
-	    rd(aoss + QMP_MAGIC), rd(aoss + QMP_VERSION), box, size, rd(aoss + QMP_OUR_LINK), rd(aoss + QMP_THEIR_LINK),
-	    rd(aoss + QMP_OUR_CHANNEL), rd(aoss + QMP_THEIR_CHANNEL));
-	if (rd(aoss + QMP_MAGIC) != QMP_MAGIC_VALUE || rd(aoss + QMP_VERSION) != 1 || size < QMP_MESSAGE + 4 ||
-	    box < 0x3c || box + size > AOSS_SIZE || (box & 3)) {
-		printf("pcie: power: not a mailbox this knows\n");
-		return 0;
-	}
-	if (rd(aoss + QMP_OUR_LINK) == QMP_UP && rd(aoss + QMP_OUR_LINK_ACK) == QMP_UP &&
-	    rd(aoss + QMP_OUR_CHANNEL) == QMP_UP && rd(aoss + QMP_THEIR_CHANNEL) == QMP_UP &&
-	    rd(aoss + QMP_OUR_CHANNEL_ACK) == QMP_UP) {
-		return box;
-	}
-	wr(aoss + QMP_THEIR_LINK_ACK, rd(aoss + QMP_THEIR_LINK));
-	wr(aoss + QMP_OUR_LINK, QMP_UP);
-	aop_ring();
-	if (!poll(aoss + QMP_OUR_LINK_ACK, ~0u, QMP_UP, 100, 1000000, "AOP's acknowledgement of our link")) {
-		return 0;
-	}
-	wr(aoss + QMP_OUR_CHANNEL, QMP_UP);
-	aop_ring();
-	if (!poll(aoss + QMP_THEIR_CHANNEL, ~0u, QMP_UP, 100, 1000000, "AOP's channel")) {
-		return 0;
-	}
-	wr(aoss + QMP_THEIR_CHANNEL_ACK, QMP_UP);
-	aop_ring();
-	if (!poll(aoss + QMP_OUR_CHANNEL_ACK, ~0u, QMP_UP, 100, 1000000, "AOP's acknowledgement of our channel")) {
-		return 0;
-	}
-	printf("pcie: power: the AOP mailbox is open\n");
-	return box;
+	return rd(aoss + address - AQ_BASE);
 }
 
 static void
+aop_write(__unused void *ctx, uint64_t address, uint32_t value)
+{
+	if (address == AQ_IPCC_SEND) {
+		wr(ipcc, value);
+	} else {
+		wr(aoss + address - AQ_BASE, value);
+	}
+}
+
+static void
+aop_delay(__unused void *ctx, unsigned us)
+{
+	delay_for_interval(us, NSEC_PER_USEC);
+}
+
+static bool
 aop_pdc(void)
 {
-	uint32_t box = aop_open(), taken = 0;
+	const struct aq_io io = { NULL, aop_read, aop_write, aop_delay };
+	static struct aq_state mailbox;
+	static unsigned taken;
+	const unsigned count = sizeof(pdc_messages) / sizeof(pdc_messages[0]);
 
-	for (unsigned m = 0; box != 0 && m < sizeof(pdc_messages) / sizeof(pdc_messages[0]); m++) {
-		uint32_t words[QMP_MESSAGE / 4] = { 0 };
-
-		strlcpy((char *)words, pdc_messages[m], sizeof(words));
-		if (rd(aoss + box) != 0) {
-			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), pdc_messages[m]);
-			break;
-		}
-		for (unsigned i = 0; i < QMP_MESSAGE / 4; i++) {
-			wr(aoss + box + 4 + 4 * i, words[i]);
-		}
-		wr(aoss + box, QMP_MESSAGE);
-		(void)rd(aoss + box);
-		aop_ring();
-		if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a message")) {
-			wr(aoss + box, 0);
-			break;
-		}
+	/* These mappings are shared for subsequent PCIe power-up attempts. */
+	if (!aoss) aoss = ml_io_map(AQ_BASE, AQ_BYTES);
+	if (!ipcc) ipcc = ml_io_map(AQ_IPCC_SEND, sizeof(uint32_t));
+	if (!aoss || !ipcc) return false;
+	if (taken == count) return true;
+	/* Finish the previous transaction before reopening or advancing the PDC table. */
+	if (mailbox.pending) {
+		if (!aq_reap(&io, &mailbox)) return false;
 		taken++;
 	}
-	printf("pcie: power: AOP took %u of the %u WLAN PDC messages\n", taken,
-	    (unsigned)(sizeof(pdc_messages) / sizeof(pdc_messages[0])));
+	if (taken < count && mailbox.code && !aq_close(&io, &mailbox)) return false;
+	if (taken < count && ((!mailbox.frame_bytes || mailbox.closed) ?
+	    aq_open(&io, &mailbox, WLAN_QMP_FRAME) : !mailbox.code)) {
+		while (taken < count && aq_send_frame(&io, &mailbox, pdc_messages[taken])) taken++;
+	}
+	/* Like qcom_aoss, keep the successfully opened link available to its clients for this boot. */
+	if (taken != count && !mailbox.pending) (void)aq_close(&io, &mailbox);
+	printf("pcie: power: AOP took %u/%u WLAN PDC messages, mailbox status %u, closed %u\n",
+	    taken, count, mailbox.code, mailbox.closed);
+	return taken == count;
 }
 
 /* ---- A and H: two PMIC GPIOs the card's side of the board uses ---------------------------------- */
@@ -664,10 +571,9 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 
 	w = windows;
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
 	tcsr = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
-	if (rsc == 0 || cmd_db == 0 || tcsr == 0) {
-		printf("pcie: power: the RSC, command database or TCSR cannot be mapped\n");
+	if (rsc == 0 || tcsr == 0) {
+		printf("pcie: power: the RSC or TCSR cannot be mapped\n");
 		return false;
 	}
 	printf("pcie: power: A: GPLL0 %s; RSC version %u.%u\n",
@@ -677,20 +583,21 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 		return false;
 	}
 	{
-		char source[16] = "board";
-
-		(void)PE_parse_boot_argn("pcie_sleep_clock", source, sizeof(source));
-		pmic_gpio(&sleep_clock_pin, strcmp(source, "board") == 0);
-	}
-	{
 		uint32_t pdc = 1;
 
 		(void)PE_parse_boot_argn("pcie_aop_pdc", &pdc, sizeof(pdc));
 		if (pdc != 0) {
 			lck_mtx_lock(&hakios_aop_mailbox_lock);
-			aop_pdc();
+			bool pdc_ready = aop_pdc();
 			lck_mtx_unlock(&hakios_aop_mailbox_lock);
+			if (!pdc_ready) return false;
 		}
+	}
+	{
+		char source[16] = "board";
+
+		(void)PE_parse_boot_argn("pcie_sleep_clock", source, sizeof(source));
+		pmic_gpio(&sleep_clock_pin, strcmp(source, "board") == 0);
 	}
 
 	mhi_pcie_pause("B: PERST and the card's enable driven low");

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Shared PAS 0x24 transport. DTB AUTH is gated by a verified V58 destination.
+#ifdef ACE6_DIRECT_SCM
+#include <sys/annibale_scm.h>
+#endif
 static struct ai_plan am_main,am_dtb;static struct ap_result am_result;
 static vm_offset_t am_mapping;static unsigned am_enabled,am_zeroed,am_revalidated;
 static unsigned am_auth_profile,am_auth_authorized,am_main_profile,am_main_authorized;
 static uint32_t am_main_unsafe;
 static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_request q){
- (void)ctx;struct ap_reply r={0};uint64_t session=0;
+ (void)ctx;struct ap_reply r={0};
  if(!((q.function==0x42000601&&q.arginfo==1&&(q.first==0x02000201||q.first==0x02000202||q.first==0x02000206||(am_auth_profile&&q.first==0x02000205)))||
       (q.function==0x42000207&&q.arginfo==1&&(q.first==0x24||(am_main_profile&&q.first==1)))||
       (q.function==0x42000201&&q.arginfo==0x82&&q.first==0x24&&q.second==AP_METADATA_BASE&&!q.third)||
@@ -17,6 +20,13 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
       (am_main_profile&&q.function==0x42000206&&q.arginfo==1&&q.first==1&&!q.second&&!q.third)||
       (am_main_authorized&&q.function==0x42000205&&q.arginfo==1&&q.first==1&&!q.second&&!q.third))){r.status=-1;return r;}
  if(q.function==0x42000205&&q.first==1)__atomic_store_n(&am_main_unsafe,1,__ATOMIC_RELEASE);
+#ifdef ACE6_DIRECT_SCM
+ const uint64_t args[] = {q.first, q.second, q.third, 0};
+ Sm8750SmcResult reply;
+ int32_t status = annibale_scm_call(q.function, q.arginfo, args, &reply);
+ r = (struct ap_reply){status, reply.x1, reply.x2, reply.x3, reply.calls};
+#else
+ uint64_t session=0;
  for(unsigned i=0;i<64;i++){
   register uint64_t x0 __asm__("x0")=i?1:q.function;
   register uint64_t x1 __asm__("x1")=q.arginfo,x2 __asm__("x2")=q.first,x3 __asm__("x3")=q.second,x4 __asm__("x4")=q.third;
@@ -24,6 +34,7 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
   __asm__ volatile("dsb sy\n\tsmc #0\n\tdsb sy": "+r"(x0),"+r"(x1),"+r"(x2),"+r"(x3),"+r"(x4),"+r"(x5),"+r"(x6),"+r"(x7)::"x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","memory");
   session=x6;r=(struct ap_reply){(int64_t)x0,x1,x2,x3,i+1};if(x0!=1)break;
  }
+#endif
  hakios_tl("ace6-adsp-meta: SMC fn=%x info=%x arg=%llx/%llx/%llx status=%lld value=%llx context=%llx flags=%llx calls=%u\n",q.function,q.arginfo,(unsigned long long)q.first,(unsigned long long)q.second,(unsigned long long)q.third,(long long)r.status,(unsigned long long)r.value,(unsigned long long)r.context,(unsigned long long)r.flags,r.calls);
  if(q.function==0x42000206&&q.first==1&&ap_done(r))__atomic_store_n(&am_main_unsafe,0,__ATOMIC_RELEASE);
  return r;

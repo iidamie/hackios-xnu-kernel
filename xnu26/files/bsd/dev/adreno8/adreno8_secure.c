@@ -14,12 +14,6 @@
  * driver batches by entry count only. The current kind-5 request (0x138000)
  * stays under 2 MiB; the vendor's reason for that cap is unverified. */
 #define ASSIGN_SECTIONS      32u
-#define ASSIGN_EBUSY         (-12)
-/* 20 attempts, 30 ms sleep after each EBUSY (20 sleeps, including one after
- * the last EBUSY). The vendor loop allows up to 22 attempts and 21 sleeps
- * (vendor-qcom_scm-smc.c); the counts differ. */
-#define ASSIGN_EBUSY_RETRY   20u
-#define ASSIGN_EBUSY_MS      30u
 #define VMID_HLOS            3u
 #define VMID_CP_PIXEL        0xAu
 #define PERM_READ            4u
@@ -135,7 +129,7 @@ adreno8_assign_call(uint64_t regions_bytes, uint64_t perms_bytes, uint64_t *answ
 	uint64_t perms_phys = adreno8_assign.page_phys + ASSIGN_PERMS;
 	uint64_t extended_phys = adreno8_assign.page_phys + ASSIGN_EXTENDED;
 	uint64_t answer = 1;
-	int32_t status = ASSIGN_EBUSY;
+	int32_t status;
 
 	sources[0] = VMID_HLOS;
 	extended[0] = sizeof(uint32_t);
@@ -144,20 +138,9 @@ adreno8_assign_call(uint64_t regions_bytes, uint64_t perms_bytes, uint64_t *answ
 	extended[3] = 0;
 	/* TZ reads every staged record from DRAM: clean after the last store. */
 	adreno8_to_memory(adreno8_assign.page, ASSIGN_USED);
-	/*
-	 * The retry bound counts EBUSY retries; it is not a wall-clock bound.
-	 * A single SMC may not return at all, and then no host-side timeout
-	 * cancels the TrustZone call; a host timeout only bounds host waiting.
-	 */
-	for (unsigned retry = 0; retry < ASSIGN_EBUSY_RETRY; retry++) {
-		adreno8_assign.attempts++;
-		status = adreno8_scm_call(SCM_MP_ASSIGN, SCM_ASSIGN_ARGINFO, adreno8_assign.page_phys,
-		    regions_bytes, sources_phys, extended_phys, &answer);
-		if (status != ASSIGN_EBUSY) {
-			break;
-		}
-		adreno8_sleep_ms(ASSIGN_EBUSY_MS);
-	}
+	adreno8_assign.attempts++;
+	status = adreno8_scm_call(SCM_MP_ASSIGN, SCM_ASSIGN_ARGINFO, adreno8_assign.page_phys,
+	    regions_bytes, sources_phys, extended_phys, &answer);
 	*answer_out = answer;
 	return status;
 }

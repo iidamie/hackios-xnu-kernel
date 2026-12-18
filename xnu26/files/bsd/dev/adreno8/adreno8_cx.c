@@ -2,6 +2,7 @@
 #include "adreno8_private.h"
 #include "adreno8_rpmh_private.h"
 #include "adreno8_clock_private.h"
+#include <sys/annibale_scm.h>
 
 #define printf adreno8_say
 
@@ -687,45 +688,18 @@ adreno8_step_clocks(void)
 	return true;
 }
 
-/* Qualcomm standard SMC64 with the A6 interrupted-call continuation convention. */
 int32_t
 adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t argument0,
     uint64_t argument1, uint64_t argument2, uint64_t argument3, uint64_t *answer)
 {
-	uint64_t session = 0;
-	bool continuing = false;
-
+	const uint64_t args[] = { argument0, argument1, argument2, argument3 };
+	Sm8750SmcResult reply;
 	adreno8_announce("SCM call %#llx arguments %#llx %#llx %#llx", function, argument0, argument1, argument2);
-	for (unsigned attempt = 0; attempt < 2000; attempt++) {
-		register uint64_t x0 __asm__("x0") = continuing ? 1 : function;
-		register uint64_t x1 __asm__("x1") = arginfo;
-		register uint64_t x2 __asm__("x2") = argument0;
-		register uint64_t x3 __asm__("x3") = argument1;
-		register uint64_t x4 __asm__("x4") = argument2;
-		register uint64_t x5 __asm__("x5") = argument3;
-		register uint64_t x6 __asm__("x6") = session;
-		register uint64_t x7 __asm__("x7") = 0;
-
-		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5),
-		    "+r" (x6), "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
-		if (x0 == 1) {
-			session = x6;
-			continuing = true;
-			continue;
-		}
-		if (x0 == 2 || x0 == 6) {
-			/* TrustZone busy with another core's SMC (e.g. PAS): back off and retry full call. */
-			session = 0;
-			continuing = false;
-			delay(1000);
-			continue;
-		}
-		*answer = x1;
-		printf("adreno8: %u: SCM %#llx returned %d, answer %#llx\n", adreno8_step, function, (int32_t)x0, x1);
-		return (int32_t)x0;
-	}
-	printf("adreno8: %u: SCM continuation limit reached\n", adreno8_step);
-	return -1;
+	int32_t status = annibale_scm_call((uint32_t)function, (uint32_t)arginfo, args, &reply);
+	*answer = reply.x1;
+	printf("adreno8: %u: SCM %#llx returned %d, answer %#llx, calls %u\n",
+	    adreno8_step, function, status, reply.x1, reply.calls);
+	return status;
 }
 
 bool

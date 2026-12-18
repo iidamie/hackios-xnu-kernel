@@ -28,6 +28,7 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 #define RSC_ACTIVE_SLOTS    3u
 #define RSC_MAX_COMMANDS    8u
 #define MSGID_WRITE_WAITED  (8u | (1u << 8) | (1u << 16))
+#define CMD_STATUS_DONE     ((1u << 8) | (1u << 16))
 
 struct cmd_db_slave {
 	uint16_t id, header_offset, data_offset, count, version, reserved[3];
@@ -86,7 +87,9 @@ annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len
 	uint32_t found_addr = 0;
 	size_t name_len;
 
-	if (name == NULL) {
+	if (data_out) *data_out = NULL;
+	if (len_out) *len_out = 0;
+	if (name == NULL || !*name) {
 		return 0;
 	}
 	name_len = strnlen(name, sizeof(id) + 1u);
@@ -111,15 +114,20 @@ annibale_cmd_db_lookup(const char *name, const uint8_t **data_out, uint32_t *len
 	for (unsigned s = 0; s < 8; s++) {
 		const struct cmd_db_slave *slv = &cmd_db_va->slave[s];
 		const struct cmd_db_entry *ent;
-		if (slv->id == 0 || slv->header_offset >= CMD_DB_SIZE - 0x1000u || slv->count > 512u) {
-			continue;
+		if (slv->id == 0) break;
+		const size_t bytes = CMD_DB_SIZE - offsetof(struct cmd_db_header, data);
+		if (slv->header_offset > bytes || slv->count > (bytes - slv->header_offset) / sizeof(*ent) ||
+		    slv->data_offset > bytes || (slv->header_offset & (_Alignof(struct cmd_db_entry) - 1u))) {
+			lck_mtx_unlock(&annibale_rpmh_lock);
+			return 0;
 		}
 		ent = (const struct cmd_db_entry *)(const void *)(cmd_db_va->data + slv->header_offset);
 		for (unsigned i = 0; i < slv->count; i++) {
 			if (memcmp(ent[i].id, id, sizeof(id)) != 0) {
 				continue;
 			}
-			if ((uint32_t)slv->data_offset + ent[i].offset + ent[i].length > CMD_DB_SIZE - 0x1000u) {
+			if ((uint32_t)slv->data_offset + ent[i].offset + ent[i].length > bytes ||
+			    (ent[i].address & 3u) || ((ent[i].address >> 16) & 7u) != (slv->id & 7u)) {
 				lck_mtx_unlock(&annibale_rpmh_lock);
 				return 0;
 			}
@@ -165,6 +173,11 @@ rpmh_tcs_reclaim(unsigned slot, const struct rpmh_tcs_layout *layout)
 
 	if (irq == UINT32_MAX || (irq & bit) == 0 || rpmh_rd(rsc_va + base + layout->status) != 1) {
 		return false;
+	}
+	for (unsigned i = 0; i < request->count; i++) {
+		uint32_t command = base + layout->command + i * layout->stride;
+		uint32_t status = rpmh_rd(rsc_va + command + 0xcu);
+		if (status == UINT32_MAX || (status & CMD_STATUS_DONE) != CMD_STATUS_DONE) return false;
 	}
 
 	uint32_t control = rpmh_rd(rsc_va + base + layout->control);
@@ -294,11 +307,13 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 	}
 
 	uint32_t identity = rpmh_rd(rsc_va);
-	if (identity == UINT32_MAX) {
+	uint32_t config = rpmh_rd(rsc_va + 0x0cu);
+	uint32_t major = (identity >> 16) & 0xffu;
+	if (identity == UINT32_MAX || config == UINT32_MAX || (major != 2 && major != 3) ||
+	    ((config >> 12) & 63u) < RSC_ACTIVE_SLOTS || ((config >> 27) & 31u) < count) {
 		lck_mtx_unlock(&annibale_rpmh_lock);
 		return RPMH_TCS_NOT_SUBMITTED;
 	}
-	uint32_t major = (identity >> 16) & 0xffu;
 	const struct rpmh_tcs_layout layout = major >= 3u ?
 	    (struct rpmh_tcs_layout){ 0x20u, 0x24u, 0x28u, 0x2cu, 0x34u, 24u } :
 	    (struct rpmh_tcs_layout){ 0x10u, 0x14u, 0x18u, 0x1cu, 0x30u, 20u };
@@ -352,7 +367,7 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 	uint32_t irq_before = rpmh_rd(rsc_va + RSC_IRQ_ENABLE);
 	uint32_t control = rpmh_rd(rsc_va + base + layout.control);
 	uint32_t irq = rpmh_rd(rsc_va + RSC_IRQ_STATUS);
-	if (irq_before == UINT32_MAX || irq == UINT32_MAX) {
+	if (irq_before == UINT32_MAX || control == UINT32_MAX || irq == UINT32_MAX) {
 		lck_mtx_unlock(&annibale_rpmh_lock);
 		return RPMH_TCS_NOT_SUBMITTED;
 	}
@@ -443,7 +458,7 @@ annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mod
 	uint32_t addrs[3], vals[3];
 	unsigned n = 0;
 
-	if (base_addr == 0) {
+	if ((base_addr >> 16) != 4u || (base_addr & 0xfu)) {
 		return false;
 	}
 	if (mv != 0) {
@@ -615,41 +630,77 @@ rpmh_bcm_value(const struct rpmh_request *request)
 	return ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
 }
 
+enum annibale_rpmh_bcm_result
+annibale_rpmh_bcm_batch(uint32_t client, const struct annibale_rpmh_bcm_vote *votes, unsigned count)
+{
+	if (client >= ANNIBALE_RPMH_CLIENTS || !votes || !count || count > RSC_MAX_COMMANDS)
+		return ANNIBALE_RPMH_BCM_NOT_SUBMITTED;
+
+	struct bcm_update {
+		const struct annibale_rpmh_bcm_vote *vote;
+		uint32_t address;
+		uint8_t vcd;
+	} updates[RSC_MAX_COMMANDS];
+	for (unsigned i = 0; i < count; i++) {
+		const uint8_t *data;
+		uint32_t len;
+		uint32_t address = annibale_cmd_db_lookup(votes[i].name, &data, &len);
+		if ((address >> 16) != 5u || (count > 1 && (!data || len != 8u)))
+			return ANNIBALE_RPMH_BCM_NOT_SUBMITTED;
+		uint8_t vcd = data && len == 8u ? data[6] : 0;
+		for (unsigned j = 0; j < i; j++) {
+			if (updates[j].address == address) return ANNIBALE_RPMH_BCM_NOT_SUBMITTED;
+		}
+		unsigned j = i;
+		while (j > 0 && updates[j - 1].vcd > vcd) {
+			updates[j] = updates[j - 1];
+			j--;
+		}
+		updates[j] = (struct bcm_update){ &votes[i], address, vcd };
+	}
+
+	uint32_t addresses[RSC_MAX_COMMANDS], values[RSC_MAX_COMMANDS];
+	struct rpmh_request *slots[RSC_MAX_COMMANDS];
+	struct rpmh_request saved[RSC_MAX_COMMANDS];
+	uint32_t wait_mask = 0;
+	unsigned staged = 0;
+	enum rpmh_tcs_result result = RPMH_TCS_NOT_SUBMITTED;
+	lck_mtx_lock(&annibale_rpmh_request_lock);
+	for (; staged < count; staged++) {
+		const struct bcm_update *update = &updates[staged];
+		struct rpmh_request *slot = rpmh_request_of(update->address);
+		if (!slot) break;
+		slots[staged] = slot;
+		saved[staged] = *slot;
+		slot->addr = addresses[staged] = update->address;
+		slot->x[client] = MIN(update->vote->x, BCM_VOTE_MASK);
+		slot->y[client] = MIN(update->vote->y, BCM_VOTE_MASK);
+		slot->keepalive |= update->vote->keepalive;
+		values[staged] = rpmh_bcm_value(slot);
+		/* The final command in each virtual clock domain commits the group. */
+		if (staged + 1 == count || update->vcd != updates[staged + 1].vcd) {
+			values[staged] |= BCM_CMD_COMMIT;
+			wait_mask |= 1u << staged;
+		}
+	}
+	if (staged == count) {
+		result = rpmh_tcs_send_slots(addresses, values, count, wait_mask,
+		    (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
+	}
+	if (result != RPMH_TCS_COMPLETED && result != RPMH_TCS_UNCONFIRMED) {
+		for (unsigned i = 0; i < staged; i++) *slots[i] = saved[i];
+	}
+	lck_mtx_unlock(&annibale_rpmh_request_lock);
+	if (result == RPMH_TCS_COMPLETED) return ANNIBALE_RPMH_BCM_COMPLETED;
+	if (result == RPMH_TCS_UNCONFIRMED) return ANNIBALE_RPMH_BCM_UNCONFIRMED;
+	return ANNIBALE_RPMH_BCM_NOT_SUBMITTED;
+}
+
 bool
 annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive)
 {
-	uint32_t addr, cmd;
-	struct rpmh_request *r;
-	bool ok = false;
-
-	if (client >= ANNIBALE_RPMH_CLIENTS) {
-		return false;
-	}
-	addr = annibale_cmd_db_lookup(name, NULL, NULL);
-	if (addr == 0) {
-		return false;
-	}
-	lck_mtx_lock(&annibale_rpmh_request_lock);
-	r = rpmh_request_of(addr);
-	if (r != NULL) {
-		struct rpmh_request request = *r;
-
-		request.addr = addr;
-		request.x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
-		request.y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
-		request.keepalive = request.keepalive || keepalive;
-		/* A request of nothing carries COMMIT without VALID, so that RPMh retires this DRV's vote. */
-		cmd = BCM_CMD_COMMIT | rpmh_bcm_value(&request);
-		enum rpmh_tcs_result result = rpmh_tcs_send(&addr, &cmd, 1u);
-
-		/* Keep the submitted request when a completion timeout leaves its effect unknown. */
-		if (result == RPMH_TCS_COMPLETED || result == RPMH_TCS_UNCONFIRMED) {
-			*r = request;
-		}
-		ok = result == RPMH_TCS_COMPLETED;
-	}
-	lck_mtx_unlock(&annibale_rpmh_request_lock);
-	return ok;
+	const struct annibale_rpmh_bcm_vote vote = { name, vote_x, vote_y, keepalive };
+	return annibale_rpmh_bcm_batch(client, &vote, 1) == ANNIBALE_RPMH_BCM_COMPLETED;
 }
 
 uint32_t
@@ -703,7 +754,7 @@ annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t raw
 	if (unit == 0) {
 		return false;
 	}
-	uint64_t vote64 = (bw_bytes_per_sec + (uint64_t)unit - 1ULL) / (uint64_t)unit;
+	uint64_t vote64 = bw_bytes_per_sec / unit + (bw_bytes_per_sec % unit != 0);
 	vote = vote64 < 1ULL ? 1u : (vote64 > BCM_VOTE_MASK ? BCM_VOTE_MASK : (uint32_t)vote64);
 	return annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_LEGACY, name, vote, vote, false);
 }

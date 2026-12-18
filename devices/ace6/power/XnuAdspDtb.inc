@@ -14,7 +14,7 @@ static void ad_write(void *ctx,uint64_t a,uint32_t value){
  (void)ctx;int allowed=0;if(!xu_io_allowed()){ad_bad++;return;}
  if(a==0x40600c&&value==0)allowed=1;
  if((a==0xc300010||a==0xc300018||a==0xc300024||a==0xc30002c)&&(value==0xffff||value==0xffff0000))allowed=1;
- if(ad_qmp.box>=0x3c&&ad_qmp.box<=0x400-68&&a>=0xc300000+ad_qmp.box&&a<=0xc300000+ad_qmp.box+64&&!(a&3))allowed=1;
+ if(ad_qmp.frame_bytes==AQ_ADSP_FRAME&&ad_qmp.box>=AQ_HEADER&&ad_qmp.box<=AQ_BYTES-4-AQ_ADSP_FRAME&&a>=AQ_BASE+ad_qmp.box&&a<=AQ_BASE+ad_qmp.box+AQ_ADSP_FRAME&&!(a&3))allowed=1;
  if(a==0x16520d00||a==0x16520d08)allowed=1;
  static const unsigned off[]={0x20,0x24,0x2c,0x34,0x38,0x3c,0x4c,0x50,0x54,0x64,0x68,0x6c};
  if(ad_power.tcs<3)for(unsigned i=0;i<12;i++)if(a==0x16520d00+0x2a0*ad_power.tcs+off[i])allowed=1;
@@ -23,13 +23,16 @@ static void ad_write(void *ctx,uint64_t a,uint32_t value){
  ad_bad++;
 }
 static void ad_delay(void *ctx,unsigned us){(void)ctx;if(us>1000){ad_bad++;return;}delay_for_interval(us,NSEC_PER_USEC);}
-static struct ax_io ad_bus={NULL,ad_read,ad_write,ad_delay};
+static const struct aq_io ad_mailbox={NULL,ad_read,ad_write,ad_delay};
 static int ad_prepare(void *ctx){
- (void)ctx;lck_mtx_lock(&hakios_rsc_lock);ax_vote(&ad_bus,&ad_power);lck_mtx_unlock(&hakios_rsc_lock);
+ (void)ctx;
+ struct ax_io power_bus={NULL,ad_read,ad_write,ad_delay};
+ lck_mtx_lock(&hakios_rsc_lock);ax_vote(&power_bus,&ad_power);lck_mtx_unlock(&hakios_rsc_lock);
  hakios_tl("ace6-adsp-power: code=%u version=%x config=%x tcs=%u triggered=%u restored=%u status=%x/%x/%x votes=%x:%u/%x:%u/%x:%u\n",ad_power.code,ad_power.version,ad_power.config,ad_power.tcs,ad_power.triggered,ad_power.restored,ad_power.status[0],ad_power.status[1],ad_power.status[2],ad_power.address[0],ad_power.position[0],ad_power.address[1],ad_power.position[1],ad_power.address[2],ad_power.position[2]);
  if(ad_power.code||!ad_power.restored||ad_bad)return 0;
  lck_mtx_lock(&hakios_aop_mailbox_lock);ad_aop_locked=1;
- int open=aq_open(&ad_bus,&ad_qmp),on=open&&aq_send(&ad_bus,&ad_qmp,1);
+ int open=aq_open(&ad_mailbox,&ad_qmp,AQ_ADSP_FRAME);
+ int on=open&&aq_send(&ad_mailbox,&ad_qmp,1);
  hakios_tl("ace6-adsp-qmp: open=%u on=%u code=%u box=%x size=%x link_owned=%u channel_owned=%u pending=%u\n",open,on,ad_qmp.code,ad_qmp.box,ad_qmp.size,ad_qmp.link_owned,ad_qmp.channel_owned,ad_qmp.pending);
  return on&&!ad_bad;
 }
@@ -49,7 +52,15 @@ static int ad_load(void *ctx){
 }
 static int ad_finish(void *ctx){
  (void)ctx;int ok=1;
- if(ad_aop_locked){if(ad_qmp.on_sent&&!ad_qmp.off_sent)ok=aq_send(&ad_bus,&ad_qmp,0);if(!aq_close(&ad_bus,&ad_qmp))ok=0;lck_mtx_unlock(&hakios_aop_mailbox_lock);ad_aop_locked=0;}
+ if(ad_aop_locked){
+  ok=aq_reap(&ad_mailbox,&ad_qmp);
+  if(ok&&ad_qmp.on_sent&&!ad_qmp.off_sent){
+   ok=aq_send(&ad_mailbox,&ad_qmp,0);
+   if(!ok&&ad_qmp.pending)ok=aq_reap(&ad_mailbox,&ad_qmp);
+  }
+  if(!aq_close(&ad_mailbox,&ad_qmp))ok=0;
+  lck_mtx_unlock(&hakios_aop_mailbox_lock);ad_aop_locked=0;
+ }
  if(ad_state.shutdown||ad_state.phase<4){volatile uint8_t *p=(void *)am_mapping;for(unsigned i=0;i<AP_METADATA_BYTES;i++)p[i]=0;__asm__ volatile("dsb sy":::"memory");ad_metadata_zeroed=1;for(unsigned i=0;i<AP_METADATA_BYTES;i++)if(p[i])ad_metadata_zeroed=0;}
  return ok&&ad_metadata_zeroed&&!ad_bad;
 }

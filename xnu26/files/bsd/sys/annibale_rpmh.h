@@ -50,9 +50,24 @@ bool annibale_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_
 #define ANNIBALE_RPMH_CLIENT_LEGACY     0u
 #define ANNIBALE_RPMH_CLIENT_MODEM      1u
 #define ANNIBALE_RPMH_CLIENT_UFS        2u
-#define ANNIBALE_RPMH_CLIENTS           3u
+#define ANNIBALE_RPMH_CLIENT_ADSP       3u
+#define ANNIBALE_RPMH_CLIENT_ADSP_CRYPTO 4u
+#define ANNIBALE_RPMH_CLIENTS           5u
 bool annibale_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level);
 bool annibale_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive);
+struct annibale_rpmh_bcm_vote {
+ const char *name;
+ uint32_t x, y;
+ bool keepalive;
+};
+enum annibale_rpmh_bcm_result {
+ ANNIBALE_RPMH_BCM_NOT_SUBMITTED,
+ ANNIBALE_RPMH_BCM_COMPLETED,
+ ANNIBALE_RPMH_BCM_UNCONFIRMED,
+};
+enum annibale_rpmh_bcm_result annibale_rpmh_bcm_batch(uint32_t client,
+    const struct annibale_rpmh_bcm_vote *votes, unsigned count);
+
 /* icc-rpmh bcm_aggregate() for one node of BCM `name`: kbps * width / divisor * 1000 / unit, with the BCM's width and
  * unit from CMD_DB. The divisor is the node's buswidth for a peak (times its channels for an average); 0 leaves the
  * width out. */

@@ -21,7 +21,17 @@ static void wr(void *ctx,uint64_t a,uint32_t v){
  if(a>=0xc300000&&a<0xc301000){m->qmp[(a-0xc300000)/4]=v;return;}
  assert(a==0x40600c&&v==0);if(m->qmp_noack)return;
  m->qmp[0x28/4]=m->qmp[0x24/4];m->qmp[0x30/4]=m->qmp[0x2c/4];if(m->qmp[0x2c/4]==0xffff)m->qmp[0x14/4]=0xffff;
- if(m->qmp[0x100/4]==64&&!m->qmp_busy){const char *s=(const void *)&m->qmp[0x104/4];CHECK(strstr(s,"class: image")&&strstr(s,"name: adsp"));if(strstr(s,"val: on}"))m->ons++;else if(strstr(s,"val: off}"))m->offs++;else assert(0);m->qmp[0x100/4]=0;}
+ uint32_t bytes = m->qmp[0x100 / 4];
+ if (bytes && !m->qmp_busy) {
+  const char *s = (const void *)&m->qmp[0x104 / 4];
+  CHECK(bytes == 100 || bytes == 64);
+  CHECK(strlen(s) < bytes);
+  for (size_t i = strlen(s); i < bytes; i++) CHECK(s[i] == 0);
+  if (strstr(s, "val: on}")) m->ons++;
+  else if (strstr(s, "val: off}")) m->offs++;
+  else CHECK(bytes == 64 && !strcmp(s, "{class: wlan_pdc}"));
+  m->qmp[0x100 / 4] = 0;
+ }
 }
 static void delay(void *ctx,unsigned us){struct model *m=ctx;assert(us<=1000);m->delay+=us;}
 static void fixture(void){
@@ -38,6 +48,7 @@ static int finish(void *ctx){struct secure *m=ctx;m->finished++;return !m->finis
 static struct ad_result cycle(struct secure *m){struct ad_io io={{m,smc},prepare,load,finish,m};struct ad_result r;ad_dtb_run(&io,0x27000,&r);return r;}
 int main(void){
  struct ax_io io={&hw,rd,wr,delay};struct ax_power p;struct aq_state q;
+ const struct aq_io mailbox = {&hw,rd,wr,delay};
  fixture();ax_vote(&io,&p);CHECK(!p.code&&p.restored&&p.triggered&&p.tcs==0&&hw.rsc[0xd00/4]==0xd&&hw.rsc[0xd04/4]==0);CHECK(hw.rsc[0xd24/4]==0&&hw.rsc[0xd2c/4]==0);
  for(unsigned n=0;n<3;n++){fixture();hw.db[144+0x100+n*32+2]^=1;ax_vote(&io,&p);CHECK(p.code==1&&!hw.writes);}
  fixture();put32(hw.db+144+16,0x30031);ax_vote(&io,&p);CHECK(p.code==1&&!hw.writes);
@@ -47,12 +58,24 @@ int main(void){
  fixture();hw.rsc[0xd04/4]=2;ax_vote(&io,&p);CHECK(!p.code&&p.tcs==0&&hw.rsc[0xd04/4]==2);
  fixture();hw.timeout=1;ax_vote(&io,&p);CHECK(p.code==5&&p.triggered&&!p.restored&&hw.delay==100000&&hw.rsc[0xd24/4]==0x1010000);
  fixture();hw.status_bad=1;ax_vote(&io,&p);CHECK(p.code==6&&p.restored);
- fixture();CHECK(aq_open(&io,&q));CHECK(q.link_owned&&q.channel_owned);CHECK(aq_send(&io,&q,1)&&aq_send(&io,&q,0)&&aq_close(&io,&q));CHECK(q.closed&&hw.ons==1&&hw.offs==1);
- fixture();hw.qmp[0x24/4]=hw.qmp[0x28/4]=hw.qmp[0x2c/4]=hw.qmp[0x30/4]=hw.qmp[0x14/4]=0xffff;CHECK(aq_open(&io,&q)&&!q.link_owned&&!q.channel_owned);CHECK(aq_close(&io,&q)&&hw.qmp[0x24/4]==0xffff&&hw.qmp[0x2c/4]==0xffff);
- for(unsigned i=0;i<4;i++){fixture();if(i==0)hw.qmp[0]=0;if(i==1)hw.qmp[0x38/4]=0x3fc;if(i==2)hw.qmp[0x20/4]=0x110;if(i==3)hw.qmp[0x100/4]=32;CHECK(!aq_open(&io,&q)&&!hw.writes);}
- fixture();hw.qmp_noack=1;CHECK(!aq_open(&io,&q)&&hw.delay>=1000000);
- fixture();CHECK(aq_open(&io,&q));hw.qmp_busy=1;CHECK(!aq_send(&io,&q,1)&&q.pending&&hw.qmp[0x100/4]==64);unsigned before=hw.writes;CHECK(!aq_close(&io,&q)&&hw.writes==before);
+ fixture();CHECK(aq_open(&mailbox,&q,AQ_ADSP_FRAME));CHECK(q.link_owned&&q.channel_owned);CHECK(aq_send(&mailbox,&q,1)&&aq_send(&mailbox,&q,0)&&aq_close(&mailbox,&q));CHECK(q.closed&&hw.ons==1&&hw.offs==1);
+ fixture();hw.qmp[0x24/4]=hw.qmp[0x28/4]=hw.qmp[0x2c/4]=hw.qmp[0x30/4]=hw.qmp[0x14/4]=0xffff;CHECK(aq_open(&mailbox,&q,AQ_ADSP_FRAME)&&!q.link_owned&&!q.channel_owned);CHECK(aq_close(&mailbox,&q)&&hw.qmp[0x24/4]==0xffff&&hw.qmp[0x2c/4]==0xffff);
+ for(unsigned i=0;i<4;i++){fixture();if(i==0)hw.qmp[0]=0;if(i==1)hw.qmp[0x38/4]=0x3fc;if(i==2)hw.qmp[0x20/4]=0x110;if(i==3)hw.qmp[0x100/4]=32;CHECK(!aq_open(&mailbox,&q,AQ_ADSP_FRAME)&&!hw.writes);}
+ fixture();hw.qmp_noack=1;CHECK(!aq_open(&mailbox,&q,AQ_ADSP_FRAME)&&hw.delay>=1000000);
+ fixture();CHECK(aq_open(&mailbox,&q,AQ_ADSP_FRAME));hw.qmp_busy=1;CHECK(!aq_send(&mailbox,&q,1)&&q.pending&&hw.qmp[0x100/4]==100);unsigned before=hw.writes;CHECK(!aq_close(&mailbox,&q)&&hw.writes==before);
+ CHECK(!aq_reap(&mailbox,&q)&&!q.on_sent&&hw.writes==before);
+ hw.qmp[0x100/4]=0;CHECK(aq_reap(&mailbox,&q)&&q.on_sent&&!q.pending&&!q.code);
+ CHECK(aq_reap(&mailbox,&q)&&!q.off_sent&&hw.writes==before);
+ CHECK(!aq_send(&mailbox,&q,0)&&q.pending&&!q.off_sent);
+ hw.qmp[0x100/4]=0;CHECK(aq_reap(&mailbox,&q)&&q.off_sent&&aq_close(&mailbox,&q));
+ fixture();hw.qmp[AQ_LOCAL_SIZE / 4]=103;CHECK(!aq_open(&mailbox,&q,AQ_ADSP_FRAME)&&!hw.writes);
+ fixture();hw.qmp[AQ_LOCAL_SIZE / 4]=UINT32_MAX;CHECK(!aq_open(&mailbox,&q,AQ_ADSP_FRAME)&&!hw.writes);
+ fixture();CHECK(aq_open(&mailbox,&q,64)&&aq_send_frame(&mailbox,&q,"{class: wlan_pdc}")&&aq_close(&mailbox,&q));
+ fixture();CHECK(aq_open(&mailbox,&q,64));hw.qmp[AQ_REMOTE_CHANNEL / 4]=AQ_DOWN;
+ before=hw.writes;CHECK(!aq_send_frame(&mailbox,&q,"{class: wlan_pdc}")&&hw.writes==before);
+ CHECK(aq_close(&mailbox,&q)&&!q.channel_owned&&!q.link_owned);
  struct secure s={.fail=99};struct ad_result r=cycle(&s);CHECK(!r.code&&r.phase==10&&r.calls==9&&r.authenticated&&r.shutdown&&r.finished&&!r.pinned);
+ CHECK(ap_done((struct ap_reply){.value=1ULL<<32})&&!ap_done((struct ap_reply){.value=(1ULL<<32)|1}));
  for(unsigned i=0;i<9;i++){int64_t statuses[]={-1,1,2,3};for(unsigned j=0;j<4;j++){s=(struct secure){.fail=i,.status=statuses[j]};r=cycle(&s);CHECK(r.code!=0);if(i<5)CHECK(!r.init&&!r.pinned);else if(i==5)CHECK(!r.init&&r.pinned==(statuses[j]>0));else if(statuses[j]>0)CHECK(r.pinned&&!r.finished);else if(i<8)CHECK(r.shutdown&&!r.pinned);else CHECK(r.pinned);}}
  s=(struct secure){.fail=99,.prepare_fail=1};r=cycle(&s);CHECK(r.code==4&&!r.init&&!s.loaded);
  s=(struct secure){.fail=99,.load_fail=1};r=cycle(&s);CHECK(r.code==7&&!r.authenticated&&r.shutdown&&!r.pinned);

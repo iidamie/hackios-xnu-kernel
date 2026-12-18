@@ -40,6 +40,20 @@ bash tools/build-direct-metal.sh out/desktop-expanded-direct-metal
 - `cpu-changes.csv` 按时间和簇记录固件接受的变频请求。触摸、工作间隔和超期加速分别对应位 1、2、4。`performance.json` 的 `cpu` 字段汇总有效回读、限频样本和各核平均及峰值利用率。
 - data-15 起，退出时仅在 SCMI 设频成功且首次回读为有效的其他档位时等待 1 ms，再回读一次。每簇最多发出一次设频请求。设频失败、回读失败或温控拦截时保留复位路径。`cpu.restore_verified` 取自工作线程的最终确认，缺少确认时为 null。`cpu.restore_lines` 保留各簇的原始诊断，first 和 final 为 0 表示该次回读缺失或无效。
 
+## AOSS、RPMh 和 SCM 公共平台层
+
+| 组件 | 协议与资源生命周期 | 硬件覆盖 |
+| --- | --- | --- |
+| AOSS | WLAN PDC 与现有 ADSP 诊断复用 QMP 握手、邮箱边界和消费确认。CNSS PDC 使用 64 字节帧，ADSP `load_state` 使用 100 字节帧。PDC 错误向上传播。超时保留原消息，等 AOP 清空长度后回收。成功配置 WLAN 后，通道由本次启动的共同客户端继续使用。 | 独立公共层镜像上 AOP 消费了 14/14 条 WLAN PDC，通道保持打开。开发树第 66 轮在同一通道上验证了 ADSP 请求。 |
+| RPMh | CMD_DB 校验条目长度、边界、地址对齐和资源类型。RSC 按硬件容量校验 active TCS，核对命令 issued/completed 状态。多项 BCM 投票按 VCD 编组，最后一条提交。超时时保留已发送请求与聚合状态。 | WLAN 上电和 A830 启动通过。当前所有权范围仅限 active TCS。wake/sleep TCS 的客户端汇总和低功耗切换顺序仍待验证。 |
+| SCM | A830 和现有 ADSP 诊断共用串行标准调用，保留 A6 续调用、`EBUSY` 重试、扩参缓冲和未结束会话。`WAITQ_SLEEP` 和 `WAITQ_WAKE` 使用 `GET_WQ_CTX`、恢复和应答，资源在未确认时继续由原调用持有。 | A830 到达阶段 23，SpringBoard 有实际 Metal 提交与完成。WAITQ 的宿主脚本已覆盖，实际 SCM IRQ 投递和 WAITQ 硬件路径待验。 |
+
+源码对照为 OnePlusOSS SM8750 的 `affd9c73e846c6a0e4c8d564f5baedd448a65570`。[AOSS](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/soc/qcom/qcom_aoss.c) · [RPMh RSC](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/soc/qcom/rpmh-rsc.c) · [BCM voter](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/interconnect/qcom/bcm-voter.c) · [SCM](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8750/blob/affd9c73e846c6a0e4c8d564f5baedd448a65570/drivers/firmware/qcom_scm-smc.c)
+
+宿主回归覆盖 QMP 迟到应答、TCS 命令确认和回收、BCM 聚合、SCM 续调用、WAITQ 和 PAS 返回码。Wi-Fi 开关两种 Direct Metal 配置分别完成 72 和 54 个单元的编译与链接。PLQ110 System03（23G90）RAM 启动确认 USB 双向各 65,536 字节、WLAN 无线接口注册、UFS System 只读切根、APFS Data 读写挂载，以及退出时 WLAN 复位、Data 刷新并恢复控制器请求列表。设备随后回到 Android A 槽，主机只有 XNU 的运行及退出阶段日志，UEFI 最终日志和实际复位原因未取得。
+
+ADSP PAS 关停超时仍未解决，专项设备试验暂停。公共层验收使用 System03 的原有功能配置，扬声器开发路径未启用。调查记录见主仓库的 [ADSP PAS 关停调查](https://github.com/iidamie/hakios-oneplus-ace6/blob/main/docs/progress/adsp-pas-shutdown.md)。
+
 ## 日志与退出
 
 Direct Metal 的触控和按键源码保存在 `xnu26/files/bsd/dev/board`。其中 SPMI 事务和 S3910 短延迟沿用 PLQ110 实现，锁内用绝对时钟轮询，超时 2 ms。参见 [osios15 和 osios16 实机记录](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/HANDOFF.md#L440)。

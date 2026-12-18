@@ -45,6 +45,6 @@ for s in sources:
  t=t.replace('#include "AdspMetadataWorkspace.h"','')
  t=re.sub(r'^#include "UsbGate.h"\s*\n','',t,flags=re.M)
  text+='\n// ---- '+s.name+' ----\n'+t+'\n'
-out=p/'drivers/usb/hakios.ace6_usb.c';out.parent.mkdir(parents=True,exist_ok=True);out.write_text(text)
+out=p/'drivers/usb/hakios.ace6_usb.c';out.parent.mkdir(parents=True,exist_ok=True);out.write_text(text.rstrip()+chr(10))
 report=dict(output=str(out.relative_to(p)),output_sha256=hashlib.sha256(out.read_bytes()).hexdigest(),inputs={str(s.relative_to(p)):hashlib.sha256(s.read_bytes()).hexdigest() for s in sources})
 (p/'drivers/usb/source-manifest.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))

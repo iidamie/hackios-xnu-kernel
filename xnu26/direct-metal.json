@@ -17,6 +17,7 @@
     "bsd/dev/adreno8/adreno8_zap.c",
     "bsd/dev/annibale/annibale_gpu_dispatch.c",
     "bsd/dev/annibale/annibale_rpmh.c",
+    "bsd/dev/annibale/annibale_scm.c",
     "bsd/dev/annibale/annibale_image.c",
     "bsd/dev/annibale/annibale_cpufreq.c",
     "iokit/Kernel/AnnibaleGPU.cpp",

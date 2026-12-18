@@ -36,18 +36,21 @@ def compile_unit(unit, args, config, database):
         flags = [
             "-iquote", str(args.out / "generated"), "-iquote", str(COMMON / "drivers/board"),
             f"-I{common_board}", f"-I{args.out / 'generated'}",
+            f"-I{SOURCE / 'bsd'}", f"-I{COMMON / 'drivers/board/ace6'}",
             f"-I{BOARD / 'ipa'}",
-            "-Dhakios_ace6_gpu_batch_stage=adreno8_step",
+            "-Dhakios_ace6_gpu_batch_stage=adreno8_step", "-DACE6_DIRECT_SCM",
         ]
     else:
         recipe = "iokit/Kernel/BoardGPU.cpp" if path.suffix == ".cpp" else "bsd/dev/board/ace6_gpu_inputs.c"
         flags = [
             f"-I{SOURCE / 'bsd'}", f"-I{SOURCE / 'iokit/Kernel'}",
-            f"-I{headers}", f"-I{common_board}",
+            f"-I{headers}", f"-I{common_board}", f"-I{COMMON / 'drivers/board/ace6'}",
         ]
         if path.suffix == ".c":
             flags.extend(("-include", "vm/vm_kern_xnu.h"))
         flags.extend(("-Dannibale_tl=hakios_tl", "-Dannibale_battery_temperature=hakios_battery_temperature"))
+        if path.name == "mhi_pcie_power.c":
+            flags.append(f"-I{BOARD / 'power'}")
         if path.name == "adreno8_hfi.c":
             flags.append("-Dannibale_cpufreq_touched=ace6_gpu_touch_last")
         if unit in config["wifi_units"] and unit not in config["xnu_recipes"]:
@@ -108,6 +111,9 @@ def main():
             raise ValueError("expected the PLQ110 ath12k build")
         units.extend(config["wifi_units"])
         replaced.update(config["wifi_replaced"])
+    if args.full_performance and not args.wifi_source:
+        units.append("osfmk/arm64/psci_smp.c")
+        replaced.add("psci_smp.o")
     if args.trace_screenshot_ipc:
         units.extend(config["screenshot_ipc_units"])
         replaced.update(config["screenshot_ipc_replaced"])

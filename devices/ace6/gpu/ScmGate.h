@@ -26,11 +26,12 @@ static inline int Ace6ScmAuthorize(Ace6ScmGate *s,const uint64_t r[8])
   s->calls++;return 1;
  }
  if(s->interrupted||r[5]||r[6]||r[7])goto deny;
- if(s->pending_wait&&r[0]!=SM8750_SCM_WAITQ_GET_WQ_CTX&&r[0]!=SM8750_SCM_WAITQ_RESUME)goto deny;
+ if(s->pending_wait==1&&r[0]!=SM8750_SCM_WAITQ_GET_WQ_CTX&&r[0]!=SM8750_SCM_WAITQ_RESUME)goto deny;
+ if(s->pending_wait==2&&r[0]!=SM8750_SCM_WAITQ_ACK)goto deny;
  if(r[0]==SM8750_SCM_WAITQ_GET_INFO||r[0]==SM8750_SCM_WAITQ_GET_WQ_CTX){
   if(r[1]||r[2]||r[3]||r[4])goto deny;
- }else if(r[0]==SM8750_SCM_WAITQ_RESUME){
-  if(!s->pending_wait||r[1]!=1||r[2]!=s->call_ctx||r[3]||r[4])goto deny;
+ }else if(r[0]==SM8750_SCM_WAITQ_RESUME||r[0]==SM8750_SCM_WAITQ_ACK){
+  if(s->pending_wait!=(r[0]==SM8750_SCM_WAITQ_RESUME?1u:2u)||r[1]!=1||r[2]!=s->call_ctx||r[3]||r[4])goto deny;
  }else if(r[0]==SM8750_SCM_IS_CALL_AVAIL){
   if(r[1]!=1||r[3]||r[4]||(r[2]!=0x02002801&&r[2]!=0x02000c1b&&r[2]!=0x02000207))goto deny;
  }else if(r[0]==SM8750_SCM_PAS_IS_SUPPORTED){
@@ -47,10 +48,10 @@ static inline void Ace6ScmObserve(Ace6ScmGate *s,const uint64_t r[8])
 {
  if((int64_t)r[0]==Sm8750ScmX0Interrupted){s->interrupted=1;s->session=r[6];return;}
  s->interrupted=0;
- if((int64_t)r[0]==Sm8750ScmX0WaitqSleep){
-  s->pending_wait=1;s->wq_ctx=(uint32_t)r[1];s->call_ctx=(uint32_t)r[2];return;
+ if((int64_t)r[0]==Sm8750ScmX0WaitqSleep||(int64_t)r[0]==Sm8750ScmX0WaitqWake){
+  s->pending_wait=(int64_t)r[0]==Sm8750ScmX0WaitqSleep?1u:2u;s->wq_ctx=(uint32_t)r[1];s->call_ctx=(uint32_t)r[2];return;
  }
- if(s->request[0]==SM8750_SCM_WAITQ_RESUME)s->pending_wait=0;
+ if(s->request[0]==SM8750_SCM_WAITQ_RESUME||s->request[0]==SM8750_SCM_WAITQ_ACK)s->pending_wait=0;
 }
 static inline int Ace6ScmFinish(Ace6ScmGate *s,int retain)
 {

@@ -105,14 +105,18 @@ static CONST struct {EFI_STATUS (*Stall)(UINTN);} xu_boot_shim={xu_stall};
 #define ACE6_USB_DMA_POOL_H
 #include <stdint.h>
 #include <stddef.h>
+#define ACE6_XUSB_STAGING_BASE UINT64_C(0xc0000000)
+#define ACE6_XUSB_STAGING_BYTES UINT64_C(0x4000000)
+#ifndef ACE6_XUSB_DMA_BASE
 #define ACE6_XUSB_DMA_BASE UINT64_C(0xc2000000)
+#endif
 #define ACE6_XUSB_DMA_BYTES UINT64_C(0x400000)
 #define ACE6_XUSB_DMA_PAGES 1024U
-#define ACE6_XUSB_MAX_PAYLOAD UINT64_C(0x2000000)
+#define ACE6_XUSB_MAX_PAYLOAD (ACE6_XUSB_DMA_BASE - ACE6_XUSB_STAGING_BASE)
 #define ACE6_XUSB_MAX_TRANSFER 65536U
 struct ace6_usb_dma_pool {uint8_t *virtual_base;uint16_t length[ACE6_XUSB_DMA_PAGES];uint8_t used[ACE6_XUSB_DMA_PAGES];unsigned live,high_water;};
 static int ace6_usb_workspace_valid(uint64_t base,uint64_t reservation,uint64_t payload){
- return base==UINT64_C(0xc0000000)&&reservation==UINT64_C(0x4000000)&&payload>=8&&payload<=ACE6_XUSB_MAX_PAYLOAD&&
+ return base==ACE6_XUSB_STAGING_BASE&&reservation==ACE6_XUSB_STAGING_BYTES&&payload>=8&&payload<=ACE6_XUSB_MAX_PAYLOAD&&
   ACE6_XUSB_DMA_BASE>=base+payload&&ACE6_XUSB_DMA_BASE+ACE6_XUSB_DMA_BYTES<=base+reservation;
 }
 static void *ace6_usb_dma_alloc(struct ace6_usb_dma_pool *p,size_t pages,size_t alignment){
@@ -148,9 +152,10 @@ static uint64_t ace6_usb_dma_physical(const struct ace6_usb_dma_pool *p,const vo
 #ifndef ACE6_USB_MAP_PLAN_H
 #define ACE6_USB_MAP_PLAN_H
 #include <stdint.h>
-#define ACE6_XUSB_MMIO_MAPS \
+#define ACE6_XUSB_CONTROLLER_MAPS \
  {0x139000,0x1000,0},{0x150000,0x1000,0},{0xa60c000,0x1000,0},{0xa6f8000,0x1000,0}, \
- {0x88e3000,0x1000,0},{0x15000000,0x1000,0},{0x15001000,0x1000,0},{0x15082000,0x1000,0}
+ {0x15000000,0x1000,0},{0x15001000,0x1000,0},{0x15082000,0x1000,0}
+#define ACE6_XUSB_MMIO_MAPS ACE6_XUSB_CONTROLLER_MAPS,{0x88e3000,0x1000,0}
 static inline int ace6_usb_mmio_planned(uint64_t address){
  static const struct {uint64_t physical,size,unused;} maps[]={ACE6_XUSB_MMIO_MAPS};
  if(address&3)return 0;
@@ -883,7 +888,8 @@ struct ap_reply {int64_t status;uint64_t value,context,flags;unsigned calls;};
 struct ap_request {uint32_t function,arginfo;uint64_t first,second,third;};
 struct ap_io {void *ctx;struct ap_reply (*call)(void *,struct ap_request);};
 struct ap_result {uint32_t code,phase,calls,available,init_accepted,setup_accepted,shutdown_accepted,metadata_pinned;struct ap_reply last;};
-static int ap_done(struct ap_reply r){return r.status==0&&r.value==0;}
+/* The SCM PAS helpers return res.result[0] as a 32-bit int. */
+static int ap_done(struct ap_reply r){return r.status==0&&(uint32_t)r.value==0;}
 static int ap_uncertain(struct ap_reply r){return r.status>0;}
 static struct ap_reply ap_call(struct ap_io *io,struct ap_result *r,struct ap_request q){r->last=io->call(io->ctx,q);r->calls+=r->last.calls;return r->last;}
 static void ap_dtb_metadata(struct ap_io *io,uint64_t metadata,uint32_t bytes,uint64_t image,uint32_t memory,struct ap_result *r){
@@ -965,42 +971,177 @@ restore:
 
 
 // ---- AdspQmp.h ----
-// SPDX-License-Identifier: MIT
-// Caller serializes AOP mailbox access. Only fixed ADSP load_state messages.
+/* SPDX-License-Identifier: MIT */
 #ifndef ACE6_ADSP_QMP_H
 #define ACE6_ADSP_QMP_H
-struct aq_state {unsigned code,link_owned,channel_owned,on_sent,off_sent,pending,closed;uint32_t box,size;};
-static void aq_ring(struct ax_io *io){io->write(io->ctx,0x40600c,0);}
-static int aq_wait(struct ax_io *io,unsigned off,uint32_t value){for(unsigned i=0;i<10000;i++){if(ax_rd(io,0xc300000+off)==value)return 1;io->delay(io->ctx,100);}return 0;}
-static int aq_close(struct ax_io *io,struct aq_state *r){
- if(r->pending||(r->box&&ax_rd(io,0xc300000+r->box)))return 0;
- if(r->channel_owned){io->write(io->ctx,0xc30002c,0xffff0000);aq_ring(io);if(!aq_wait(io,0x30,0xffff0000))return 0;}
- if(r->link_owned){io->write(io->ctx,0xc300024,0xffff0000);aq_ring(io);if(!aq_wait(io,0x28,0xffff0000))return 0;}
- r->closed=1;return 1;
+
+#include <stdint.h>
+#include <string.h>
+
+enum {
+ AQ_BASE = 0xc300000, AQ_BYTES = 0x400, AQ_HEADER = 0x3c, AQ_IPCC_SEND = 0x40600c,
+ AQ_REMOTE_LINK = 0x0c, AQ_REMOTE_LINK_ACK = 0x10,
+ AQ_REMOTE_CHANNEL = 0x14, AQ_REMOTE_CHANNEL_ACK = 0x18,
+ AQ_REMOTE_SIZE = 0x1c, AQ_REMOTE_BOX = 0x20,
+ AQ_LOCAL_LINK = 0x24, AQ_LOCAL_LINK_ACK = 0x28,
+ AQ_LOCAL_CHANNEL = 0x2c, AQ_LOCAL_CHANNEL_ACK = 0x30,
+ AQ_LOCAL_SIZE = 0x34, AQ_LOCAL_BOX = 0x38,
+ AQ_UP = 0xffff, AQ_DOWN = 0xffff0000u,
+ AQ_ADSP_FRAME = 0x64, /* OnePlus qcom_aoss.c: QMP_MSG_LEN */
+};
+
+struct aq_io {
+ void *ctx;
+ uint32_t (*read)(void *, uint64_t);
+ void (*write)(void *, uint64_t, uint32_t);
+ void (*delay)(void *, unsigned);
+};
+
+struct aq_state {
+ unsigned code, link_owned, channel_owned, on_sent, off_sent, pending, closed;
+ unsigned pending_load;
+ uint32_t box, size, frame_bytes;
+};
+
+static inline uint32_t aq_read(const struct aq_io *io, uint32_t offset)
+{
+ return io->read(io->ctx, AQ_BASE + offset);
 }
-static int aq_open(struct ax_io *io,struct aq_state *r){
- memset(r,0,sizeof(*r));r->code=1;
- if(ax_rd(io,0xc300000)!=0x4d41494c||ax_rd(io,0xc300004)!=1)return 0;
- r->box=ax_rd(io,0xc300038);r->size=ax_rd(io,0xc300034);
- if(r->box<0x3c||(r->box&3)||r->box>=0x400||r->size<68||r->size>0x400-r->box)return 0;
- uint32_t peer=ax_rd(io,0xc300020),peer_size=ax_rd(io,0xc30001c);
- if(peer_size&&(peer<0x3c||peer>=0x400||peer_size>0x400-peer||((uint64_t)peer<r->box+r->size&&(uint64_t)r->box<peer+peer_size)))return 0;
- r->code=2;if(ax_rd(io,0xc300000+r->box))return 0;
- uint32_t remote=ax_rd(io,0xc30000c);if(remote!=0xffff)return 0;
- if(ax_rd(io,0xc300024)!=0xffff){r->link_owned=1;io->write(io->ctx,0xc300010,remote);io->write(io->ctx,0xc300024,0xffff);aq_ring(io);}
- if(!aq_wait(io,0x28,0xffff))return 0;
- if(ax_rd(io,0xc30002c)!=0xffff){r->channel_owned=1;io->write(io->ctx,0xc30002c,0xffff);aq_ring(io);}
- if(!aq_wait(io,0x14,0xffff))return 0;
- io->write(io->ctx,0xc300018,0xffff);aq_ring(io);
- if(!aq_wait(io,0x30,0xffff))return 0;r->code=0;return 1;
+
+static inline void aq_write(const struct aq_io *io, uint32_t offset, uint32_t value)
+{
+ io->write(io->ctx, AQ_BASE + offset, value);
 }
-static int aq_send(struct ax_io *io,struct aq_state *r,unsigned on){
- if(r->code||r->pending||on>1||r->box<0x3c||r->box>0x400-68)return 0;
- if(ax_rd(io,0xc300000+r->box))return 0;
- uint8_t text[64]={0};const char *s=on?"{class: image, res: load_state, name: adsp, val: on}":"{class: image, res: load_state, name: adsp, val: off}";memcpy(text,s,strlen(s));
- for(unsigned i=0;i<16;i++)io->write(io->ctx,0xc300000+r->box+4+4*i,af_u32(text+4*i));
- r->pending=1;io->write(io->ctx,0xc300000+r->box,64);(void)ax_rd(io,0xc300000+r->box);aq_ring(io);
- if(!aq_wait(io,r->box,0)){r->code=3;return 0;}r->pending=0;if(on)r->on_sent=1;else r->off_sent=1;return 1;
+
+static inline void aq_ring(const struct aq_io *io)
+{
+ io->write(io->ctx, AQ_IPCC_SEND, 0);
+}
+
+static inline int aq_wait(const struct aq_io *io, uint32_t offset, uint32_t value)
+{
+ /* qcom_aoss uses a one-second ACK deadline. */
+ for (unsigned i = 0; ; i++) {
+  if (aq_read(io, offset) == value) return 1;
+  if (i == 10000) return 0;
+  io->delay(io->ctx, 100);
+ }
+}
+
+/* AOP owns a posted frame until it clears the length, including after a timeout. */
+static inline int aq_reap(const struct aq_io *io, struct aq_state *state)
+{
+ if (!state->pending) return 1;
+ if (aq_read(io, state->box)) return 0;
+ if (state->pending_load == 1) state->on_sent = 1;
+ if (state->pending_load == 2) state->off_sent = 1;
+ state->pending_load = state->pending = 0;
+ if (state->code == 3) state->code = 0;
+ return 1;
+}
+
+static inline int aq_close(const struct aq_io *io, struct aq_state *state)
+{
+ if (state->pending || ((state->channel_owned || state->link_owned) && aq_read(io, state->box))) return 0;
+ if (state->channel_owned) {
+  aq_write(io, AQ_LOCAL_CHANNEL, AQ_DOWN);
+  aq_ring(io);
+  if (!aq_wait(io, AQ_LOCAL_CHANNEL_ACK, AQ_DOWN)) return 0;
+  state->channel_owned = 0;
+ }
+ if (state->link_owned) {
+  aq_write(io, AQ_LOCAL_LINK, AQ_DOWN);
+  aq_ring(io);
+  if (!aq_wait(io, AQ_LOCAL_LINK_ACK, AQ_DOWN)) return 0;
+  state->link_owned = 0;
+ }
+ state->closed = 1;
+ return 1;
+}
+
+/* Caller holds the shared mailbox lock through each transaction. */
+static inline int aq_open(const struct aq_io *io, struct aq_state *state, unsigned frame_bytes)
+{
+ memset(state, 0, sizeof(*state));
+ state->code = 1;
+ if (aq_read(io, 0) != 0x4d41494c || aq_read(io, 4) != 1 ||
+     !frame_bytes || (frame_bytes & 3) || frame_bytes > AQ_BYTES - AQ_HEADER - 4) return 0;
+ uint32_t box = aq_read(io, AQ_LOCAL_BOX), size = aq_read(io, AQ_LOCAL_SIZE);
+ if (box < AQ_HEADER || (box & 3) || box >= AQ_BYTES ||
+     size < frame_bytes + 4 || size > AQ_BYTES - box) return 0;
+ uint32_t peer = aq_read(io, AQ_REMOTE_BOX), peer_size = aq_read(io, AQ_REMOTE_SIZE);
+ if (peer_size && (peer < AQ_HEADER || (peer & 3) || peer >= AQ_BYTES ||
+     peer_size > AQ_BYTES - peer || (peer < box + size && box < peer + peer_size))) return 0;
+ state->box = box;
+ state->size = size;
+ state->frame_bytes = frame_bytes;
+ state->code = 2;
+ if (aq_read(io, box) || aq_read(io, AQ_REMOTE_LINK) != AQ_UP) return 0;
+ uint32_t link = aq_read(io, AQ_LOCAL_LINK), channel = aq_read(io, AQ_LOCAL_CHANNEL);
+ if ((link != 0 && link != AQ_UP && link != AQ_DOWN) ||
+     (channel != 0 && channel != AQ_UP && channel != AQ_DOWN)) return 0;
+ if (link != AQ_UP) {
+  state->link_owned = 1;
+  aq_write(io, AQ_REMOTE_LINK_ACK, AQ_UP);
+  aq_write(io, AQ_LOCAL_LINK, AQ_UP);
+  aq_ring(io);
+ } else if (aq_read(io, AQ_REMOTE_LINK_ACK) != AQ_UP) {
+  aq_write(io, AQ_REMOTE_LINK_ACK, AQ_UP);
+  aq_ring(io);
+ }
+ if (!aq_wait(io, AQ_LOCAL_LINK_ACK, AQ_UP)) return 0;
+ if (channel != AQ_UP) {
+  state->channel_owned = 1;
+  aq_write(io, AQ_LOCAL_CHANNEL, AQ_UP);
+  aq_ring(io);
+ }
+ if (!aq_wait(io, AQ_REMOTE_CHANNEL, AQ_UP)) return 0;
+ if (state->channel_owned || aq_read(io, AQ_REMOTE_CHANNEL_ACK) != AQ_UP) {
+  aq_write(io, AQ_REMOTE_CHANNEL_ACK, AQ_UP);
+  aq_ring(io);
+ }
+ if (!aq_wait(io, AQ_LOCAL_CHANNEL_ACK, AQ_UP)) return 0;
+ state->code = 0;
+ return 1;
+}
+
+static inline int aq_send_message(const struct aq_io *io, struct aq_state *state,
+                                  const char *message, unsigned load)
+{
+ if (state->code || state->closed || state->pending || !state->frame_bytes ||
+     aq_read(io, state->box) || aq_read(io, AQ_REMOTE_LINK) != AQ_UP || aq_read(io, AQ_LOCAL_LINK) != AQ_UP ||
+     aq_read(io, AQ_REMOTE_CHANNEL) != AQ_UP || aq_read(io, AQ_LOCAL_CHANNEL) != AQ_UP ||
+     aq_read(io, AQ_LOCAL_LINK_ACK) != AQ_UP ||
+     aq_read(io, AQ_LOCAL_CHANNEL_ACK) != AQ_UP) return 0;
+ size_t len = strlen(message);
+ if (len >= state->frame_bytes) return 0;
+ for (unsigned offset = 0; offset < state->frame_bytes; offset += 4) {
+  uint32_t word = 0;
+  for (unsigned i = 0; i < 4 && offset + i < len; i++)
+   word |= (uint32_t)(uint8_t)message[offset + i] << (8 * i);
+  aq_write(io, state->box + 4 + offset, word);
+ }
+ state->pending_load = load;
+ state->pending = 1;
+ aq_write(io, state->box, state->frame_bytes);
+ (void)aq_read(io, state->box); /* Drain posted writes before ringing IPCC. */
+ aq_ring(io);
+ if (aq_wait(io, state->box, 0) && aq_reap(io, state)) return 1;
+ state->code = 3;
+ return 0;
+}
+
+static inline int aq_send_frame(const struct aq_io *io, struct aq_state *state, const char *message)
+{
+ return aq_send_message(io, state, message, 0);
+}
+
+static inline int aq_send(const struct aq_io *io, struct aq_state *state, unsigned on)
+{
+ if (on > 1) return 0;
+ return aq_send_message(io, state, on ?
+     "{class: image, res: load_state, name: adsp, val: on}" :
+     "{class: image, res: load_state, name: adsp, val: off}", on ? 1 : 2);
 }
 #endif
 
@@ -5605,6 +5746,7 @@ enum { Command,Download,Upload };
 STATIC UINTN Phase;
 static UINT64 xu_uptime_ms(void);
 static void xu_log_line(const char *text);
+/* ACE6_DIAGNOSTICS_DECL_BEGIN */
 static int xu_touch_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes);
 static int xu_battery_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes);
 static int xu_thermal_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes);
@@ -5618,6 +5760,7 @@ static int xu_adsp_main_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes);
 static int xu_gpu_clock_getvar(const CHAR8 *name,CHAR8 *out,UINTN bytes);
 #endif
 /* ACE6_CLOCK_QUERY_DECL_END */
+/* ACE6_DIAGNOSTICS_DECL_END */
 STATIC VOID Log(CONST CHAR8 *Format,...){CHAR8 buffer[256];va_list ap;va_start(ap,Format);vsnprintf(buffer,sizeof(buffer),Format,ap);va_end(ap);xu_log_line(buffer);}
 STATIC EFI_STATUS Send(CONST VOID *Data,UINTN Bytes) {
   if(TxPending||Bytes>CHUNK)return EFI_NOT_READY;
@@ -5695,6 +5838,7 @@ STATIC VOID CommandPacket(UINTN Bytes) {
     else if(AsciiStrCmp(Name,"uptime-ms")==0){AsciiSPrint(Text,sizeof(Text),"%llx",(unsigned long long)xu_uptime_ms());Reply("OKAY",Text);}
     else if(AsciiStrCmp(Name,"xnu-rx-bytes")==0){AsciiSPrint(Text,sizeof(Text),"%llx",(unsigned long long)RuntimeDataRxBytes);Reply("OKAY",Text);}
     else if(AsciiStrCmp(Name,"xnu-tx-bytes")==0){AsciiSPrint(Text,sizeof(Text),"%llx",(unsigned long long)RuntimeDataTxBytes);Reply("OKAY",Text);}
+/* ACE6_DIAGNOSTICS_ROUTE_BEGIN */
     else if(AsciiStrCmp(Name,"touch-stats")==0||AsciiStrCmp(Name,"touch-faults")==0||AsciiStrCmp(Name,"touch-wire")==0){if(xu_touch_getvar(Name,Text,sizeof(Text)))Reply("OKAY",Text);else Reply("FAIL","touch busy");}
     else if(AsciiStrCmp(Name,"battery-state")==0||AsciiStrCmp(Name,"battery-raw")==0||AsciiStrCmp(Name,"battery-gpio")==0||AsciiStrCmp(Name,"battery-source")==0){if(xu_battery_getvar(Name,Text,sizeof(Text)))Reply("OKAY",Text);else Reply("FAIL","battery unavailable");}
     else if(AsciiStrCmp(Name,"thermal-state")==0||AsciiStrCmp(Name,"thermal-top")==0||AsciiStrCmp(Name,"thermal-b0")==0||AsciiStrCmp(Name,"thermal-b1")==0||AsciiStrCmp(Name,"thermal-b2")==0||AsciiStrCmp(Name,"thermal-b3")==0){if(xu_thermal_getvar(Name,Text,sizeof(Text)))Reply("OKAY",Text);else Reply("FAIL","thermal unavailable");}
@@ -5708,6 +5852,7 @@ STATIC VOID CommandPacket(UINTN Bytes) {
     else if(AsciiStrCmp(Name,"gpu-gcc-state")==0||AsciiStrCmp(Name,"gpu-gcc-vote")==0||AsciiStrCmp(Name,"gpu-gcc-stats")==0||AsciiStrCmp(Name,"gpu-gcc-lock")==0||AsciiStrCmp(Name,"gpu-gmu-state")==0||AsciiStrCmp(Name,"gpu-gmu-fw")==0||AsciiStrCmp(Name,"gpu-gmu-stop")==0||AsciiStrCmp(Name,"gpu-gmu-rsc")==0||AsciiStrCmp(Name,"gpu-gmu-io")==0||AsciiStrCmp(Name,"gpu-context")==0||AsciiStrCmp(Name,"gpu-context-io")==0||AsciiStrCmp(Name,"gpu-stream")==0||AsciiStrCmp(Name,"gpu-stage")==0||AsciiStrCmp(Name,"gpu-leases")==0||AsciiStrCmp(Name,"gpu-gmu-meta")==0||AsciiStrCmp(Name,"gpu-gmu-lease")==0||AsciiStrCmp(Name,"gpu-rscc-req")==0||AsciiStrCmp(Name,"gpu-rscc-after")==0||AsciiStrCmp(Name,"gpu-platform0")==0||AsciiStrCmp(Name,"gpu-platform1")==0||AsciiStrCmp(Name,"gpu-platform2")==0||AsciiStrCmp(Name,"gpu-platform3")==0||AsciiStrCmp(Name,"gpu-platform-meta")==0||AsciiStrCmp(Name,"gpu-hfi-state")==0||AsciiStrCmp(Name,"gpu-hfi-failure")==0||AsciiStrCmp(Name,"gpu-hfi-detail")==0||AsciiStrCmp(Name,"gpu-hfi-status0")==0||AsciiStrCmp(Name,"gpu-hfi-status1")==0||AsciiStrCmp(Name,"gpu-hfi-status2")==0||AsciiStrCmp(Name,"gpu-hfi-lease")==0||AsciiStrCmp(Name,"gpu-rscc-cycle")==0||AsciiStrCmp(Name,"gpu-rscc-wake")==0||AsciiStrCmp(Name,"gpu-rscc-sleep")==0||AsciiStrCmp(Name,"gpu-rscc-cycle-io")==0||AsciiStrCmp(Name,"gpu-hfi-vote")==0||AsciiStrCmp(Name,"gpu-hfi-vote-data")==0||AsciiStrCmp(Name,"gpu-gx-state")==0||AsciiStrCmp(Name,"gpu-gx-oob")==0||AsciiStrCmp(Name,"gpu-gx-power")==0||AsciiStrCmp(Name,"gpu-gx-lease")==0||AsciiStrCmp(Name,"gpu-gx-io")==0||AsciiStrCmp(Name,"gpu-gx-time")==0||AsciiStrCmp(Name,"gpu-zmap-state")==0||AsciiStrCmp(Name,"gpu-zmap-result")==0||AsciiStrCmp(Name,"gpu-zmap-va")==0||AsciiStrCmp(Name,"gpu-zmap-before-lo")==0||AsciiStrCmp(Name,"gpu-zmap-before-hi")==0||AsciiStrCmp(Name,"gpu-zmap-after-lo")==0||AsciiStrCmp(Name,"gpu-zmap-after-hi")==0||AsciiStrCmp(Name,"gpu-zmap-cpu")==0||AsciiStrCmp(Name,"gpu-zwin-state")==0||AsciiStrCmp(Name,"gpu-zwin-life")==0||AsciiStrCmp(Name,"gpu-zwin-va")==0||AsciiStrCmp(Name,"gpu-zwin-live-lo")==0||AsciiStrCmp(Name,"gpu-zwin-live-hi")==0||AsciiStrCmp(Name,"gpu-zwin-before-lo")==0||AsciiStrCmp(Name,"gpu-zwin-after-lo")==0||AsciiStrCmp(Name,"gpu-zap-state")==0||AsciiStrCmp(Name,"gpu-zap-gate")==0||AsciiStrCmp(Name,"gpu-zap-region")==0||AsciiStrCmp(Name,"gpu-zap-meta")==0||AsciiStrCmp(Name,"gpu-zap-stats")==0||AsciiStrCmp(Name,"gpu-zap-fids")==0||AsciiStrCmp(Name,"gpu-zap-status")==0||AsciiStrCmp(Name,"gpu-zap-x0-lo")==0||AsciiStrCmp(Name,"gpu-zap-x0-hi")==0||AsciiStrCmp(Name,"gpu-zap-x1-lo")==0||AsciiStrCmp(Name,"gpu-zap-x1-hi")==0||AsciiStrCmp(Name,"gpu-zap-calls")==0||AsciiStrCmp(Name,"gpu-cpmem-state")==0||AsciiStrCmp(Name,"gpu-cpmem-life")==0||AsciiStrCmp(Name,"gpu-cpmem-size")==0||AsciiStrCmp(Name,"gpu-cpmem-phys")==0||AsciiStrCmp(Name,"gpu-cpinit-state")==0||AsciiStrCmp(Name,"gpu-cpinit-seq")==0||AsciiStrCmp(Name,"gpu-cpinit-io")==0||AsciiStrCmp(Name,"gpu-cpinit-stop")==0||AsciiStrCmp(Name,"gpu-cpinit-error")==0||AsciiStrCmp(Name,"gpu-cpinit-value")==0||AsciiStrCmp(Name,"gpu-cpinit-map")==0||AsciiStrCmp(Name,"gpu-cpinit-oob")==0||AsciiStrCmp(Name,"gpu-cpsetup-state")==0||AsciiStrCmp(Name,"gpu-cpsetup-result")==0||AsciiStrCmp(Name,"gpu-cpexec-state")==0||AsciiStrCmp(Name,"gpu-cpexec-result")==0||AsciiStrCmp(Name,"gpu-cpexec-pointers")==0||AsciiStrCmp(Name,"gpu-cpexec-status")==0||AsciiStrCmp(Name,"gpu-cpexec-health")==0||AsciiStrCmp(Name,"gpu-cpexec-gmu")==0||AsciiStrCmp(Name,"gpu-cpexec-sticky")==0||AsciiStrCmp(Name,"gpu-cpexec-memory")==0||AsciiStrCmp(Name,"gpu-cpsecure-state")==0||AsciiStrCmp(Name,"gpu-cpsecure-result")==0||AsciiStrCmp(Name,"gpu-cpsecure-pointers")==0||AsciiStrCmp(Name,"gpu-cpsecure-status")==0||AsciiStrCmp(Name,"gpu-cpsecure-zap")==0||AsciiStrCmp(Name,"gpu-cpsecure-memory")==0||AsciiStrCmp(Name,"gpu-zap-resident")==0||AsciiStrCmp(Name,"gpu-cppost-state")==0||AsciiStrCmp(Name,"gpu-cppost-mmio")==0||AsciiStrCmp(Name,"gpu-cppost-image")==0||AsciiStrCmp(Name,"gpu-cppost-memory")==0||AsciiStrCmp(Name,"gpu-cppost-retire")==0||AsciiStrCmp(Name,"gpu-mw-state")==0||AsciiStrCmp(Name,"gpu-mw-result")==0||AsciiStrCmp(Name,"gpu-mw-pointers")==0||AsciiStrCmp(Name,"gpu-mw-health")==0||AsciiStrCmp(Name,"gpu-mw-native")==0||AsciiStrCmp(Name,"gpu-mw-memory")==0||AsciiStrCmp(Name,"gpu-mw-life")==0||AsciiStrCmp(Name,"gpu-mw-status")==0||AsciiStrCmp(Name,"gpu-coh-0")==0||AsciiStrCmp(Name,"gpu-coh-1")==0||AsciiStrCmp(Name,"gpu-coh-2")==0||AsciiStrCmp(Name,"gpu-coh-3")==0||AsciiStrCmp(Name,"gpu-coh-4")==0||AsciiStrCmp(Name,"gpu-coh-5")==0||AsciiStrCmp(Name,"gpu-coh-6")==0||AsciiStrCmp(Name,"gpu-coh-7")==0||AsciiStrCmp(Name,"gpu-coh-8")==0||AsciiStrCmp(Name,"gpu-coh-9")==0||AsciiStrCmp(Name,"gpu-coh-10")==0||AsciiStrCmp(Name,"gpu-coh-11")==0||AsciiStrCmp(Name,"gpu-coh-12")==0||AsciiStrCmp(Name,"gpu-coh-13")==0||AsciiStrCmp(Name,"gpu-coh-14")==0||AsciiStrCmp(Name,"gpu-coh-15")==0||AsciiStrCmp(Name,"gpu-coh-16")==0||AsciiStrCmp(Name,"gpu-coh-17")==0||AsciiStrCmp(Name,"gpu-coh-18")==0||AsciiStrCmp(Name,"gpu-coh-19")==0||AsciiStrCmp(Name,"gpu-coh-20")==0||AsciiStrCmp(Name,"gpu-coh-21")==0||AsciiStrCmp(Name,"gpu-coh-22")==0||AsciiStrCmp(Name,"gpu-coh-23")==0||AsciiStrCmp(Name,"gpu-coh-24")==0||AsciiStrCmp(Name,"gpu-coh-25")==0||AsciiStrCmp(Name,"gpu-coh-26")==0||AsciiStrCmp(Name,"gpu-coh-27")==0||AsciiStrCmp(Name,"gpu-coh-28")==0||AsciiStrCmp(Name,"gpu-coh-29")==0||AsciiStrCmp(Name,"gpu-coh-30")==0||AsciiStrCmp(Name,"gpu-coh-31")==0||AsciiStrCmp(Name,"gpu-coh-32")==0||AsciiStrCmp(Name,"gpu-coh-33")==0||AsciiStrCmp(Name,"gpu-coh-34")==0||AsciiStrCmp(Name,"gpu-coh-35")==0||AsciiStrCmp(Name,"gpu-coh-36")==0||AsciiStrCmp(Name,"gpu-coh-37")==0||AsciiStrCmp(Name,"gpu-coh-38")==0||AsciiStrCmp(Name,"gpu-coh-39")==0||AsciiStrCmp(Name,"gpu-coh-40")==0||AsciiStrCmp(Name,"gpu-coh-41")==0||AsciiStrCmp(Name,"gpu-coh-42")==0||AsciiStrCmp(Name,"gpu-coh-43")==0||AsciiStrCmp(Name,"gpu-coh-44")==0||AsciiStrCmp(Name,"gpu-coh-45")==0||AsciiStrCmp(Name,"gpu-coh-46")==0||AsciiStrCmp(Name,"gpu-coh-47")==0){if(xu_gpu_clock_getvar(Name,Text,sizeof(Text)))Reply("OKAY",Text);else Reply("FAIL","GPU clock busy");}
 #endif
 /* ACE6_CLOCK_QUERY_ROUTE_END */
+/* ACE6_DIAGNOSTICS_ROUTE_END */
     else if(AsciiStrCmp(Name,"version")==0)Reply("OKAY","0.4");
     else if(AsciiStrCmp(Name,"product")==0)Reply("OKAY","ace6-xnu-usb");
     else if(AsciiStrCmp(Name,"serialno")==0)Reply("OKAY","ACE6XNU01");
@@ -6097,12 +6242,15 @@ static int xu_adsp_fw_getvar(CHAR8 *out,UINTN bytes){
 
 // SPDX-License-Identifier: MIT
 // Shared PAS 0x24 transport. DTB AUTH is gated by a verified V58 destination.
+#ifdef ACE6_DIRECT_SCM
+#include <sys/annibale_scm.h>
+#endif
 static struct ai_plan am_main,am_dtb;static struct ap_result am_result;
 static vm_offset_t am_mapping;static unsigned am_enabled,am_zeroed,am_revalidated;
 static unsigned am_auth_profile,am_auth_authorized,am_main_profile,am_main_authorized;
 static uint32_t am_main_unsafe;
 static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_request q){
- (void)ctx;struct ap_reply r={0};uint64_t session=0;
+ (void)ctx;struct ap_reply r={0};
  if(!((q.function==0x42000601&&q.arginfo==1&&(q.first==0x02000201||q.first==0x02000202||q.first==0x02000206||(am_auth_profile&&q.first==0x02000205)))||
       (q.function==0x42000207&&q.arginfo==1&&(q.first==0x24||(am_main_profile&&q.first==1)))||
       (q.function==0x42000201&&q.arginfo==0x82&&q.first==0x24&&q.second==AP_METADATA_BASE&&!q.third)||
@@ -6114,6 +6262,13 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
       (am_main_profile&&q.function==0x42000206&&q.arginfo==1&&q.first==1&&!q.second&&!q.third)||
       (am_main_authorized&&q.function==0x42000205&&q.arginfo==1&&q.first==1&&!q.second&&!q.third))){r.status=-1;return r;}
  if(q.function==0x42000205&&q.first==1)__atomic_store_n(&am_main_unsafe,1,__ATOMIC_RELEASE);
+#ifdef ACE6_DIRECT_SCM
+ const uint64_t args[] = {q.first, q.second, q.third, 0};
+ Sm8750SmcResult reply;
+ int32_t status = annibale_scm_call(q.function, q.arginfo, args, &reply);
+ r = (struct ap_reply){status, reply.x1, reply.x2, reply.x3, reply.calls};
+#else
+ uint64_t session=0;
  for(unsigned i=0;i<64;i++){
   register uint64_t x0 __asm__("x0")=i?1:q.function;
   register uint64_t x1 __asm__("x1")=q.arginfo,x2 __asm__("x2")=q.first,x3 __asm__("x3")=q.second,x4 __asm__("x4")=q.third;
@@ -6121,6 +6276,7 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
   __asm__ volatile("dsb sy\n\tsmc #0\n\tdsb sy": "+r"(x0),"+r"(x1),"+r"(x2),"+r"(x3),"+r"(x4),"+r"(x5),"+r"(x6),"+r"(x7)::"x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","memory");
   session=x6;r=(struct ap_reply){(int64_t)x0,x1,x2,x3,i+1};if(x0!=1)break;
  }
+#endif
  hakios_tl("ace6-adsp-meta: SMC fn=%x info=%x arg=%llx/%llx/%llx status=%lld value=%llx context=%llx flags=%llx calls=%u\n",q.function,q.arginfo,(unsigned long long)q.first,(unsigned long long)q.second,(unsigned long long)q.third,(long long)r.status,(unsigned long long)r.value,(unsigned long long)r.context,(unsigned long long)r.flags,r.calls);
  if(q.function==0x42000206&&q.first==1&&ap_done(r))__atomic_store_n(&am_main_unsafe,0,__ATOMIC_RELEASE);
  return r;
@@ -6164,7 +6320,7 @@ static void ad_write(void *ctx,uint64_t a,uint32_t value){
  (void)ctx;int allowed=0;if(!xu_io_allowed()){ad_bad++;return;}
  if(a==0x40600c&&value==0)allowed=1;
  if((a==0xc300010||a==0xc300018||a==0xc300024||a==0xc30002c)&&(value==0xffff||value==0xffff0000))allowed=1;
- if(ad_qmp.box>=0x3c&&ad_qmp.box<=0x400-68&&a>=0xc300000+ad_qmp.box&&a<=0xc300000+ad_qmp.box+64&&!(a&3))allowed=1;
+ if(ad_qmp.frame_bytes==AQ_ADSP_FRAME&&ad_qmp.box>=AQ_HEADER&&ad_qmp.box<=AQ_BYTES-4-AQ_ADSP_FRAME&&a>=AQ_BASE+ad_qmp.box&&a<=AQ_BASE+ad_qmp.box+AQ_ADSP_FRAME&&!(a&3))allowed=1;
  if(a==0x16520d00||a==0x16520d08)allowed=1;
  static const unsigned off[]={0x20,0x24,0x2c,0x34,0x38,0x3c,0x4c,0x50,0x54,0x64,0x68,0x6c};
  if(ad_power.tcs<3)for(unsigned i=0;i<12;i++)if(a==0x16520d00+0x2a0*ad_power.tcs+off[i])allowed=1;
@@ -6173,13 +6329,16 @@ static void ad_write(void *ctx,uint64_t a,uint32_t value){
  ad_bad++;
 }
 static void ad_delay(void *ctx,unsigned us){(void)ctx;if(us>1000){ad_bad++;return;}delay_for_interval(us,NSEC_PER_USEC);}
-static struct ax_io ad_bus={NULL,ad_read,ad_write,ad_delay};
+static const struct aq_io ad_mailbox={NULL,ad_read,ad_write,ad_delay};
 static int ad_prepare(void *ctx){
- (void)ctx;lck_mtx_lock(&hakios_rsc_lock);ax_vote(&ad_bus,&ad_power);lck_mtx_unlock(&hakios_rsc_lock);
+ (void)ctx;
+ struct ax_io power_bus={NULL,ad_read,ad_write,ad_delay};
+ lck_mtx_lock(&hakios_rsc_lock);ax_vote(&power_bus,&ad_power);lck_mtx_unlock(&hakios_rsc_lock);
  hakios_tl("ace6-adsp-power: code=%u version=%x config=%x tcs=%u triggered=%u restored=%u status=%x/%x/%x votes=%x:%u/%x:%u/%x:%u\n",ad_power.code,ad_power.version,ad_power.config,ad_power.tcs,ad_power.triggered,ad_power.restored,ad_power.status[0],ad_power.status[1],ad_power.status[2],ad_power.address[0],ad_power.position[0],ad_power.address[1],ad_power.position[1],ad_power.address[2],ad_power.position[2]);
  if(ad_power.code||!ad_power.restored||ad_bad)return 0;
  lck_mtx_lock(&hakios_aop_mailbox_lock);ad_aop_locked=1;
- int open=aq_open(&ad_bus,&ad_qmp),on=open&&aq_send(&ad_bus,&ad_qmp,1);
+ int open=aq_open(&ad_mailbox,&ad_qmp,AQ_ADSP_FRAME);
+ int on=open&&aq_send(&ad_mailbox,&ad_qmp,1);
  hakios_tl("ace6-adsp-qmp: open=%u on=%u code=%u box=%x size=%x link_owned=%u channel_owned=%u pending=%u\n",open,on,ad_qmp.code,ad_qmp.box,ad_qmp.size,ad_qmp.link_owned,ad_qmp.channel_owned,ad_qmp.pending);
  return on&&!ad_bad;
 }
@@ -6199,7 +6358,15 @@ static int ad_load(void *ctx){
 }
 static int ad_finish(void *ctx){
  (void)ctx;int ok=1;
- if(ad_aop_locked){if(ad_qmp.on_sent&&!ad_qmp.off_sent)ok=aq_send(&ad_bus,&ad_qmp,0);if(!aq_close(&ad_bus,&ad_qmp))ok=0;lck_mtx_unlock(&hakios_aop_mailbox_lock);ad_aop_locked=0;}
+ if(ad_aop_locked){
+  ok=aq_reap(&ad_mailbox,&ad_qmp);
+  if(ok&&ad_qmp.on_sent&&!ad_qmp.off_sent){
+   ok=aq_send(&ad_mailbox,&ad_qmp,0);
+   if(!ok&&ad_qmp.pending)ok=aq_reap(&ad_mailbox,&ad_qmp);
+  }
+  if(!aq_close(&ad_mailbox,&ad_qmp))ok=0;
+  lck_mtx_unlock(&hakios_aop_mailbox_lock);ad_aop_locked=0;
+ }
  if(ad_state.shutdown||ad_state.phase<4){volatile uint8_t *p=(void *)am_mapping;for(unsigned i=0;i<AP_METADATA_BYTES;i++)p[i]=0;__asm__ volatile("dsb sy":::"memory");ad_metadata_zeroed=1;for(unsigned i=0;i<AP_METADATA_BYTES;i++)if(p[i])ad_metadata_zeroed=0;}
  return ok&&ad_metadata_zeroed&&!ad_bad;
 }
