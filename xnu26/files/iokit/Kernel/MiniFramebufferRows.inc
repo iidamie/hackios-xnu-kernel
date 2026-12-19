@@ -111,13 +111,13 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 					out[px0 + x] = l10r_to_bgra(srcRow[x]);
 				}
 			} else {
-				memcpy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
+				direct_panel_copy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, sw);
 			}
 			if (fSingleLayer) {
 				fb_island_row(&fIsland, y, out, false);
 			}
 			if (out != to) {
-				memcpy(to + px0, out + px0, (size_t) sw * 4);
+				direct_panel_copy(to + px0, out + px0, sw);
 			}
 			continue;
 		}
@@ -184,7 +184,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			fb_island_row(&fIsland, y, out, false);
 		}
 		if (out != to) {
-			memcpy(to + cx0, out + cx0, (size_t) (cx1 - cx0) * 4);
+			direct_panel_copy(to + cx0, out + cx0, cx1 - cx0);
 		}
 	}
 }
@@ -680,7 +680,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
 	px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
 	py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
-	if (px1 <= px0 || py1 <= py0) {
+	if (px1 <= px0 || py1 <= py0 || px1 <= 0 || py1 <= 0 ||
+	    px0 >= (int32_t)fPanelWidth || py0 >= (int32_t)fPanelHeight) {
 		return;
 	}
 	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {

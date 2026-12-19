@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "DirectPanelClear.inc"
 
 #ifndef FOURCC
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -115,10 +116,12 @@ static bool
 fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
     const struct fb_yuv420_plane_view * v,
     int32_t sx, int32_t sy, int32_t sw, int32_t sh,
-    int32_t px0, int32_t py0, int32_t px1, int32_t py1)
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1,
+    const uint8_t *overlay = nullptr, uint32_t overlayStride = 0)
 {
 	if (dstBase == NULL || v == NULL || v->yBase == NULL || v->uvBase == NULL ||
-	    dstW == 0 || dstH == 0 || dstRowBytes < dstW * 4u ||
+	    dstW == 0 || dstH == 0 || dstRowBytes / 4 < dstW ||
+	    (overlay && overlayStride / 4 < dstW) ||
 	    v->yW == 0 || v->yH == 0 || v->uvW == 0 || v->uvH == 0 ||
 	    v->yBPR < v->yW || v->uvBPR < v->uvW * 2u) {
 		return false;
@@ -137,7 +140,7 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 	if ((uint64_t) (uint32_t) sy + (uint64_t) (uint32_t) sh > v->yH) {
 		sh = (int32_t) (v->yH - (uint32_t) sy);
 	}
-	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0) {
+	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0 || px1 <= 0 || py1 <= 0) {
 		return false;
 	}
 
@@ -152,8 +155,19 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 	int64_t dw = (int64_t) px1 - px0;
 	int64_t dh = (int64_t) py1 - py0;
 
+	/* With a full BGRA overlay, the background outside the video is zero.
+	 * Premultiplied srcOver there is a copy. Inside, blend before the only
+	 * store to scanout: reading a write-combined panel mapping is expensive. */
+	if (overlay) {
+		for (int32_t y = 0; y < cy0; y++) {
+			direct_panel_copy((uint32_t *)(dstBase + (size_t)y * dstRowBytes), overlay + (size_t)y * overlayStride, dstW);
+		}
+		for (uint32_t y = cy1; y < dstH; y++) {
+			direct_panel_copy((uint32_t *)(dstBase + (size_t)y * dstRowBytes), overlay + (size_t)y * overlayStride, dstW);
+		}
+	}
 	for (int32_t y = cy0; y < cy1; y++) {
-		uint32_t syRow = (uint32_t) (sy + (int64_t) (y - py0) * sh / dh);
+		uint32_t syRow = (uint32_t)(sy + ((int64_t)y - py0) * sh / dh);
 		if (syRow >= v->yH) {
 			syRow = v->yH - 1u;
 		}
@@ -164,9 +178,21 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 		const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
 		const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
+		const uint32_t *ui = nullptr;
+		if (overlay) {
+			ui = (const uint32_t *)(overlay + (size_t)y * overlayStride);
+			if (cx0 > 0) direct_panel_copy(to, ui, cx0);
+			if ((uint32_t)cx1 < dstW) direct_panel_copy(to + cx1, ui + cx1, dstW - cx1);
+		}
 
 		for (int32_t x = cx0; x < cx1; x++) {
-			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
+			uint32_t foreground = ui ? ui[x] : 0;
+			if ((foreground >> 24) == 255u) {
+				to[x] = foreground;
+				continue;
+			}
+			int64_t column = (int64_t)x - px0;
+			uint32_t sxCol = (uint32_t)(sx + (sw == dw ? column : column * sw / dw));
 			if (sxCol >= v->yW) {
 				sxCol = v->yW - 1u;
 			}
@@ -177,7 +203,8 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 			uint8_t y8 = yPtr[sxCol];
 			uint8_t cb8 = uvPtr[uvCol * 2u];
 			uint8_t cr8 = uvPtr[uvCol * 2u + 1u];
-			to[x] = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
+			uint32_t video = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
+			to[x] = fbBlendPremulSrcOver(video, foreground);
 		}
 	}
 	return true;
@@ -313,12 +340,28 @@ fbValidateYuv420Surface(const MiniIOSurface * s, struct fb_yuv420_plane_view * o
 	return true;
 }
 
-void
-IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg)
+/* A full-panel, unscaled UI can be consumed directly by the YUV pass. */
+static bool
+fbPanelOverlay(const uint8_t *swap, unsigned layer, MiniIOSurface *s, uint32_t width, uint32_t height)
+{
+	if (!s || !s->kpixels || s->info.planeCount || s->info.bytesPerElement != 4 ||
+	    s->info.pixelFormat != FOURCC('B', 'G', 'R', 'A') || s->info.width < width ||
+	    s->info.height < height || s->info.bytesPerRow / 4 < width || !width || !height) {
+		return false;
+	}
+	uint64_t end = s->info.offset + (uint64_t)(height - 1) * s->info.bytesPerRow + (uint64_t)width * 4;
+	uint32_t rect[] = {0, 0, width, height};
+	return end <= s->info.allocSize && !memcmp(swap + SWAP_SOURCE(layer), rect, sizeof(rect)) &&
+	    !memcmp(swap + SWAP_DEST(layer), rect, sizeof(rect));
+}
+
+bool
+IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst,
+    bool clearBg, MiniIOSurface *overlay)
 {
 	struct fb_yuv420_plane_view view;
 	if (!fbValidateYuv420Surface(s, &view)) {
-		return;
+		return false;
 	}
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
@@ -334,24 +377,27 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 	}
 	int32_t px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
 	int32_t py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
-	int32_t px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
-	int32_t py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+	int32_t px1 = (int32_t) (((int64_t)dx + dw) * fPanelWidth / fWidth);
+	int32_t py1 = (int32_t) (((int64_t)dy + dh) * fPanelHeight / fHeight);
 
 	flip_dpu_scale_fallback();
 	fRowHashRows = 0;
-	if (clearBg && (px0 > 0 || py0 > 0 || px1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+	if (clearBg && !overlay && (px0 > 0 || py0 > 0 || px1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
 		for (uint32_t y = 0; y < fPanelHeight; y++) {
 			direct_panel_clear(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);
 		}
 		fIslandFresh = true;
 	}
-	if (fbDrawYuv420Rect(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh, px0, py0, px1, py1)) {
-		fIslandFresh = fIslandFresh || (clearBg && islandCovers(px0, py0, px1, py1));
+	if (fbDrawYuv420Rect(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh,
+	    px0, py0, px1, py1, overlay ? overlay->pixels() : nullptr, overlay ? overlay->info.bytesPerRow : 0)) {
+		fIslandFresh = fIslandFresh || overlay || (clearBg && islandCovers(px0, py0, px1, py1));
 		flip_whole();
 		fAllChangedSeq = ++fRowSeq;
 		fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
 		fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
+		return true;
 	}
+	return false;
 }
 
 void
@@ -458,8 +504,20 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3],
 				    s->planes[0].bytesPerRow, s->planes[1].bytesPerRow, fbSurfaceYCbCrMatrix(s), layers);
 			}
-			drawYuvLayer(s, src, dst, !hasUnderlay);
-			hasUnderlay = true;
+			int next = layer - 1;
+			while (next >= 0 && !surfaces[next]) next--;
+			MiniIOSurface *overlay = nullptr;
+			if (!hasUnderlay && next >= 0 && fPanelWidth == fWidth && fPanelHeight == fHeight &&
+			    fbPanelOverlay(swap, next, surfaces[next], fPanelWidth, fPanelHeight)) {
+				overlay = surfaces[next];
+			}
+			if (drawYuvLayer(s, src, dst, !hasUnderlay, overlay)) {
+				hasUnderlay = true;
+				if (overlay) {
+					layer = next;
+					if (next == 0) *recordedOut = overlay;
+				}
+			}
 		} else if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
 			if (!fGraphics) {
 				fGraphics = true;
