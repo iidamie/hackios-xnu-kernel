@@ -42,6 +42,9 @@ IOMobileFramebufferUserClient::clientClose(void)
 void
 IOMobileFramebufferUserClient::free(void)
 {
+	for (auto &layer : fLayers) {
+		MiniIOSurfaceDrop(layer.surface);
+	}
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
@@ -238,8 +241,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			IOLog("MiniIOMobileFramebuffer: unsupported swap request of %u bytes\n", args->structureInputSize);
 			return kIOReturnBadArgument;
 		}
-		fOwner->present(swap);
-		return kIOReturnSuccess;
+		return fOwner->present(swap, fLayers);
 	}
 
 	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */

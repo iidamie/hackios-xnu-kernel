@@ -407,7 +407,8 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	*layersOut = layers;
 
 	if (layers == 0) {
-		if ((set & 1) && fGraphics) {
+		uint32_t changed = set | swapWord(swap, SWAP_LAYERS_CLEARED);
+		if ((changed & ((1u << SWAP_LAYERS) - 1u)) && fGraphics) {
 			flip_dpu_scale_fallback();
 			for (uint32_t y = 0; y < fPanelHeight; y++) {
 				direct_panel_clear(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);

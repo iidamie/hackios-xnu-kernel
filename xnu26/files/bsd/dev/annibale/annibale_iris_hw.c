@@ -411,17 +411,25 @@ iris_smmu_setup_routes(uint32_t page, uint32_t pages, uint32_t streams, uint32_t
 	for (uint32_t i = 0; i < streams; i++) {
 		uint32_t smr = mmio_r32(g_iris.smmu, IRIS_SMMU_SMR(i));
 		uint32_t s2cr = mmio_r32(g_iris.smmu, IRIS_SMMU_S2CR(i));
-		if ((s2cr & (3u << 16)) == 0) {
+		if ((smr & (1u << 31)) == 0) {
+			continue;
+		}
+		uint32_t sid = smr & 0x7fffu;
+		uint32_t mask = (smr >> 16) & 0x7fffu;
+		bool non_pixel = ((sid ^ IRIS_SID_NON_PIXEL) & ~mask) == 0;
+		bool pixel = ((sid ^ IRIS_SID_PIXEL) & ~mask) == 0;
+		if (non_pixel || pixel) {
+			/* Only an exact, unique Iris route can be reused. A shared bank
+			 * is still reserved by the other stream, regardless of scan order. */
+			int *slot = non_pixel ? &smr_non_pix : &smr_pix;
+			if (mask != 0 || *slot >= 0) {
+				iris_say("ambiguous Iris SID match at SMR %u (%#x)\n", i, smr);
+				return false;
+			}
+			*slot = (int)i;
+		} else if ((s2cr & (3u << 16)) == 0) {
 			uint32_t cb_idx = s2cr & 0x7fu;
 			used_cbs[cb_idx >> 6] |= (1ULL << (cb_idx & 63u));
-		}
-		if ((smr & (1u << 31)) != 0) {
-			uint32_t sid = smr & 0x7fffu;
-			if (sid == IRIS_SID_NON_PIXEL) {
-				smr_non_pix = (int)i;
-			} else if (sid == IRIS_SID_PIXEL) {
-				smr_pix = (int)i;
-			}
 		}
 	}
 	for (uint32_t i = 0; i < streams && (smr_non_pix < 0 || smr_pix < 0); i++) {

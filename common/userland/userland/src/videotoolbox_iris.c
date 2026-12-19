@@ -20,57 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-
-#ifndef _SYS_ANNIBALE_IRIS_H_
-#define _SYS_ANNIBALE_IRIS_H_
-#define IRIS_ABI_VERSION        1u
-#define IRIS_CODEC_H264         1u
-#define IRIS_CODEC_HEVC         2u
-#define IRIS_CODEC_MASK_H264    (1u << IRIS_CODEC_H264)
-#define IRIS_CODEC_MASK_HEVC    (1u << IRIS_CODEC_HEVC)
-#define IRIS_INFO_DEV_PRESENT   0x01u
-#define IRIS_INFO_FW_PRESENT    0x02u
-#define IRIS_INFO_HW_READY      0x04u
-#define IRIS_FRAME_DECODED      0x01u
-#define IRIS_FRAME_CORRUPT      0x02u
-#define IRIS_FRAME_NEED_MORE    0x04u
-#define IRIS_FRAME_DRAIN        0x08u
-#define IRIS_FRAME_POLL         0x10u
-
-struct iris_device_info {
-	uint32_t version;
-	uint32_t flags;
-	uint32_t codecs_mask;
-	uint32_t max_width;
-	uint32_t max_height;
-	uint32_t fw_size;
-};
-
-struct iris_session_params {
-	uint32_t codec_type;
-	uint32_t width;
-	uint32_t height;
-	uint32_t session_id;
-};
-
-struct iris_decode_frame {
-	uint32_t session_id;
-	uint32_t input_len;
-	uint64_t input_user_addr;
-	uint64_t in_tag;
-	uint64_t out_tag;
-	uint64_t out_user_y;
-	uint64_t out_user_uv;
-	uint32_t out_stride;
-	uint32_t flags;
-};
-
-#define IRIS_IOC_OPEN_SESSION   _IOWR('V', 1, struct iris_session_params)
-#define IRIS_IOC_DECODE_FRAME   _IOWR('V', 2, struct iris_decode_frame)
-#define IRIS_IOC_CLOSE_SESSION  _IOW('V', 3, uint32_t)
-#define IRIS_IOC_GET_INFO       _IOR('V', 4, struct iris_device_info)
-#define IRIS_IOC_FLUSH_SESSION  _IOW('V', 5, uint32_t)
-#endif /* _SYS_ANNIBALE_IRIS_H_ */
+#include "annibale_iris.h"
 
 #ifndef IRIS_VT_HOST_TEST
 #include <CoreFoundation/CoreFoundation.h>
@@ -1026,6 +976,10 @@ iris_decoder_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocat
 	return noErr;
 }
 
+#ifdef ANNIBALE_AVC
+extern OSStatus annibale_register_avc(bool mirroring);
+#endif
+
 static void
 iris_register_once(void)
 {
@@ -1037,12 +991,20 @@ iris_register_once(void)
 	memset(&info, 0, sizeof(info));
 	int rc = iris_sys_ioctl(fd, IRIS_IOC_GET_INFO, &info);
 	(void)iris_sys_close(fd);
-	if (rc != 0 || (info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT)) !=
+	if (rc != 0 || info.version != IRIS_ABI_VERSION ||
+	    (info.flags & (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT)) !=
 	    (IRIS_INFO_DEV_PRESENT | IRIS_INFO_FW_PRESENT)) {
-		iris_plugin_log("iris_vt: VPU firmware absent (rc=%d flags=0x%x); keeping software VideoToolbox decoders\n",
-		    rc, info.flags);
+		iris_plugin_log("iris_vt: unavailable (rc=%d abi=%u flags=0x%x)\n", rc, info.version, info.flags);
 		return;
 	}
+
+#ifdef ANNIBALE_AVC
+	bool mirroring = !strcmp(getprogname(), "airplayd");
+	if (info.codecs_mask & IRIS_CODEC_MASK_H264) {
+		iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
+	}
+	if (mirroring) return;
+#endif
 
 	int32_t rating = 200;
 	CFNumberRef cf_rating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
@@ -1080,20 +1042,14 @@ register_iris_videotoolbox_decoders(void)
 #ifndef IRIS_VT_HOST_TEST
 #include "vcphevc_register.inc"
 
-#ifdef ANNIBALE_AVC
-extern OSStatus annibale_register_avc(bool mirroring);
-#endif
-
 __attribute__((constructor))
 static void
 iris_plugin_init(void)
 {
-#ifdef ANNIBALE_AVC
-	bool mirroring = !strcmp(getprogname(), "airplayd");
-	iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
-	if (mirroring) return;
-#endif
 	register_iris_videotoolbox_decoders();
+#ifdef ANNIBALE_AVC
+	if (!strcmp(getprogname(), "airplayd")) return;
+#endif
 	const char *missing = NULL;
 	int st = annibale_register_vcphevc_encoder(&missing);
 	if (missing == NULL) {

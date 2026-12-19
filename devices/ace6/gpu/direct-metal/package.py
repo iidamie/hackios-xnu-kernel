@@ -26,6 +26,10 @@ RUNTIME = USERLAND / 'ace6'
 P = runpy.run_path(str(HERE.parent / 'package-turnip-ios26.py'))
 RESIDENT = P['WORK'] / 'ace6-23g90-resident'
 FW = Path(os.environ.get('ACE6_DEVICE_INFO', PROJECT / 'device-info')) / 'gpu-android-v1/firmware'
+VT_SOURCE = KERNEL / 'common/userland/userland/src'
+VT_HEADER = KERNEL / 'xnu26/files/bsd/sys'
+VT_LIBRARY = 'lib/libhakios-vt.dylib'
+VPU_FIRMWARE = 'fw/vpu35_4v.mbn'
 METAL = 'lib/AnnibaleMetal.bundle/AnnibaleMetal'
 LIBS = ('lib/libannibaleair.dylib', 'lib/libannibalemetal.dylib',
         'lib/libannibale-sbmetal-experiment.dylib', METAL)
@@ -46,6 +50,30 @@ def require(ok, message):
 def sha(path):
     with path.open('rb') as fp:
         return hashlib.file_digest(fp, 'sha256').hexdigest()
+
+
+def build_video_toolbox(destination):
+    """Build the Ace 6 VT bridge from the checked-out source tree."""
+    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
+    sdk = Path(os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk'))
+    dylib_ld = Path(os.environ.get(
+        'DARWIN_DYLIB_LD',
+        '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld'))
+    sources = [VT_SOURCE / 'videotoolbox_iris.c', VT_SOURCE / 'videotoolbox_avc.mm']
+    require(all(source.is_file() for source in sources), 'missing Ace 6 VideoToolbox sources')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    command = [str(clang), '-target', 'arm64e-apple-ios26.5', '-isysroot', str(sdk),
+               '-Os', '-fblocks', '-Wno-four-char-constants', '-DANNIBALE_AVC',
+               '-dynamiclib', f'-fuse-ld={dylib_ld}', '-Wl,-adhoc_codesign',
+               '-iquote', str(VT_HEADER), '-framework', 'Foundation',
+               '-framework', 'CoreFoundation', '-framework', 'CoreMedia',
+               '-framework', 'CoreVideo', '-framework', 'VideoToolbox',
+               '-framework', 'IOSurface', '-install_name',
+               '/hakios/' + VT_LIBRARY, *map(str, sources),
+               '-o', str(destination)]
+    subprocess.run(command, check=True)
+    require(destination.is_file() and destination.stat().st_size > 0,
+            'VideoToolbox bridge was not produced')
 
 
 def check_root(image, original, full=False):
@@ -486,7 +514,8 @@ def stage_wifi_test(tree, credentials):
 
 def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
               shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
-              full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False):
+              full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
+              vpu_firmware=None):
     tree = tmp / 'aux'
     tree.mkdir()
     P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
@@ -516,7 +545,23 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
         build_screenshot_log(tmp, tree / log)
         registration += f'/hakios/{log} SpringBoard backboardd ScreenshotServicesService\n'
         files[log] = sha(tree / log)
-    conf.write_text(registration + conf.read_text())
+    # The base may already contain a registration from the resident build.
+    vt_path = '/hakios/' + VT_LIBRARY
+    inherited = ''.join(line for line in conf.read_text().splitlines(keepends=True)
+                        if line.split(maxsplit=1)[:1] != [vt_path])
+    (tree / 'fw').mkdir(exist_ok=True)
+    if vpu_firmware is not None:
+        build_video_toolbox(tree / VT_LIBRARY)
+        files[VT_LIBRARY] = sha(tree / VT_LIBRARY)
+        registration = f'{vt_path} mediaserverd videocodecd com.apple.WebKit.GPU\n' + registration
+        shutil.copyfile(vpu_firmware, tree / VPU_FIRMWARE)
+        files[VPU_FIRMWARE] = sha(tree / VPU_FIRMWARE)
+        require(files[VPU_FIRMWARE] == sha(vpu_firmware), 'Iris firmware copy mismatch')
+    else:
+        (tree / VT_LIBRARY).unlink(missing_ok=True)
+        (tree / VPU_FIRMWARE).unlink(missing_ok=True)
+    conf.write_text(registration + inherited)
+    require(conf.stat().st_size < 4096, 'inject.conf exceeds the XNU configuration buffer')
     for name in (*LIBS, 'lib/AnnibaleMetal.bundle/Info.plist'):
         dest = tree / name
         dest.parent.mkdir(exist_ok=True, parents=True)
@@ -525,7 +570,6 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
         else:
             shutil.copy2(build / name, dest)
         files[name] = sha(dest)
-    (tree / 'fw').mkdir()
     records = {item['name']: item['sha256'] for item in json.loads((FW / 'provenance.json').read_text())['records']}
     for suffix in ('gmu.bin', 'sqe.fw', 'aqe.fw', 'zap.mbn'):
         name = 'gen80000_' + suffix
@@ -571,6 +615,12 @@ def main():
     parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
     parser.add_argument('--wifi-test', type=Path, help='JSON credentials for a one-boot WPA2 test network')
+    video = parser.add_mutually_exclusive_group()
+    video.add_argument('--vpu-firmware', type=Path,
+                       help='Override ios26-work/inputs/vpu35_4v.mbn for Wi-Fi/UFS boots')
+    video.add_argument('--no-iris', action='store_true', help='Omit Iris firmware and VT bridge for diagnostics')
+    parser.add_argument('--return-after', type=int, default=180,
+                        help='Timed return in seconds, or 0 for manual return')
     parser.add_argument('--ipa-installer', action='store_true', help='Stage K90 TrollStore on UFS Data boots')
     parser.add_argument('--trace-screenshot', action='store_true', help='Observe SpringBoard screenshot request and capture')
     storage = parser.add_mutually_exclusive_group()
@@ -622,6 +672,12 @@ def main():
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     require(not args.wifi_firmware or args.ufs_data, '--wifi-firmware requires the UFS Data volume')
     require(not args.wifi_test or args.wifi_firmware, '--wifi-test requires --wifi-firmware')
+    require(0 <= args.return_after <= 2147483647, 'invalid --return-after seconds')
+    require(not args.vpu_firmware or args.wifi_firmware, '--vpu-firmware requires the Wi-Fi SMMU startup profile')
+    if args.wifi_firmware and not args.no_iris:
+        args.vpu_firmware = args.vpu_firmware or P['WORK'] / 'inputs/vpu35_4v.mbn'
+        require(args.vpu_firmware.is_file() and args.vpu_firmware.stat().st_size > 0,
+                f'missing or empty Iris firmware: {args.vpu_firmware}')
     require(not args.ipa_installer or args.ufs_data, '--ipa-installer requires the UFS Data volume')
     ipa = runpy.run_path(str(BOARD / 'ipa/package.py')) if args.ipa_installer else None
     require(not args.ufs_queue_mutex or args.ufs_root, '--ufs-queue-mutex requires --ufs-root')
@@ -690,6 +746,10 @@ def main():
     for marker in (b'AnnibaleMetalDevice', b'AnnibaleGPU registered with A830 BOs', b'oem stop',
                    b'ace6_direct_capture', b'ace6_sched', b'direct: cores at', b'direct: cpu %u at'):
         require(marker in raw, f'missing {marker}')
+    if args.vpu_firmware:
+        for marker in (b'/dev/annibale-iris', b'vpu35_4v.mbn',
+                       b'SM8750 Iris VPU v3.5 online'):
+            require(marker in raw, f'kernel lacks Iris marker {marker!r}')
     segments, entry, chains, pac, dyld = P['inspect_macho'](raw)
     require(pac and not dyld and chains and min(s[0] for s in segments) == 0xfffffff007004000,
             'bad arm64e kernel')
@@ -698,7 +758,7 @@ def main():
     # Use the same RAMFS and compressor budget as the v126 desktop, with no legacy GPU switches.
     cmd = ('rd=md0 cpus=8 ufs=0 buttons=1 touchscreen=1 gpu=0 launchd_unsecure_cache=1 '
            'cpufreq=1 cpufreq_mhz=3100 ace6_sched=1 '
-           'loader_return_after=180 caenv=CA_DISABLE_BACKDROP_CACHE=1 '
+           f'loader_return_after={args.return_after} caenv=CA_DISABLE_BACKDROP_CACHE=1 '
            'caenv=CA_DISABLE_FILTER_MERGING=1 caenv=CA_DISABLE_TILE_SHADERS=1 '
            'caenv=CA_DISABLE_INLINE_SDFS=1 '
            'vm_compression_limit=131072 kern.compressor_pool_multiplier=6 ' + GPU_ARGS)
@@ -847,7 +907,7 @@ def main():
                                                 latency_perf, grouped_io, presentation_perf, delivery_perf,
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
-                                                args.wifi_test, ipa, args.trace_screenshot)
+                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware)
         for ext in ('.img', '.json'):
             shutil.copy2(args.stage1 / (stage + ext), target)
         identity = target / 'identity.bin'
@@ -877,6 +937,9 @@ def main():
             metadata['boot_args'] = cmd.replace(mac, '<factory Wi-Fi address>')
         if args.speaker_firmware:
             metadata['speaker_firmware_sha256'] = speaker_digest
+        if args.vpu_firmware:
+            metadata['vpu_firmware_sha256'] = graphics[VPU_FIRMWARE]
+            metadata['video_toolbox'] = 'annibale-iris-v3.5'
         if ipa_files:
             metadata['trollstore'] = ipa_files
         if args.tap_script is not None:

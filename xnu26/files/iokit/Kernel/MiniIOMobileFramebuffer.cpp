@@ -212,6 +212,8 @@ swapWord(const uint8_t * swap, unsigned offset)
 	return value;
 }
 
+#include "MiniFramebufferLayers.inc"
+
 /*
  * A sparse probe of a surface's pixels: some sixty machine words spread evenly over the rows.
  * Batch 8's black windows are zero in every pixel of the full panel, status bar included, so a
@@ -383,7 +385,7 @@ public:
 	}
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
-	void present(const uint8_t * swap);
+	IOReturn present(const uint8_t * swap, MiniFramebufferLayer *layers);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
@@ -646,8 +648,8 @@ IOMobileFramebuffer::reportFrameTimes(void)
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
-void
-IOMobileFramebuffer::present(const uint8_t * swap)
+IOReturn
+IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayer *layers)
 {
 	AbsoluteTime deadline;
 
@@ -673,20 +675,20 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		    fSwapsWaiting >= swapQueue()) {
 			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
 			IOLockUnlock(fSwapLock);
-			return;
+			return kIOReturnTimeout;
 		}
 	}
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
 	memcpy(fSwap[slot], swap, SWAP_SIZE);
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+	if (!resolveSwapLayers(layers, fSwap[slot], fSwapSurfaces[slot])) {
+		IOLockUnlock(fSwapLock);
+		return kIOReturnBadArgument;
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
 	IOLockUnlock(fSwapLock);
+	return kIOReturnSuccess;
 }
 
 void
@@ -861,7 +863,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
             if (surfaces[i]) stamps[i].token = surfaces[i]->drawn;
         }
         captureDesktopFrame(fBase, fPanelWidth, fPanelHeight, fRowBytes, swap_id,
-            layers, 0, 4u | (cleared_black ? 1u : 0u) | (flip.ready ? 2u : 0u),
+            layers, layers & set & ~swapWord(swap, SWAP_LAYERS_CLEARED),
+            4u | (cleared_black ? 1u : 0u) | (flip.ready ? 2u : 0u),
             0, (uint32_t)flip.late, surfaces, stamps);
     };
     if (gDirectDelivery != 2) capture();
@@ -1112,6 +1115,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 
 	task_t                  fTask;
 	IOMobileFramebuffer *   fOwner;
+	MiniFramebufferLayer    fLayers[SWAP_LAYERS] = {};
 	IOLock *                fLock;
 	mach_port_t             fPorts[kFBNotifyTypes];
 	mach_vm_address_t       fCallbacks[kFBNotifyTypes];
