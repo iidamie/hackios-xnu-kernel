@@ -110,6 +110,8 @@ struct lx_radio {
 	struct ieee80211_key_conf *pairwise_key, *group_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
+	bool beacon_missed;			/* ath12k is waiting for the associated AP's beacon */
+	bool loss_pending;			/* the station thread still owns peer teardown */
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm, of its last frame: an answer while joining, or a beacon */
 	unsigned beacons;			/* its beacons heard since the join began ... */

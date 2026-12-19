@@ -401,8 +401,13 @@ station_leave(struct lx_radio *radio)
 	int state = radio->reached;
 
 	/* Drop the net link first: annibale_net_link_state(false) drains in-flight net_output TX before peer teardown. */
+	lx_os_lock();
 	radio->joined = false;
+	lx_os_wakeup((const void *)&radio->joined);
+	radio->beacon_missed = false;
+	radio->loss_pending = false;
 	radio->reached = IEEE80211_STA_NOTEXIST;
+	lx_os_unlock();
 	kfree(radio->awdl_proto);
 	radio->awdl_proto = NULL;
 	lx_os_net_link(0);
@@ -827,9 +832,16 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 		goto out;
 	}
 	radio->reached = IEEE80211_STA_AUTHORIZED;
+	lx_os_lock();
+	if (radio->answer == ANSWER_GONE) {
+		lx_os_unlock();
+		error = ECONNRESET;
+		goto out;
+	}
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
 	radio->joined_at = lx_os_nanoseconds();
 	radio->joined = true;
+	lx_os_unlock();
 	lx_os_net_link(1);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass; the access point is heard at %d dBm on its channel (the scan said %d), "
 	    "%u of its beacons so far\n", radio->signal, target->signal, radio->beacons);
@@ -906,7 +918,7 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 {
 	struct lx_radio *radio = the_radio;
 
-	if (radio == NULL || !radio->joined) {
+	if (radio == NULL || !lx_tx_ready(&radio->joined)) {
 		return (ENETDOWN);
 	}
 	return (lx_ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);
@@ -1002,9 +1014,28 @@ boundary_join(const struct annibale_sta_join *what)
 		lx_tell("lx: retrying handshake once after initial association timeout\n");
 		error = station_join(radio, what);
 	}
-	radio->last_error = error;
+	lx_os_lock();
+	if (!radio->loss_pending) {
+		radio->last_error = error;
+	}
 	radio->joining = false;
+	lx_os_unlock();
 	return (error);
+}
+
+/* A leave, power-off or replacement join can have consumed the lost peer already. */
+static bool
+boundary_finish_loss(void)
+{
+	struct lx_radio *radio = the_radio;
+
+	lx_os_lock();
+	bool pending = radio != NULL && radio->loss_pending;
+	lx_os_unlock();
+	if (pending) {
+		station_leave(radio);
+	}
+	return (pending);
 }
 
 static int
@@ -1095,6 +1126,7 @@ static struct annibale_sta_ops boundary = {
 	.heard = boundary_heard,
 	.join = boundary_join,
 	.leave = boundary_leave,
+	.finish_loss = boundary_finish_loss,
 	.state = boundary_state,
 	.channels = boundary_channels,
 	.powersave = boundary_powersave,
