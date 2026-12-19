@@ -102,6 +102,8 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	if (lx_os_radio_address(hw->wiphy->perm_addr)) {
 		lx_tell("ace6-wifi: station using en0 factory address\n");
 	}
+	/* Use the same listen interval in the association request and WMI peer setup. */
+	hw->conf.listen_interval = hw->max_listen_interval ? hw->max_listen_interval : 5;
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
 		if (hw->wiphy->bands[band] != NULL) {
 			snprintf(bands + strlen(bands), sizeof(bands) - strlen(bands), " %d in band %u,", hw->wiphy->bands[band]->n_channels,
@@ -195,6 +197,15 @@ regd_apply(struct lx_radio *radio)
 			}
 			if (rule->flags & NL80211_RRF_DFS) {
 				channel->flags |= IEEE80211_CHAN_RADAR;
+			}
+			/* AUTO_BW can span adjacent rules. station_width checks every 20 MHz in the block. */
+			bool auto_bw = (rule->flags & NL80211_RRF_AUTO_BW) != 0;
+			unsigned limit = rule->freq_range.max_bandwidth_khz;
+			if ((rule->flags & NL80211_RRF_NO_80MHZ) || (!auto_bw && limit < 80000)) {
+				channel->flags |= IEEE80211_CHAN_NO_80MHZ;
+			}
+			if ((rule->flags & NL80211_RRF_NO_160MHZ) || (!auto_bw && limit < 160000)) {
+				channel->flags |= IEEE80211_CHAN_NO_160MHZ;
 			}
 			channel->max_reg_power = rule->power_rule.max_eirp / 100;	/* (hundredths of a dBm) */
 			channel->max_antenna_gain = rule->power_rule.max_antenna_gain / 100;

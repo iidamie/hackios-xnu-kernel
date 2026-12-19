@@ -93,14 +93,14 @@ annibale_wifi_tell(const char *format, ...)
 uint32_t
 annibale_wifi_option(const char *name)
 {
-	uint32_t value = (strcmp(name, "wifi_station") == 0 ||
-        strcmp(name, "wifi_hostcap") == 0 || strcmp(name, "wifi_mlo") == 0);
-    uint32_t override = 0;
+	uint32_t override = 0;
 
 	if (PE_parse_boot_argn(name, &override, sizeof(override))) {
 		return override;
 	}
-	return value;
+	/* The station must answer the AP's ADDBA requests to receive A-MPDU. */
+	return strcmp(name, "wifi_station") == 0 || strcmp(name, "wifi_hostcap") == 0 ||
+	    strcmp(name, "wifi_mlo") == 0 || strcmp(name, "wifi_ba") == 0;
 }
 
 bool
