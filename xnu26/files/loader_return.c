@@ -30,6 +30,7 @@ extern bool ace6_psci_idle_finish(void);
 #include <pexpert/arm64/board_config.h>
 #include <vm/vm_page.h>
 #include <vm/vm_compressor_xnu.h>  /* xnu-12377 split */
+extern bool annibale_iris_return_quiesce(void);
 
 /*
  * The console log handed back to the loader. A long session writes more than fits, and both
@@ -674,6 +675,7 @@ loader_return(void)
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	bool gpu_safe = direct_gpu_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+	if (!annibale_iris_return_quiesce()) loader_reset_unquiesced(); /* retain resources unless VPU DMA shutdown is confirmed */
 #if defined(ACE6_WIFI)
 	if (!wlan_safe) loader_reset_unquiesced();
 #endif /* Ace 6 build profile */

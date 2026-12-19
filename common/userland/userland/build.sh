@@ -153,6 +153,7 @@ fi
 INJECT=${INJECT-"/hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-media.dylib mediaserverd
+/hakios/lib/libhakios-vt.dylib mediaserverd videocodecd com.apple.WebKit.GPU
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-tweaks.dylib Preferences"}
 # STOREFRONT=1: and a library of ours inside appstored as well (../../components/apple-id/first-generation/inject_store.c). It is not in the
@@ -342,6 +343,9 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /hakios/lib/libhakios-media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios-media.dylib src/inject_media.c ../../components/camera/src/camera_device.c ../../components/camera/src/camera_isp.c
+		$DYN -Os -Wno-four-char-constants -dynamiclib -install_name /hakios/lib/libhakios-vt.dylib \
+			-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface \
+			-o obj/libhakios-vt.dylib src/videotoolbox_iris.c
 		# ... and inside appstored (STOREFRONT=1), which answers with a storefront and watches for a bag
 		# request being built (../../components/apple-id/first-generation/inject_store.c)
 		# (-lc++abi for __cxa_throw: every C++ exception thrown in the process is watched, which is how
@@ -490,6 +494,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 	mkdir -p root/lib
 	cp obj/libhakios.dylib obj/libhakios-sb.dylib obj/libhakios26.dylib root/lib/
 	[ -f obj/libhakios-media.dylib ] && cp obj/libhakios-media.dylib root/lib/     # (as with cpu_test)
+	[ -f obj/libhakios-vt.dylib ] && cp obj/libhakios-vt.dylib root/lib/
 	[ -f obj/libhakios-store.dylib ] && cp obj/libhakios-store.dylib root/lib/
 	[ -f obj/libhakios-fairplay.dylib ] && cp obj/libhakios-fairplay.dylib root/lib/
 	[ -f obj/libhakios-app.dylib ] && cp obj/libhakios-app.dylib root/lib/
