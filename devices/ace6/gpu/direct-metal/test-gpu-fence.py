@@ -101,24 +101,25 @@ int main() {
     assert(!adreno8_context_done(11) && reads == 0);
     eop[0] = 3;
     assert(adreno8_context_done(3) && adreno8_context_done(3) && reads == 1);
+    assert(adreno8_context_done(2) && reads == 1);
     assert(!adreno8_context_done(4) && !adreno8_context_done(4) && reads == 3);
     assert(!adreno8_context_done(context_encode_fence(1, 3)) && reads == 4);
-    assert(adreno8_context_done(2) && reads == 5);
+    assert(adreno8_context_done(2) && reads == 4);
     uint32_t samples, reused;
     adreno8_context_take_completion_counts(&samples, &reused);
-    assert(samples == reads && reused == 1);
+    assert(samples == reads && reused == 3);
     adreno8_context_take_completion_counts(&samples, &reused);
     assert(!samples && !reused);
-    assert(context_wait_slot(0, 5) && sleeps == 2 && reads == 8);
-    assert(context_wait_slot(0, 5) && reads == 8);
+    assert(context_wait_slot(0, 5) && sleeps == 2 && reads == 7);
+    assert(context_wait_slot(0, 5) && reads == 7);
     now += CONTEXT_CHECK_NS;
     healthy = false;
     assert(!adreno8_context_done(5));
     healthy = true;
-    assert(adreno8_context_done(5) && reads == 9 && polls == 3);
+    assert(adreno8_context_done(5) && reads == 8 && polls == 3);
     isolate = true;
     eop[1] = 3;
-    assert(!adreno8_context_done(context_encode_fence(1, 3)) && reads == 9);
+    assert(!adreno8_context_done(context_encode_fence(1, 3)) && reads == 8);
     isolate = false;
     assert(!adreno8_context_done(context_encode_fence(1, 3)) && adreno8_context_done(5));
     gpu_wait_trace trace = {};
@@ -147,6 +148,7 @@ int main() {
         assert(slot.last == 1 && !slot.observed_eop && !adreno8_context_done(1));
         eop[0] = 1;
         assert(adreno8_context_done(1));
+        assert(adreno8_context_done(preempt ? CONTEXT_FENCE_TS_MASK : UINT32_MAX));
     }
     puts("A830 EOP reads, isolated slots, health, recovery, wrap, pause and relock passed");
 }

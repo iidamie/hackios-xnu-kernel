@@ -334,9 +334,9 @@ adreno8_context_take_completion_counts(uint32_t *reads, uint32_t *reuses)
 
 /*
  * The presenter and the client can wait on the same fence. Under the GPU
- * lock, reuse only an exact EOP already read from this registered queue.
- * A different target always samples hardware. The periodic transport and
- * queue checks force a fresh sample even on an exact match.
+ * lock, reuse an EOP already read from this registered queue when it has
+ * reached or passed the requested target. Periodic transport and queue
+ * checks force a fresh sample even when the cached value covers that target.
  */
 bool
 adreno8_context_done(uint32_t timestamp)
@@ -358,7 +358,7 @@ adreno8_context_done(uint32_t timestamp)
 		if (s->state == CONTEXT_FAILED) return false;
 		if (!context_queue_indices(s, slot, &read, &write)) return false;
 		s->checked = now;
-	} else if (s->state == CONTEXT_REGISTERED && s->observed_eop == ts) {
+	} else if (s->state == CONTEXT_REGISTERED && !context_ts_before(s->observed_eop, ts)) {
 		completion_reuses++;
 		return true;
 	}

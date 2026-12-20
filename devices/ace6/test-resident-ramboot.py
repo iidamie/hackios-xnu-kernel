@@ -40,17 +40,29 @@ POST_SWIPE_IDLE_SECONDS = 15
 GPU_SERVICE_EXIT = 'ACE6 RUNTIME EXIT reason='
 
 
-def runtime_capture_plan(boot_args, return_timeout):
+def runtime_capture_plan(boot_args, return_timeout, active_return_after=None):
     timer = re.search(r'(?:^|\s)loader_return_after=(\d+)(?:\s|$)', boot_args)
     timer_seconds = int(timer[1]) if timer else 120
     deadline_seconds = return_timeout or max(150, timer_seconds + 30)
+    if return_timeout is None and active_return_after is not None:
+        # Give the loader enough time to quiesce, publish its final log and
+        # return to the original Android slot after a late host stop request.
+        deadline_seconds = max(deadline_seconds, active_return_after + 90)
     capture_seconds = min(timer_seconds, deadline_seconds) if timer_seconds else deadline_seconds
     return capture_seconds, deadline_seconds
 
 
-def validate_resident_arguments(manifest):
+def validate_resident_arguments(manifest, runtime_frames=False):
+    words = manifest.get('boot_args', '').split()
+    if runtime_frames and manifest.get('graphics_backend') == 'direct-metal':
+        values = [word.split('=', 1)[1] for word in words if word.startswith('ace6_direct_capture=')]
+        try:
+            capture_enabled = len(values) == 1 and int(values[0], 0) != 0
+        except ValueError:
+            capture_enabled = False
+        if not capture_enabled:
+            raise ValueError('Direct Metal runtime frames require an enabled ace6_direct_capture boot argument')
     if manifest.get('ufs_mode') == 'root-ro':
-        words = manifest.get('boot_args', '').split()
         # Ace6Ufs.c and DirectRamLog.inc require the explicit common-driver
         # disable. Absence does not select the Ace 6 UFS root implementation.
         for key, value in (('ufs', '0'), ('root_apfs', 'ufs_darwin')):
@@ -312,9 +324,10 @@ def main():
             with args.payload.open('rb') as image:
                 if hashlib.file_digest(image, 'sha256').hexdigest() != expected_payload_hash:
                     ap.error('XNUP file does not match its manifest SHA-256')
-    capture_seconds, deadline_seconds = runtime_capture_plan(manifest.get('boot_args', ''), args.return_timeout)
+    capture_seconds, deadline_seconds = runtime_capture_plan(
+        manifest.get('boot_args', ''), args.return_timeout, args.active_return_after)
     try:
-        validate_resident_arguments(manifest)
+        validate_resident_arguments(manifest, args.runtime_frames)
     except ValueError as error:
         ap.error(str(error))
     if args.scenario_plan:

@@ -21,6 +21,18 @@ KEYBOARD = runpy.run_path(str(Path(__file__).with_name('seed-keyboard-ios26.py')
 
 
 class ReturnTests(unittest.TestCase):
+    def test_direct_frames_require_the_current_capture_switch(self):
+        validate = MODULE['validate_resident_arguments']
+        manifest = {'graphics_backend': 'direct-metal'}
+        validate(manifest)
+        validate({}, True)
+        for args in ('ace6_direct_capture=1', 'ace6_direct_capture=0x1', 'ace6_direct_capture=2'):
+            validate(dict(manifest, boot_args=args), True)
+        for args in ('', 'ace6_desktop_capture=1', 'ace6_direct_capture=0',
+                     'ace6_direct_capture=invalid', 'ace6_direct_capture=1 ace6_direct_capture=0'):
+            with self.subTest(boot_args=args), self.assertRaises(ValueError):
+                validate(dict(manifest, boot_args=args), True)
+
     def test_resident_root_requires_explicit_common_ufs_disable(self):
         validate = MODULE['validate_resident_arguments']
         validate({'ufs_mode': 'root-ro', 'boot_args': 'ufs=0 root_apfs=ufs_darwin buttons'})
@@ -39,6 +51,13 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual(plan('loader_return_after=180', 300), (180, 300))
         self.assertEqual(plan('loader_return_after=180', 90), (90, 90))
         self.assertEqual(plan('', None), (120, 150))
+
+    def test_active_return_keeps_a_full_shutdown_window(self):
+        plan = MODULE['runtime_capture_plan']
+        self.assertEqual(plan('loader_return_after=0', None, 120), (210, 210))
+        self.assertEqual(plan('loader_return_after=180', None, 90), (180, 210))
+        self.assertEqual(plan('loader_return_after=0', 170, 120), (170, 170))
+        self.assertEqual(plan('loader_return_after=0', None, None), (150, 150))
 
     def test_direct_fence_is_not_a_writer(self):
         import struct
