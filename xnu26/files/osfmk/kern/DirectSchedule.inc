@@ -44,12 +44,16 @@ direct_schedule_sample(uint32_t swap, bool submit, uint32_t hz)
 
     const struct producer_wait *wait = &previous.longest;
     if (wait->count && now > previous.since && direct_schedule_us(now - previous.since) >= 1500000u / hz) {
-        hakios_tl("tl: stall %s %u tid %llu prev %s %u from %llu at %llu count %u wait %llu wake %llu hint %u result %d by %llu msg %u/%d src %c/%c/%llu/%llu\n",
+        /* Pending timestamps may use the continuous clock. Compare only
+         * callback entry and wake, rejecting stale approximate wake times. */
+        bool timed = wait->call_started && wait->call_started <= wait->wake;
+        hakios_tl("tl: stall %s %u tid %llu prev %s %u from %llu at %llu count %u wait %llu wake %llu hint %u result %d by %llu msg %u/%d src %c/%c/%llu/%llu tc %lld\n",
             submit ? "s" : "b", swap, tid, previous.submit ? "s" : "b", previous.swap,
             direct_schedule_us(previous.since), direct_schedule_us(now), wait->count,
             direct_schedule_us(wait->start), direct_schedule_us(wait->wake), wait->hint, wait->result,
             wait->waker, (unsigned)wait->received, wait->message, wait->source, wait->last_source,
-            wait->last_waker, direct_schedule_us(wait->last_wake));
+            wait->last_waker, direct_schedule_us(wait->last_wake),
+            timed ? (long long)direct_schedule_us(wait->wake - wait->call_started) : -1LL);
     }
     if (submit) return;
     hakios_tl("tl: sched %u tid %llu at %llu user %llu system %llu runnable %llu made %llu dispatch %llu cpu %u pri %d base %d\n",

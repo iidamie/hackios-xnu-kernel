@@ -116,6 +116,11 @@ def main():
             raise ValueError("expected the PLQ110 ath12k build")
         units.extend(config["wifi_units"])
         replaced.update(config["wifi_replaced"])
+    if args.full_performance:
+        # Use the original callback definitions and worker state from this XNU build.
+        for unit in ("osfmk/kern/DirectThreadCall.c", "osfmk/kern/DirectMachTimer.c", "bsd/kern/DirectEventTimer.c"):
+            units.append(unit)
+            replaced.add(Path(config["xnu_recipes"][unit]).stem + ".o")
     if args.full_performance and not args.wifi_source:
         units.append("osfmk/arm64/psci_smp.c")
         replaced.add("psci_smp.o")

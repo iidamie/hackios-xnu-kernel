@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Exercise A830 completion queries and presenter waits with a fake EOP page."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+files = Path(__file__).resolve().parents[4] / 'xnu26/files'
+driver = files / 'bsd/dev/adreno8'
+context = (driver / 'adreno8_context.c').read_text()
+wait = (files / 'iokit/Kernel/AnnibaleGPUWait.inc').read_text()
+
+
+def section(start, end):
+    begin = context.index(start)
+    return context[begin:context.index(end, begin)]
+
+
+fixture = r'''
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <initializer_list>
+#include "adreno8_context_private.h"
+using vm_offset_t = uintptr_t;
+''' + section('#define CONTEXT_BYTES', 'static struct adreno8_context_slot context_slots') + r'''
+static adreno8_context_slot context_slots[2];
+static bool adreno8_gpu8_preempt = true, context_failed, context_inflight_described;
+static uint32_t eop[2], reads, polls, sleeps;
+static bool transport = true, isolate, healthy = true;
+static uint64_t now = 1;
+static uint64_t mach_absolute_time() { return now; }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
+static uint32_t context_slot_count() { return adreno8_gpu8_preempt ? 2 : 1; }
+static bool context_slot_health(uint32_t) { return healthy; }
+static bool context_fail(const char *) { context_failed = true; return false; }
+static bool context_slot_fail(uint32_t slot, const char *) {
+    context_slots[slot].state = CONTEXT_FAILED;
+    return false;
+}
+static bool adreno8_hfi_poll() {
+    polls++;
+    if (isolate) context_slots[1].state = CONTEXT_FAILED;
+    return transport;
+}
+static bool context_queue_indices(adreno8_context_slot *, uint32_t, uint32_t *, uint32_t *) { return true; }
+static void adreno8_settle() {}
+static uint32_t adreno8_rd(vm_offset_t address) {
+    reads++;
+    for (unsigned i = 0; i < 2; ++i)
+        if (address == context_slots[i].timestamp_view + CONTEXT_EOP) return eop[i];
+    assert(false);
+    return 0;
+}
+static void adreno8_wr(vm_offset_t, uint32_t) {}
+void adreno8_gpu_hang_dump() { assert(false); }
+static void adreno8_sleep_us(unsigned us) {
+    sleeps++;
+    now += us * 1000;
+    eop[0]++;
+}
+''' + section('static inline uint32_t\ncontext_encode_fence', 'static bool\ncontext_fail') + section(
+    'static uint32_t completion_reads', '/* The GMU may advance') + section(
+    'void\nadreno8_context_reset_for_recovery', 'bool\nadreno8_context_rebind_for_recovery') + r'''
+static uint32_t advance(adreno8_context_slot *s) {
+    uint32_t timestamp;
+''' + section('timestamp = s->last + 1;', 's->sequence =') + r'''
+    return timestamp;
+}
+#define NSEC_PER_MSEC 1000000ULL
+#define GPU_ASK_AGAIN_US 200
+#define GPU_ASK_LONGEST_US 2000
+#define GPU_STALL_MS 30000
+static bool gGPUReported, gGPUStopping, locked = true;
+static int gGPULock;
+static struct { uint32_t waits; uint64_t waiting; } gGPUStat;
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks = ns; }
+static void IOLockUnlock(int) { assert(locked); locked = false; }
+static void IOLockLock(int) { assert(!locked); now += 70; locked = true; }
+static bool annibale_gpu_ready() { return !context_failed; }
+static bool annibale_gpu_context_healthy(int slot) { return context_slot_health(slot); }
+static bool annibale_gpu_done(uint32_t target) { assert(locked); return adreno8_context_done(target); }
+static uint32_t annibale_gpu_irqs() { return 0; }
+static void annibale_gpu_pause(uint32_t, uint32_t, uint32_t) {
+    assert(!locked);
+    now += 3000;
+    eop[0]++;
+}
+static uint32_t annibale_gpu_retired_for(uint32_t) { return eop[0]; }
+static bool annibale_gpu_progress(uint64_t *) { return false; }
+static bool annibale_gpu_recover() { assert(false); return false; }
+static void annibale_gpu_report(const char *) { assert(false); }
+''' + wait + r'''
+int main() {
+    for (unsigned i = 0; i < 2; i++) {
+        auto &slot = context_slots[i];
+        slot.state = CONTEXT_REGISTERED;
+        slot.queue_view = slot.timestamp_view = (i + 1) * 4096;
+        slot.last = 10;
+    }
+    assert(!adreno8_context_done(0) && !adreno8_context_done(context_encode_fence(2, 1)));
+    assert(!adreno8_context_done(11) && reads == 0);
+    eop[0] = 3;
+    assert(adreno8_context_done(3) && adreno8_context_done(3) && reads == 1);
+    assert(!adreno8_context_done(4) && !adreno8_context_done(4) && reads == 3);
+    assert(!adreno8_context_done(context_encode_fence(1, 3)) && reads == 4);
+    assert(adreno8_context_done(2) && reads == 5);
+    uint32_t samples, reused;
+    adreno8_context_take_completion_counts(&samples, &reused);
+    assert(samples == reads && reused == 1);
+    adreno8_context_take_completion_counts(&samples, &reused);
+    assert(!samples && !reused);
+    assert(context_wait_slot(0, 5) && sleeps == 2 && reads == 8);
+    assert(context_wait_slot(0, 5) && reads == 8);
+    now += CONTEXT_CHECK_NS;
+    healthy = false;
+    assert(!adreno8_context_done(5));
+    healthy = true;
+    assert(adreno8_context_done(5) && reads == 9 && polls == 3);
+    isolate = true;
+    eop[1] = 3;
+    assert(!adreno8_context_done(context_encode_fence(1, 3)) && reads == 9);
+    isolate = false;
+    assert(!adreno8_context_done(context_encode_fence(1, 3)) && adreno8_context_done(5));
+    gpu_wait_trace trace = {};
+    uint64_t began = now;
+    assert(gpuWait(7, 1000, &trace) && locked && gGPUStat.waits == 1);
+    assert(trace.checks == 3 && trace.pauses == 2 && trace.paused == 6000 && trace.relocked == 140);
+    assert(trace.firstPending == began && trace.lastPending == began + 3070 && trace.firstDone == now);
+    assert(gpuWait(7, 1000) && !gpuWait(8, 0) && locked && gGPUStat.waits == 1);
+    now += CONTEXT_CHECK_NS;
+    transport = false;
+    assert(!adreno8_context_done(7) && context_failed);
+    transport = true;
+    adreno8_context_reset_for_recovery();
+    auto &slot = context_slots[0];
+    assert(!context_failed && !slot.observed_eop && !slot.checked && slot.state == CONTEXT_PREPARED);
+    slot.state = CONTEXT_REGISTERED;
+    eop[0] = 11;
+    assert(!adreno8_context_done(7) && slot.state == CONTEXT_FAILED);
+    for (bool preempt : {true, false}) {
+        adreno8_gpu8_preempt = preempt;
+        slot.state = CONTEXT_REGISTERED;
+        slot.last = preempt ? CONTEXT_FENCE_TS_MASK : UINT32_MAX;
+        slot.observed_eop = 1;
+        eop[0] = slot.last;
+        slot.last = advance(&slot);
+        assert(slot.last == 1 && !slot.observed_eop && !adreno8_context_done(1));
+        eop[0] = 1;
+        assert(adreno8_context_done(1));
+    }
+    puts("A830 EOP reads, isolated slots, health, recovery, wrap, pause and relock passed");
+}
+'''
+
+with tempfile.TemporaryDirectory(prefix='ace6-fence-') as tmp:
+    path = Path(tmp)
+    source = path / 'fence.cpp'
+    source.write_text(fixture)
+    for compiler in ('clang++', 'g++'):
+        subprocess.run([compiler, '-std=c++17', '-Wall', '-Werror', '-fsanitize=address,undefined',
+                        '-fno-sanitize-recover=all', '-no-pie', '-I', str(driver), str(source),
+                        '-o', str(path / 'test')], check=True)
+        subprocess.run([str(path / 'test')], check=True)

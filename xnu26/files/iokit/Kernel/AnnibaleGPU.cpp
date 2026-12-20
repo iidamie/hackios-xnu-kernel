@@ -388,6 +388,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayR
 	bool done = true;
 	bool syncCache = false;
 	bool measure = displayRead && gWaitLines;
+	gpu_wait_trace trace = {};
 	uint64_t began = measure ? mach_absolute_time() : 0, locked = 0, waited = 0, finished = 0;
 	uint32_t fence = 0;
 
@@ -397,7 +398,8 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayR
 		/* A submit that passed its reader check before SwapEnd reserved the pixels
 		 * publishes its fence under this lock. Sample it only after that handoff. */
 		fence = displayRead ? surface->drawn : surface->lastAccess;
-		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() && gpuWait(fence, milliseconds)));
+		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() &&
+		    gpuWait(fence, milliseconds, measure ? &trace : nullptr)));
 		if (measure) waited = mach_absolute_time();
 		if (done && fence != 0 && surface->cpuSyncedFence != fence) {
 			surface->cpuSyncedFence = fence;
@@ -426,6 +428,16 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayR
 			    swapId, surface->sid, fence, (unsigned long long)(lock_ns / 1000),
 			    (unsigned long long)(fence_ns / 1000), (unsigned long long)(cache_ns / 1000),
 			    done ? 1u : 0u, (unsigned long long)(at_ns / 1000));
+			if (done && trace.pauses) {
+				auto us = [](uint64_t ticks) {
+					uint64_t ns;
+					absolutetime_to_nanoseconds(ticks, &ns);
+					return (unsigned long long)(ns / NSEC_PER_USEC);
+				};
+				annibale_tl("tl: fence-detail swap %u sid %u checks %u pauses %u first %llu last %llu finish %llu pause %llu lock %llu\n",
+				    swapId, surface->sid, trace.checks, trace.pauses, us(trace.firstPending), us(trace.lastPending),
+				    us(trace.firstDone), us(trace.paused), us(trace.relocked));
+			}
 		}
 	}
 	return done;

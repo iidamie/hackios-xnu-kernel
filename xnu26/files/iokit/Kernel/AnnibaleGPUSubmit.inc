@@ -320,9 +320,9 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			return nullptr;
 		};
 		IOReturn room = a830 ? gpuSubmitRoom(slot, findReader, roomed) : gpuWaitForDisplay(findReader, roomed);
-		/* Queue close and GPU shutdown can run during either sleep. Keep the
-		 * lock from this validation through publication and fence updates. */
-		if (room != kIOReturnSuccess || gGPUStopping || gGPUReported || !annibale_gpu_context_healthy(slot) ||
+		/* Queue close and shutdown can run during sleep. On A830 gpuSubmitRoom
+		 * rechecked health after its last sleep. Keep the lock through publication. */
+		if (room != kIOReturnSuccess || gGPUStopping || gGPUReported || (!a830 && !annibale_gpu_context_healthy(slot)) ||
 		    (assigned >= 0 && submitQueueSlot(request->queueid) != assigned)) {
 			ioUnlock(io, acq);
 			ret = room != kIOReturnSuccess ? room : kIOReturnNotReady;
@@ -562,7 +562,11 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		 */
 		if (gWaitLines) {
 			uint64_t cost, at;
+			uint32_t reads, reuses;
 
+			adreno8_context_take_completion_counts(&reads, &reuses);
+			absolutetime_to_nanoseconds(mach_absolute_time(), &at);
+			annibale_tl("tl: eop at %llu reads %u reused %u end\n", at / 1000, reads, reuses);
 			absolutetime_to_nanoseconds(mach_absolute_time() - statsBegan, &cost);
 			absolutetime_to_nanoseconds(mach_absolute_time(), &at);
 			annibale_tl("tl: I %d %llu %llu at %llu\n", proc_pid(current_proc()),

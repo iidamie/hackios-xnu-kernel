@@ -95,7 +95,7 @@ fbPlanRgb(RgbJob &job, const uint8_t *swap, MiniIOSurface **surfaces, uint32_t l
 	uint32_t pitch = (right - left) * 4;
 	uint32_t rows = fg.bottom - fg.top;
 	if (rows > MIX_VIDEO_BYTES / pitch) rows = MIX_VIDEO_BYTES / pitch;
-	job.plane = {right - left, rows, pitch, fg.top, rows, 0, false, true, left, 0};
+	job.plane = {right - left, rows, pitch, fg.top, rows, 0, false, true, left, right - left, 0};
 	job.overlay = dpuMix.video + flip_next_slot() * MIX_VIDEO_BYTES;
 	return true;
 }

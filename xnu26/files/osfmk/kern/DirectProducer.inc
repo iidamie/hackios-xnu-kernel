@@ -4,9 +4,12 @@
  * Its owner samples while running, thread_unblock updates while the owner
  * is off CPU under its thread lock, and final dispatch releases the slot.
  * No object references, message bodies or wait addresses are retained. */
+extern char direct_call_source(uint64_t *started);
+
 struct producer_wait {
     uint64_t start, wake, waker;
     uint64_t last_wake, last_waker;
+    uint64_t call_started;
     uint32_t hint, count;
     int result, message;
     char source, last_source;
@@ -63,19 +66,21 @@ producer_unblock(thread_t thread, uint64_t now, wait_result_t result, boolean_t 
     /* The longest sleep and the final handoff often have different wakers.
      * Only kernel threads use the thc_state arm of the exception union. */
     wait->last_wake = now;
+    uint64_t started = 0;
     if (interrupt) {
         wait->last_waker = 0;
         wait->last_source = 'i';
     } else {
         thread_t self = current_thread();
         wait->last_waker = thread_tid(self);
-        wait->last_source = get_threadtask(self) != kernel_task ? 'u' : self->thc_state ? 'c' : 'k';
+        wait->last_source = get_threadtask(self) != kernel_task ? 'u' : direct_call_source(&started);
     }
     if (now - start < wait->wake - wait->start) return;
     wait->start = start;
     wait->wake = now;
     wait->waker = wait->last_waker;
     wait->source = wait->last_source;
+    wait->call_started = started;
     wait->hint = thread->block_hint;
     wait->result = result;
     /* ipc_mqueue_post installs the successful receive before the identified

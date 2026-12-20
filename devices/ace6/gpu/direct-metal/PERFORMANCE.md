@@ -829,3 +829,27 @@ All 3,322 slow producer records included both wake classes. The 337 GPU writer w
 #### Return and evidence limits
 
 The five-finger 1,500 ms marker, both CPU frequency restores, station and ath12k stop, Data push/commit/flush success and UFS restoration were captured. All 194,323 asynchronous UFS requests completed with zero failures. Two amplifier power-off messages were captured. Speaker exit still reported phase 15, code 15 and safe=0. Android completed boot on slot A before the runner recovered the final RAM boot log. The runner exited with status 1 and the reserved console remained unavailable on retry. Final GPU retirement and complete teardown remain unverified. Captured windows contained no panic, GPU fault or crash marker.
+
+### PLQ110 interactive-20
+
+#### Shared GPU work
+
+Replaying the PLQ110 23G90 System03 captures with the updated performance.py found client waits overlapping 478 of 480 slow presenter fences in interactive-18 and 411 of 414 in interactive-19. Each matched display wait counts once. The parser pairs F and f for the same process and thread within one continuous snapshot segment. The ioctl duration includes taking the GPU lock. The overlap starts at the post-lock F entry and excludes the presenter's initial lock and final cache work. A preliminary 300 µs limit on lock acquisition missed 14 and 10 matches respectively. These counts describe concurrent demand. The captured logs cannot measure actual redundant EOP reads.
+
+The A830 completion path reuses a hardware-observed EOP only for the exact timestamp in the same registered slot under the GPU lock. A pending timestamp, different target or expired 1 ms health window requires fresh sampling. Registration, unregister, timestamp wrap and recovery discard the observation. A slot isolated during HFI polling fails the check. The depth wait uses the same hardware sample to track progress. Queue admission checks slot health after its last possible sleep, and the caller retains the lock through publication. Asynchronous submission, display read reservations and CPU cache maintenance still apply.
+
+With touch_lat enabled, gpu_completion counts hardware reads and exact reuses in completed reporting windows. For slow successful presenter waits that paused, display-fence-details.csv records CPU observations of pending and completed work, pause time including wakeup delay and GPU lock reacquisition. The first completed observation is an upper bound on completion time. These observations alone cannot separate GPU execution from interrupt delivery.
+
+#### Display work and producer handoff
+
+The 19 capture contained 77 software video pairs. Their draw time was 2.729 ms at p50 and 5.718 ms at p95, compared with 0.613 and 1.815 ms for hardware pairs. Detailed input rectangles were unavailable. Both normal and early staging now accept inset NV12 under a full BGRA layer when the destination crosses the mixer split and the source lands exactly on a UV pair. Each VIG receives its own source and output rectangle with a common QSEED ratio. Other rectangles keep the software sampler. The blend_dpu window reports inset_video_frames. Check seam quality, margins, capture and return on the panel before attributing savings to this path.
+
+Software composition batches contiguous background rows. The last row helper wakes the presenter only when it is waiting under the same lock. Both hash and draw jobs still require all helpers to finish before releasing their sources.
+
+In 19, the longest submitter sleep for 15 horizontal stalls before Begin ended on the same thread-call worker. The full-performance build compares the active callback with the XNU kqueue and Mach timer callbacks in their original translation units. Producer records distinguish both timer classes, other thread calls and ordinary kernel threads for the longest and last wakes. callback_to_wake_us covers callback entry to the longest sleep's wake when the clocks are ordered. The worker's pending timestamp can use a different clock. The actual callback and the cause of the missed periods still need device evidence.
+
+#### Offline verification
+
+From the kernel root in WSL, `python3 devices/ace6/gpu/direct-metal/build-kernel.py out/interactive-20 --full-performance --wifi-source .` compiled 84/84 units and linked the 23G90 kernel. The link manifest selects the three timer profiling objects once each and the same PLQ110 ath12k object as 19. The kernel SHA-256 is `d9a0a51334841745ddcf5e4c7442bf3023bd555389848c0f09b9d9cae838969d`.
+
+GCC and Clang passed test-gpu-fence.py, test-gpu-submit.py, test-schedule.py, test-dpu.py and test-rows.py. The tests cover completion and fault handling, pause and relock accounting, queue handoff, timer classification, asymmetric splits, invalid seams, bank reuse, capture and both orders of worker completion. Host coverage also included 576 row jobs, 2,688 video cases, 11,616 scaling cases, CPU, GPU speed, VSync, touch and 59 parser tests. Historical replay retained 3,498 and 3,322 producer records respectively. Device performance, visual quality, power and shutdown remain pending for this round.

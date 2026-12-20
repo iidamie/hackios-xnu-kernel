@@ -37,6 +37,7 @@ uint32_t adreno8_context_submit(const uint64_t *addresses, const uint32_t *words
 uint32_t adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count);
 /* Completion requires EOP memory and healthy transport/device state. */
 bool adreno8_context_done(uint32_t timestamp);
+void adreno8_context_take_completion_counts(uint32_t *reads, uint32_t *reuses);
 uint32_t adreno8_context_last(void);
 uint32_t adreno8_context_last_slot(uint32_t slot);
 uint32_t adreno8_context_retired(void);

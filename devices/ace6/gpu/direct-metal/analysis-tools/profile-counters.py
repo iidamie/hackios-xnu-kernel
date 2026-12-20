@@ -55,8 +55,9 @@ def producer_blocking_counters(folder, text, describe, write_csv):
     """Attribute long producer intervals to their longest scheduler sleep."""
     pattern = (r'tl: stall ([bs]) (\d+) tid (\d+) prev ([bs]) (\d+) from (\d+) at (\d+) '
                r'count (\d+) wait (\d+) wake (\d+) hint (\d+) result (-?\d+) by (\d+) msg ([01])/(-?\d+)\b'
-               r'(?: src ([iuck])/([iuck])/(\d+)/(\d+)\b)?')
-    sources = {'i': 'interrupt', 'u': 'user_task', 'c': 'thread_call', 'k': 'kernel_thread'}
+               r'(?: src ([iuckem])/([iuckem])/(\d+)/(\d+)\b(?: tc (-?\d+)\b)?)?')
+    sources = {'i': 'interrupt', 'u': 'user_task', 'c': 'thread_call', 'k': 'kernel_thread',
+               'e': 'kqueue_timer', 'm': 'mach_timer'}
     # The longest sleep after SwapEnd N appears at the next checkpoint of
     # that thread. An overlapping SwapBegin on another thread is not evidence.
     values = {}
@@ -80,7 +81,7 @@ def producer_blocking_counters(folder, text, describe, write_csv):
     rows = []
     for entry, (candidates, writers) in values.items():
         (phase, swap, tid, previous_phase, previous_swap, start, end, count,
-         wait, wake, hint, result, waker, received, message, source, last_source, last_tid, last) = entry
+         wait, wake, hint, result, waker, received, message, source, last_source, last_tid, last, callback) = entry
         start, end, wait, wake = map(int, (start, end, wait, wake))
         sleep = wake - wait
         after_wake = end - wake
@@ -96,6 +97,7 @@ def producer_blocking_counters(folder, text, describe, write_csv):
                          wait_result=int(result), waker_tid=int(waker), received_message=int(received),
                          waker_source=sources.get(source), last_source=sources.get(last_source) if final is not None else None,
                          last_waker_tid=int(last_tid) if final is not None else None, last_wake_us=final,
+                         callback_to_wake_us=int(callback) if callback and int(callback) >= 0 else None,
                          after_last_wake_us=end-final if final is not None else None,
                          message_id=int(message), queue_overlap_us=overlap[0] if len(overlap) == 1 else None,
                          reuse_sleep_us=sleep if len(writers) == 1 else None))
@@ -224,23 +226,56 @@ def display_fence_details(folder, text, describe, write_csv):
                 lock=describe([row['lock_us'] for row in rows]))
 
 
+def client_fence_intervals(segment):
+    """Pair the post-lock F entry with the same ioctl's slow return."""
+    pattern = r'tl: ([Ff]) (\d+) (\d+) fence (\d+)(?: (\d+))? at (\d+)\b'
+    pending, intervals = {}, {}
+    for kind, pid, tid, value, patience, stamp in re.findall(pattern, segment):
+        key = pid, tid
+        end = int(stamp)
+        if kind == 'F' and patience:
+            pending[key] = int(value), end
+        elif kind == 'f' and not patience:
+            fence, start = pending.pop(key, (0, 0))
+            # The duration starts before gpuLockIoctl. Exclude time spent
+            # acquiring that lock. Independent us truncations can differ by one.
+            if fence and end - int(value) - 1 <= start < end:
+                intervals.setdefault(fence, []).append((start, end))
+    return intervals
+
+
 def display_fence_waits(folder, text, describe, write_csv):
     """Separate presenter lock, GPU fence and cache-maintenance time for each displayed surface."""
     pattern = (r'tl: display-fence swap (\d+) sid (\d+) fence (\d+) lock (\d+) gpu (\d+) '
                r'cache (\d+) status ([01]) at (\d+)\b')
-    samples = {tuple(map(int, match)) for match in re.findall(pattern, text)}
-    fields = ['swap', 'sid', 'fence', 'lock_us', 'gpu_us', 'cache_us', 'status', 'end_us', 'total_us', 'start_us']
+    samples = {}
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        displays = re.findall(pattern, segment)
+        if not displays:
+            continue
+        clients = client_fence_intervals(segment)
+        for match in displays:
+            sample = tuple(map(int, match))
+            _, _, fence, _, gpu_us, cache_us, _, end_us = sample
+            end = end_us - cache_us
+            start = end - gpu_us
+            # Several clients can overlap the same display wait. Count it once.
+            overlaps = any(max(start, a) < min(end, b) for a, b in clients.get(fence, ()))
+            samples[sample] = overlaps or samples.get(sample, False)
+    fields = ['swap', 'sid', 'fence', 'lock_us', 'gpu_us', 'cache_us', 'status', 'end_us',
+              'total_us', 'start_us', 'client_overlap']
     rows = []
-    for swap, sid, fence, lock_us, gpu_us, cache_us, status, end_us in samples:
+    for (swap, sid, fence, lock_us, gpu_us, cache_us, status, end_us), overlaps in samples.items():
         total_us = lock_us + gpu_us + cache_us
         rows.append(dict(swap=swap, sid=sid, fence=fence, lock_us=lock_us, gpu_us=gpu_us,
                          cache_us=cache_us, status=status, end_us=end_us, total_us=total_us,
-                         start_us=end_us - total_us))
+                         start_us=end_us - total_us, client_overlap=int(overlaps)))
     if not rows:
         return None
     rows.sort(key=lambda row: (row['end_us'], row['swap'], row['sid']))
     write_csv(folder/'display-fence-waits.csv', fields, rows)
     return dict(samples=len(rows), failures=sum(row['status'] != 1 for row in rows),
+                client_overlaps=sum(samples.values()),
                 total=describe([row['total_us'] for row in rows]),
                 lock=describe([row['lock_us'] for row in rows]),
                 gpu=describe([row['gpu_us'] for row in rows]),
@@ -395,20 +430,20 @@ def display_worker_counters(folder, text, describe, write_csv):
 def display_stage_counters(folder, text, write_csv):
     """Count complete, unambiguous presenter windows once across USB snapshots."""
     pattern = (r'tl: stage at (\d+) mode (native|blend_dpu|rgb_dpu|rgb_hybrid) frames (\d+) '
-               r'partial (\d+) matched (\d+) bytes (\d+) dpu (\d+) cpu (\d+) end\b')
+               r'partial (\d+) matched (\d+) bytes (\d+) dpu (\d+) cpu (\d+)(?: inset (\d+))? end\b')
     windows = {}
     for match in re.finditer(pattern, text):
         key = int(match[1]), match[2]
-        windows.setdefault(key, set()).add(tuple(map(int, match.groups()[2:])))
+        windows.setdefault(key, set()).add(tuple(map(int, match.groups('0')[2:])))
     fields = ['frames', 'partial_frames', 'matched_pitch_frames', 'staged_bytes',
-              'dpu_layer_pixels', 'cpu_layer_pixels']
+              'dpu_layer_pixels', 'cpu_layer_pixels', 'inset_video_frames']
     rows, groups = [], {}
     for (stamp, mode), samples in sorted(windows.items()):
         if len(samples) != 1:
             continue
         values = next(iter(samples))
-        frames, partial, matched, staged, dpu, cpu = values
-        if not frames or not staged or max(partial, matched) > frames:
+        frames, partial, matched, staged, dpu, cpu, inset = values
+        if not frames or not staged or max(partial, matched, inset) > frames or (inset and mode != 'blend_dpu'):
             continue
         if (mode == 'native') != (dpu == 0) or (mode == 'rgb_hybrid') != (cpu > 0):
             continue
@@ -429,6 +464,11 @@ def profile_counters(folder, text, describe, write_csv):
     display = sorted(set(tuple(map(int, row)) for row in re.findall(
         r'tl: display at (\d+) ticks (\d+) sent (\d+) missed (\d+) late (\d+) lost (\d+) mix ([01])\b', text)))
     summary = {}
+    completions = set(re.findall(r'tl: eop at (\d+) reads (\d+) reused (\d+) end\b', text))
+    if completions:
+        summary['gpu_completion'] = dict(windows=len(completions),
+                                         reads=sum(int(row[1]) for row in completions),
+                                         reused=sum(int(row[2]) for row in completions))
     workers = display_worker_counters(folder, text, describe, write_csv)
     if workers:
         summary['display_workers'] = workers

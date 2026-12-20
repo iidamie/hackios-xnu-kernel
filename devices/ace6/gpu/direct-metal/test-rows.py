@@ -45,10 +45,13 @@ template <typename F> static void await(F ready) {
     }
 }
 struct Stopped {};
-struct IOLock { std::mutex mutex; std::condition_variable changed; bool stop = false; };
+struct IOLock { std::mutex mutex; std::condition_variable changed; bool stop = false; unsigned joins = 0; };
 static void IOLockLock(IOLock *lock) { lock->mutex.lock(); }
 static void IOLockUnlock(IOLock *lock) { lock->mutex.unlock(); }
-static void IOLockWakeup(IOLock *lock, void *, bool) { lock->changed.notify_all(); }
+static void IOLockWakeup(IOLock *lock, void *, bool one) {
+    if (one) lock->joins++;
+    lock->changed.notify_all();
+}
 static void IOLockSleep(IOLock *lock, void *, int) {
     std::unique_lock<std::mutex> held(lock->mutex, std::adopt_lock);
     if (!lock->stop)
@@ -100,6 +103,7 @@ struct IOMobileFramebuffer {
     IOLock lock;
     IOLock *fHelperLock = &lock;
     unsigned fThreads, fHelpersBusy = 0, fHelpersStarted = 0;
+    bool fPresenterWaiting = false;
     uint64_t fHelperGeneration = 0;
     RowJob *fHelperJob = nullptr;
     uint32_t *fHelperBlend[7] = {}, *fIslandRow[8] = {};
@@ -168,7 +172,7 @@ static void check_jobs() {
                 c.verify(c.ui, job.by0, job.by1);
                 c.verify(c.y, 0, job.video ? 715 : 0);
                 c.verify(c.uv, 0, job.video ? 357 : 0);
-                assert(!fb.fHelpersBusy);
+                assert(!fb.fHelpersBusy && !fb.fPresenterWaiting);
                 if (job.drawShares) assert(!job.topTime && !job.topRows);
                 c.sourceHeld = false;
                 jobs++;
@@ -181,7 +185,7 @@ static void check_jobs() {
         IOLockLock(fb.fHelperLock);
         fb.fHelperJob = &job; fb.fHelpersBusy = threads - 1; fb.fHelperGeneration++;
         IOLockWakeup(fb.fHelperLock, &fb.fHelperGeneration, false);
-        while (fb.fHelpersBusy) IOLockSleep(fb.fHelperLock, &fb.fHelpersBusy, THREAD_UNINT);
+        joinPanelHelpers(fb.fHelperLock, fb.fHelpersBusy, fb.fPresenterWaiting);
         IOLockUnlock(fb.fHelperLock);
         for (unsigned i = 1; i < threads; i++) assert(job.hashCount[i] == 1);
         assert(job.nextShare == 1234);
@@ -206,10 +210,15 @@ static void check_imbalance(unsigned slow) {
         returned = true;
     });
     await([&] { return c.entered && c.touches == 2816 - 64; });
+    await([&] {
+        std::lock_guard<std::mutex> held(fb.lock.mutex);
+        return slow ? fb.fPresenterWaiting : !fb.fHelpersBusy;
+    });
     // One worker retains a source-dependent piece. The call cannot publish or return.
     assert(!returned && c.sourceHeld);
     c.released = true;
     presenter.join();
+    assert(fb.lock.joins == (slow ? 1u : 0u));
     assert(returned && !c.sourceHeld);
     assert(job.shareDrawn[slow] == 1 && job.shareDrawn[slow ^ 1] == 43);
     c.verify(c.ui, job.by0, job.by1);

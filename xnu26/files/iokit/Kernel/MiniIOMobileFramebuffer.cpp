@@ -259,7 +259,7 @@ struct YuvJob;
 struct RowTiming {
 	enum Path { Unmeasured, Native, Video, Rgb, Hybrid, PathCount } path;
 	uint32_t stagedBytes, dpuPixels, cpuPixels;
-	bool matchedPitch;
+	bool matchedPitch, insetVideo;
 	const char *mode;
 	uint64_t dirty, draw;
 	uint32_t band;
@@ -323,7 +323,7 @@ public:
 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
 	uint32_t        fStatFrames;
 	struct {
-		uint32_t frames, partial, matched;
+		uint32_t frames, partial, matched, inset;
 		uint64_t bytes, dpu, cpu;
 	} fStage[RowTiming::PathCount];
 	uint64_t        fStatSince, fStatDrawing;
@@ -435,6 +435,7 @@ public:
 	struct RowJob * fHelperJob;
 	uint64_t        fHelperGeneration;
 	unsigned        fHelpersBusy, fHelpersStarted;
+	bool            fPresenterWaiting;      /* protected by fHelperLock */
 	uint32_t *      fHelperBlend[7];
 	uint32_t *      fIslandRow[8];          /* a panel row per drawer (0 the presenter) for the island's rows: drawRows() */
 	bool ensureRecBuffer(uint32_t wantMB);
@@ -1064,6 +1065,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		stage.frames++;
 		stage.partial += (layers & ~set) != 0;
 		stage.matched += row_timing.matchedPitch;
+		stage.inset += row_timing.insetVideo;
 		stage.bytes += row_timing.stagedBytes;
 		stage.dpu += row_timing.dpuPixels;
 		stage.cpu += row_timing.cpuPixels;
@@ -1093,8 +1095,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			for (unsigned i = 1; i < RowTiming::PathCount; ++i) {
 				auto &stage = fStage[i];
 				if (!stage.frames) continue;
-				annibale_tl("tl: stage at %llu mode %s frames %u partial %u matched %u bytes %llu dpu %llu cpu %llu end\n",
-				    micros(drawn), paths[i], stage.frames, stage.partial, stage.matched, stage.bytes, stage.dpu, stage.cpu);
+				annibale_tl("tl: stage at %llu mode %s frames %u partial %u matched %u bytes %llu dpu %llu cpu %llu inset %u end\n",
+				    micros(drawn), paths[i], stage.frames, stage.partial, stage.matched, stage.bytes, stage.dpu, stage.cpu, stage.inset);
 				stage = {};
 			}
 		}

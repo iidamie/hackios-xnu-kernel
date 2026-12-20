@@ -21,7 +21,8 @@
 struct mix_geometry {
 	uint32_t width, height, pitch, top, rows, matrix;
 	bool full, rgb;
-	uint32_t left, offset;  /* byte offset inside this primary slot's auxiliary half */
+	uint32_t left, output_width;
+	uint32_t offset;  /* byte offset inside this primary slot's auxiliary half */
 	/* VIG needs an even NV12 fetch height. QSEED uses the visible height. */
 	uint32_t fetch_rows() const { return (height + 1u) & ~1u; }
 };
@@ -229,14 +230,16 @@ static void
 mix_configure_nv12(unsigned p, const mix_geometry &g)
 {
 	const uint32_t vig = FLIP_MDP + flipPipe[p].base, q = vig + FLIP_QSEED3_OFFSET;
-	const uint32_t src = (g.fetch_rows() << 16) | (g.width / 2);
-	const uint32_t out = (g.rows << 16) | MIX_HALF;
+	const uint32_t left_out = MIX_HALF - g.left;
+	const uint32_t left_src = left_out * g.width / g.output_width;
+	const uint32_t src = (g.fetch_rows() << 16) | (p ? g.width - left_src : left_src);
+	const uint32_t out = (g.rows << 16) | (p ? g.output_width - left_out : left_out);
 	const uint32_t panel = (flip.rows << 16) | MIX_HALF;
-	mix_pipe(vig, src, p * (g.width / 2), out, (g.top << 16) | (p * MIX_HALF), g.pitch * 0x10001u, true);
+	mix_pipe(vig, src, p * left_src, out, (g.top << 16) | (p ? MIX_HALF : g.left), g.pitch * 0x10001u, true);
 	mix_pipe(mix_dma(p), panel, p * MIX_HALF, panel, p * MIX_HALF, FLIP_ACE6_ROW_BYTES, false);
 	/* Each half starts at an even source column. The Y and UV grids
 	 * both start on a sample at the split, including odd output heights. */
-	uint32_t h = ((uint64_t)g.width << FLIP_QSEED3_PHASE_SHIFT) / MIX_WIDTH;
+	uint32_t h = ((uint64_t)g.width << FLIP_QSEED3_PHASE_SHIFT) / g.output_width;
 	uint32_t v = ((uint64_t)g.height << FLIP_QSEED3_PHASE_SHIFT) / g.rows;
 	flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_H, 0);
 	flip_wr(q + FLIP_QSEED3_PHASE_INIT_Y_V, 0);
@@ -313,7 +316,8 @@ dpu_mix_commit(void)
 	if (!dpuMix.active && !dpuMix.prepared) return;
 	flip.flush |= flipPipe[4].flush | flipPipe[5].flush | dimFlush[0] | dimFlush[1];
 	const auto &a = dpuMix.current, &b = dpuMix.next;
-	bool changed = a.rgb != b.rgb || a.left != b.left || a.pitch != b.pitch || a.width != b.width || a.height != b.height || a.top != b.top ||
+	bool changed = a.rgb != b.rgb || a.left != b.left || a.output_width != b.output_width ||
+	    a.pitch != b.pitch || a.width != b.width || a.height != b.height || a.top != b.top ||
 	    a.rows != b.rows || a.matrix != b.matrix || a.full != b.full;
 	if (dpuMix.active != dpuMix.prepared || changed) {
 		for (unsigned p = 0; p < 2; p++) {

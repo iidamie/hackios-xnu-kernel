@@ -42,6 +42,14 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(rows[0]['observed_moves_after_previous_latch'], '')
             self.assertEqual(rows[0]['first_observed_move_sent_us'], '')
 
+    def test_inset_video(self):
+        window = 'tl: stage at 21 mode blend_dpu frames 4 partial 0 matched 1 bytes 800 dpu 80 cpu 0 inset 2 end\n'
+        with tempfile.TemporaryDirectory() as temp:
+            log = window * 2 + window.replace('blend_dpu', 'rgb_dpu') + window.replace('21', '22').replace('inset 2', 'inset 5')
+            report = P['profile_counters'](Path(temp), log)['display_staging']
+            self.assertEqual(report['samples'], 1)
+            self.assertEqual(report['by_mode']['blend_dpu']['inset_video_frames'], 2)
+
     def test_staging_windows_by_mode(self):
         native = 'tl: stage at 11 mode native frames 3 partial 0 matched 2 bytes 42739200 dpu 0 cpu 0 end\n'
         hybrid = 'tl: stage at 11 mode rgb_hybrid frames 1 partial 1 matched 0 bytes 15000000 dpu 7 cpu 9 end\n'
@@ -227,6 +235,18 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(queue[0]['swap'], '54')
             self.assertEqual(queue[0]['wait_us'], '3000')
 
+    def test_timer_wake_source(self):
+        event = ('tl: stall s 54 tid 42 prev s 53 from 1000 at 40000 count 2 wait 1200 wake 32000 '
+                 'hint 2 result 0 by 23 msg 0/0 src e/m/77/39971 tc 25\n')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            P['profile_counters'](folder, event + event.replace('54', '55').replace('tc 25', 'tc -1'))
+            rows = list(csv.DictReader((folder/'producer-blocks.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['waker_source'], 'kqueue_timer')
+            self.assertEqual(rows[0]['last_source'], 'mach_timer')
+            self.assertEqual(rows[0]['callback_to_wake_us'], '25')
+            self.assertEqual(rows[1]['callback_to_wake_us'], '')
+
     def test_queue_sleep_overlap_and_reuse(self):
         stall = ('tl: stall s 145 tid 516 prev s 144 from 1000 at 40000 count 3 wait 1100 wake 35000 '
                  'hint 0 result 0 by 170 msg 0/0\n')
@@ -291,6 +311,28 @@ class PerformanceTests(unittest.TestCase):
             rows = list(csv.DictReader((folder/'display-fence-waits.csv').read_text().splitlines()))
             self.assertEqual(rows[0]['swap'], '144')
             self.assertEqual(rows[0]['start_us'], '67952')
+
+    def test_same_fence_overlap_excludes_lock_cache_and_log_gaps(self):
+        display = 'tl: display-fence swap 54 sid 9 fence 33 lock 5000 gpu 8000 cache 3000 status 1 at 20000\n'
+        entry = 'tl: F 7 98 fence 33 1000 at 15000\n'
+        exit_line = 'tl: f 7 98 fence 12000 at 18000\n'
+        gap = '\n--- snapshot discontinuity ---\n'
+        with tempfile.TemporaryDirectory() as temp:
+            def count(text):
+                return P['profile_counters'](Path(temp), text)['display_fence_waits']['client_overlaps']
+            self.assertEqual(count((entry + exit_line + display) * 2), 1)
+            for other in (entry.replace('33', '34'), entry.replace('98', '99'), entry.replace('7 ', '8 '),
+                          entry.replace('15000', '17000'), entry.replace('15000', '5000'), entry + gap):
+                self.assertEqual(count(other + exit_line + display), 0)
+            self.assertEqual(count(entry + exit_line + gap + display), 0)
+            self.assertEqual(count(entry.replace('15000', '6000') + exit_line.replace('18000', '9000') + display), 0)
+
+    def test_gpu_completion_windows(self):
+        line = 'tl: eop at 1000 reads 41 reused 9 end\n'
+        with tempfile.TemporaryDirectory() as temp:
+            log = line * 2 + line.replace('1000', '2000') + line[:-5]
+            report = P['profile_counters'](Path(temp), log)
+            self.assertEqual(report['gpu_completion'], dict(windows=2, reads=82, reused=18))
 
     def test_presenter_fence_details_separate_pause_and_lock(self):
         line = ('tl: fence-detail swap 144 sid 71 checks 3 pauses 3 first 101000 last 102000 finish 103000 '

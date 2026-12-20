@@ -52,7 +52,7 @@ struct adreno8_context_slot {
 	enum context_state state;
 	struct adreno8_memory *queue, *timestamps, *user_record;
 	vm_offset_t queue_view, timestamp_view;
-	uint32_t last, sequence;
+	uint32_t last, sequence, observed_eop;
 	uint32_t fault_count, last_fault_ts, last_fault_err;
 	uint64_t checked;
 };
@@ -276,6 +276,7 @@ context_register_slot(uint32_t slot)
 	pointers[8] = s->queue->gmu_address;
 	if (!adreno8_hfi_send(134, pointers, 9, "context pointers"))
 		return context_slot_fail(slot, "pointer ACK");
+	s->observed_eop = 0;
 	s->state = CONTEXT_REGISTERED;
 	return true;
 }
@@ -300,6 +301,7 @@ context_unregister_slot(uint32_t slot, bool isolate_on_fail)
 	uint32_t write = adreno8_rd(s->queue_view + 24);
 	adreno8_wr(s->queue_view + 20, write);
 	adreno8_settle();
+	s->observed_eop = 0;
 	s->state = CONTEXT_PREPARED;
 	return true;
 }
@@ -318,11 +320,23 @@ context_queue_indices(struct adreno8_context_slot *s, uint32_t slot, uint32_t *r
 	return true;
 }
 
+/* Serialized with submission and completion checks. Count operations in
+ * the submission statistics window, including repeated waits by one client. */
+static uint32_t completion_reads, completion_reuses;
+
+void
+adreno8_context_take_completion_counts(uint32_t *reads, uint32_t *reuses)
+{
+	*reads = completion_reads;
+	*reuses = completion_reuses;
+	completion_reads = completion_reuses = 0;
+}
+
 /*
- * Every wait asks here every 100 us, and so does every program that polls a fence. The health
- * checks behind an answer read the SMMU fault registers of three contexts, the GMU's interrupt
- * state, the HFI queues and the context queue; they run at most once per CONTEXT_CHECK_NS, while
- * the timestamp is read every time.
+ * The presenter and the client can wait on the same fence. Under the GPU
+ * lock, reuse only an exact EOP already read from this registered queue.
+ * A different target always samples hardware. The periodic transport and
+ * queue checks force a fresh sample even on an exact match.
  */
 bool
 adreno8_context_done(uint32_t timestamp)
@@ -340,12 +354,19 @@ adreno8_context_done(uint32_t timestamp)
 	if (s->checked == 0 || since >= CONTEXT_CHECK_NS) {
 		if (!context_slot_health(slot)) return false;
 		if (!adreno8_hfi_poll()) return context_fail("completion transport");
+		/* Draining HFI may isolate just this context. */
+		if (s->state == CONTEXT_FAILED) return false;
 		if (!context_queue_indices(s, slot, &read, &write)) return false;
 		s->checked = now;
+	} else if (s->state == CONTEXT_REGISTERED && s->observed_eop == ts) {
+		completion_reuses++;
+		return true;
 	}
 	adreno8_settle();
 	uint32_t eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+	completion_reads++;
 	if (context_ts_before(s->last, eop)) return context_slot_fail(slot, "EOP exceeds submitted timestamp");
+	s->observed_eop = eop;
 	return !context_ts_before(eop, ts);
 }
 
@@ -355,11 +376,11 @@ context_wait_slot(uint32_t slot, uint32_t raw_ts)
 	struct adreno8_context_slot *s = &context_slots[slot];
 	uint32_t fence = context_encode_fence(slot, raw_ts);
 	uint64_t start = mach_absolute_time(), elapsed;
-	uint32_t seen = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+	uint32_t seen = s->observed_eop;
 
 	while (!adreno8_context_done(fence)) {
 		if (context_failed || s->state == CONTEXT_FAILED) return false;
-		uint32_t eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+		uint32_t eop = s->observed_eop;
 		if (eop != seen) {
 			seen = eop;
 			start = mach_absolute_time();
@@ -610,7 +631,10 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	aligned = (length + 3) & ~3u;
 	if (!context_room(s, slot, aligned, &write)) return 0;
 	timestamp = s->last + 1;
-	if (!timestamp || (adreno8_gpu8_preempt && timestamp > CONTEXT_FENCE_TS_MASK)) timestamp = 1;
+	if (!timestamp || (adreno8_gpu8_preempt && timestamp > CONTEXT_FENCE_TS_MASK)) {
+		timestamp = 1;
+		s->observed_eop = 0;
+	}
 	s->sequence = (s->sequence + 1) & 0xfff;
 	msg[0] = 130u | length << 8 | s->sequence << 20;
 	msg[1] = s->id;
@@ -807,6 +831,7 @@ adreno8_context_reset_for_recovery(void)
 		if (s->state == CONTEXT_COLD)
 			continue;
 		s->checked = 0;
+		s->observed_eop = 0;
 		if (s->queue_view) {
 			adreno8_wr(s->queue_view + 20, 0);
 			adreno8_wr(s->queue_view + 24, 0);

@@ -7,6 +7,9 @@ import tempfile
 kernel = Path(__file__).resolve().parents[4] / 'xnu26/files/osfmk/kern'
 source = (kernel / 'DirectSchedule.inc').read_text()
 producer = (kernel / 'DirectProducer.inc').read_text()
+wrappers = (kernel / 'DirectMachTimer.c', kernel.parents[1] / 'bsd/kern/DirectEventTimer.c',
+            kernel / 'DirectThreadCall.c')
+callbacks = '\n'.join(path.read_text().split('#include', 1)[1].split('\n', 1)[1] for path in wrappers)
 begin = source.index('extern void hakios_tl')
 code = source[begin:source.index('#endif', begin)]
 head = r'''
@@ -50,6 +53,13 @@ static bool interrupts = true, expected_interrupts;
 static char line[512];
 static boolean_t ml_set_interrupts_enabled(boolean_t on) { bool old = interrupts; interrupts = on; return old; }
 static thread_t current_thread(void) { assert(!interrupts); return running; }
+typedef void (*thread_call_func_t)(void);
+static void mk_timer_expire(void) {}
+static void filt_timerexpire(void) {}
+static void other_call(void) {}
+struct thread_call_thread_state { void *thc_call; uint64_t thc_call_start; thread_call_func_t thc_func; };
+#define THREAD_TAG_CALLOUT 1
+#define thread_get_tag_internal(t) ((t) == &other ? THREAD_TAG_CALLOUT : 0)
 #define current_processor() (&processor)
 static struct recount_times_mach recount_current_thread_times(void) {
     assert(!interrupts); return (struct recount_times_mach){60, 40};
@@ -103,7 +113,15 @@ int main(void) {
     msg.msgh_id = 98;
     running = &other;
     other.task = kernel_task;
-    other.thc_state = &msg;
+    struct thread_call_thread_state worker = {NULL, 18475, other_call};
+    other.thc_state = &worker;
+    uint64_t started = 0;
+    assert(direct_call_source(&started) == 'k' && !started);
+    worker.thc_call = (void *)1;  // The original call may have been freed.
+    assert(direct_call_source(&started) == 'c' && started == 18475);
+    worker.thc_func = mk_timer_expire;
+    assert(direct_call_source(&started) == 'm');
+    worker.thc_func = filt_timerexpire;
     thread.last_run_time = 18100;
     producer_unblock(&thread, 18500, THREAD_AWAKENED, false);
     producer_unblock(&other, 19900, THREAD_AWAKENED, false);
@@ -116,10 +134,10 @@ int main(void) {
     now = 20000;
     running = &thread;
     direct_schedule_sample(54, false, 120);
-    assert(!strcmp(stall, "tl: stall b 54 tid 23 prev b 53 from 1000 at 20000 count 2 wait 1100 wake 18000 hint 2 result 0 by 42 msg 1/-33 src u/c/77/18500\n"));
+    assert(!strcmp(stall, "tl: stall b 54 tid 23 prev b 53 from 1000 at 20000 count 2 wait 1100 wake 18000 hint 2 result 0 by 42 msg 1/-33 src u/e/77/18500 tc -1\n"));
     running = &submitter;
     direct_schedule_sample(54, true, 120);
-    assert(!strcmp(stall, "tl: stall s 54 tid 42 prev s 53 from 1200 at 20000 count 1 wait 1300 wake 19000 hint 2 result 1 by 0 msg 0/0 src i/i/0/19000\n"));
+    assert(!strcmp(stall, "tl: stall s 54 tid 42 prev s 53 from 1200 at 20000 count 1 wait 1300 wake 19000 hint 2 result 1 by 0 msg 0/0 src i/i/0/19000 tc -1\n"));
     stall[0] = 0;
     interrupts = false;
     submitter.last_run_time = 21000;
@@ -132,6 +150,17 @@ int main(void) {
     direct_schedule_sample(55, true, 120);
     assert(!stall[0]);
     interrupts = false;
+    running = &other;
+    submitter.last_run_time = 61000;
+    now = 79000;
+    worker.thc_call_start = now - 25;
+    producer_unblock(&submitter, now, THREAD_AWAKENED, false);
+    running = &submitter;
+    now = 80000;
+    interrupts = true;
+    direct_schedule_sample(56, true, 120);
+    assert(strstr(stall, "src e/e/77/79000 tc 25\n"));
+    interrupts = false;
     producer_release(&submitter);
     assert(!producer_find(submitter.tid, false));
     assert(!producer_take(999, 1, false, now).since);
@@ -143,7 +172,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='ace6-schedule-test-') as tmp:
     path = Path(tmp)
     fixture = path / 'schedule.c'
-    fixture.write_text(head + producer + code + checks)
+    fixture.write_text(head + callbacks + producer + code + checks)
     for cc in ('clang', 'gcc'):
         subprocess.run([cc, '-std=gnu11', '-Wall', '-Werror', '-fsanitize=address,undefined',
                         '-no-pie', str(fixture), '-o', str(path/'test')], check=True)

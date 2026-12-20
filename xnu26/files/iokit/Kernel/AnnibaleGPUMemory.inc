@@ -145,7 +145,7 @@ AnnibaleGPUUserClient::reap(struct gpu_garbage * garbage, uint32_t budget)
 		    (garbage->memory_count >= budget || garbage->surface_count >= budget)))) {
 			break;
 		}
-		if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_done(left->fence)) {
+		if (gGPUReported || !annibale_gpu_done(left->fence)) {
 			i++;
 			continue;
 		}
@@ -299,7 +299,7 @@ AnnibaleGPUUserClient::lastUse(uint32_t handle)
 		return fence;
 	}
 	/* Cross-slot fences encode different ring timestamps; never replace an in-flight fence with a retired one. */
-	if (!annibale_gpu_ready() || !annibale_gpu_done(fence)) {
+	if (!annibale_gpu_done(fence)) {
 		return fence;
 	}
 	return drawn;

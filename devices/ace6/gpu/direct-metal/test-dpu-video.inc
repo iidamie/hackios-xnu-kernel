@@ -31,7 +31,15 @@ static void check_pending_video() {
     fb.fThreads = 2;
     fb.fHelpersStarted = 1;
     for (unsigned i = 1; i <= 8; i++) {
+        // The primary slot, auxiliary bank and destination can change independently.
+        // For x=318 and width=954 the source split is 424 + 848. Change only the
+        // output width on the next frame to exercise the CTL geometry key.
+        unsigned left = i == 4 || i == 5 ? 318 : i >= 6 ? 106 : 0;
+        unsigned output = i == 4 ? 954 : i == 5 ? 636 : width - 2 * left;
+        unsigned dest[] = {left, top, output, rows};
+        memcpy(swap + SWAP_DEST(2), dest, sizeof(dest));
         memset(pixels.data(), i == 8 ? 235 : 16 + i, yBytes);
+        if (i == 8) memset(pixels.data() + width / 2, 16, width / 2);
         ui[0] = i;
         reserveDisplayReads(surfaces);
         EarlyVideo early = {};
@@ -51,6 +59,15 @@ static void check_pending_video() {
             flip.probe_auto = 1;
             assert(stage() == SWAP_LAYERS);
             flip.probe_auto = 0;
+            // The 425+424 rectangle splits at luma column 633, halfway through a UV pair.
+            const int invalid[][2] = {{0, 600}, {636, 636}, {1, 1269}, {318, 953},
+                                      {425, 424}, {-1, 1272}, {0, 1273}};
+            for (const auto &rejected : invalid) {
+                int rect[] = {rejected[0], (int)top, rejected[1], (int)rows};
+                memcpy(swap + SWAP_DEST(2), rect, sizeof(rect));
+                assert(stage() == SWAP_LAYERS);
+            }
+            memcpy(swap + SWAP_DEST(2), dest, sizeof(dest));
             assert(video.shownReading == 1 && foreground.shownReading == 1);
         }
         unsigned released = stage();
@@ -85,6 +102,8 @@ static void check_pending_video() {
         fb.showLayers(swap, surfaces, 2, false, &drawn, &recorded, &black, &timing, true,
                       staged ? &early.job : nullptr);
         assert(drawn == 6 && !black && !recorded && timing.path == RowTiming::Video);
+        assert(timing.dpuPixels == output * rows);
+        assert(timing.insetVideo == (output != width));
         releaseDisplayReads(surfaces, released);
         assert(!video.shownReading && !foreground.shownReading);
         flip_present(i);
@@ -95,15 +114,31 @@ static void check_pending_video() {
         flip_program(flip.shown); // watchdog replay uses the same bank
         for (unsigned p = 0; p < 2; ++p) {
             auto vig = FLIP_MDP + flipPipe[p].base;
+            unsigned split = (MIX_HALF - left) * width / output;
+            unsigned src = p ? width - split : split;
+            unsigned out = p ? left + output - MIX_HALF : MIX_HALF - left;
+            auto q = vig + FLIP_QSEED3_OFFSET;
+            assert(flip_rd(vig + FLIP_SSPP_SRC_XY) == p * split);
+            assert(flip_rd(vig + FLIP_SSPP_SRC_SIZE) == (716u << 16 | src));
+            assert(flip_rd(vig + FLIP_SSPP_OUT_XY) == (top << 16 | (p ? MIX_HALF : left)));
+            assert(flip_rd(q + FLIP_QSEED3_DST_SIZE) == (rows << 16 | out));
+            assert(flip_rd(q + FLIP_QSEED3_SRC_SIZE_UV) == (358u << 16 | src / 2));
+            assert(flip_rd(q + FLIP_QSEED3_PHASE_STEP_Y_H) == ((uint64_t)width << FLIP_QSEED3_PHASE_SHIFT) / output);
+            assert(flip_rd(mix_dma(p) + FLIP_SSPP_OUT_SIZE) == (height << 16 | MIX_HALF));
             assert(flip_rd(vig + FLIP_SSPP_SRC0_ADDR) == dpuMix.video_pa + offset);
             assert(flip_rd(vig + MIX_SSPP_ADDR1) == dpuMix.video_pa + offset + 716 * pitch);
         }
     }
     latch();
     assert(flip_retire(0) && dpuMix.current.offset == bank);
-    assert(dpu_mix_sample(0, top, 0) == 0xffffffff);
+    for (unsigned x = 0; x < width; ++x) {
+        bool inside = x >= 106 && x < width - 106;
+        uint32_t expected = x < MIX_HALF ? 0xffffffffu : 0xff000000u;
+        assert(dpu_mix_sample(x, top, 0) == (inside ? expected : 0u));
+    }
     release_after = waits + 1;
     assert(dpu_mix_handback() && !dpuMix.active);
-    assert(flip.va[flip.shown][top * FLIP_ACE6_PITCH] == 255);
+    assert(flip.va[flip.shown][top * FLIP_ACE6_PITCH] == 0);
+    assert(flip.va[flip.shown][top * FLIP_ACE6_PITCH + 106 * 4] == 255);
     puts("NV12 live/pending banks, early release, timeout, replay, capture and handback passed");
 }

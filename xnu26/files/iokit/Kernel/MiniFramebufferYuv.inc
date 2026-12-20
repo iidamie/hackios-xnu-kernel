@@ -280,10 +280,15 @@ fbDrawYuvShare(const YuvJob *job, unsigned share, unsigned shares)
 	if (overlay || job->clearBackground) {
 		auto backgroundBand = [&](uint32_t first, uint32_t end) {
 			uint32_t stop = boundary(first, end, share + 1);
-			for (uint32_t y = boundary(first, end, share); y < stop; y++) {
-				uint8_t *row = dstBase + (size_t)y * dstRowBytes;
-				if (overlay) direct_panel_copy((uint32_t *)row, overlay + (size_t)y * overlayStride, dstW);
-				else direct_panel_clear(row, (size_t)dstW * 4u);
+			uint32_t start = boundary(first, end, share);
+			if (start == stop) return;
+			if (overlay) {
+				direct_panel_copy_rows(dstBase + (size_t)start * dstRowBytes, dstRowBytes,
+				    overlay + (size_t)start * overlayStride, overlayStride, dstW, stop - start);
+			} else {
+				for (uint32_t y = start; y < stop; y++) {
+					direct_panel_clear(dstBase + (size_t)y * dstRowBytes, (size_t)dstW * 4u);
+				}
 			}
 		};
 		backgroundBand(0, job->cy0);
@@ -454,13 +459,21 @@ dpu_mix_plan(YuvJob &job, bool early = false)
 {
 	if (!dpuMix.capable || !flip.ready || flip.pending != early || flip.rgb_triple || !job.overlay ||
 	    job.dstBase != flip.va[flip_next_slot()] || job.dstRowBytes != flip_native_stride(flip_next_slot(), FLIP_ACE6_ROW_BYTES) ||
-	    job.dstW != MIX_WIDTH || job.dstH != flip.rows || job.px0 != 0 || job.dw != MIX_WIDTH ||
+	    job.dstW != MIX_WIDTH || job.dstH != flip.rows || job.px0 < 0 || job.px0 + job.dw > MIX_WIDTH ||
 	    job.py0 < 0 || job.py0 + job.dh > flip.rows || job.sw < 16 || job.sh < 16 ||
 	    (job.sw & 3) || ((job.sx | job.sy) & 1) || job.sw > 4096 || job.sh > 4096 ||
 	    job.sw > 4 * job.dw || job.sh > 4 * job.dh || job.dw > 4 * job.sw || job.dh > 4 * job.sh) return false;
 	const auto &v = *job.view;
 	uint32_t w = job.sw, h = job.sh, pitch = (w + 63u) & ~63u;
-	mix_geometry plan = {w, h, pitch, (uint32_t)job.py0, (uint32_t)job.dh, v.matrix, v.fullRange, false, 0, 0};
+	/* Both mixers need a real video rectangle. Only split where the exact
+	 * source coordinate lands on a chroma pair, so both initial phases are
+	 * zero. Fractional seams use the existing software sampler. */
+	uint32_t left = job.px0, output = job.dw;
+	if (left + 16 > MIX_HALF || left + output < MIX_HALF + 16) return false;
+	uint32_t seam = (MIX_HALF - left) * w;
+	if (seam % (2 * output) || seam / output < 8 || w - seam / output < 8) return false;
+	mix_geometry plan = {w, h, pitch, (uint32_t)job.py0, (uint32_t)job.dh, v.matrix, v.fullRange,
+	    false, left, output, 0};
 	uint32_t fetch = plan.fetch_rows();
 	if (pitch * (fetch + fetch / 2) > MIX_VIDEO_BYTES || (job.sx + w) / 2 > v.uvW ||
 	    job.sx + w > v.yW || job.sy + h > v.yH || (job.sy + h) / 2 > v.uvH ||
@@ -488,15 +501,14 @@ static uint32_t
 dpu_mix_sample(uint32_t x, uint32_t y, uint32_t ui)
 {
 	const auto &g = dpuMix.current;
-	if (y < g.top || y >= g.top + g.rows) return ui;
+	if (y < g.top || y >= g.top + g.rows || x < g.left || x >= g.left + g.output_width) return ui;
 	const uint8_t *base = dpuMix.video + flip.shown * MIX_VIDEO_BYTES + g.offset;
 	if (g.rgb) {
-		if (x < g.left || x >= g.left + g.width) return ui;
 		const uint32_t *overlay = (const uint32_t *)(base + (y - g.top) * g.pitch);
 		return fbBlendPremulSrcOver(ui, overlay[x - g.left]);
 	}
 	if ((ui >> 24) == 255) return ui;
-	uint32_t sx = x * g.width / MIX_WIDTH, sy = (y - g.top) * g.height / g.rows;
+	uint32_t sx = (x - g.left) * g.width / g.output_width, sy = (y - g.top) * g.height / g.rows;
 	const uint8_t *uv = base + (g.fetch_rows() + sy / 2) * g.pitch + (sx & ~1u);
 	uint32_t rgb = fbYuvRgb<int32_t>(base[sy * g.pitch + sx], uv[0], uv[1], g.full, g.matrix);
 	return fbBlendPremulSrcOver(rgb | 0xff000000u, ui);
@@ -596,12 +608,12 @@ fbStagePendingVideo(EarlyVideo &early, const uint8_t *swap, MiniIOSurface **surf
 	int32_t src[4], dst[4];
 	memcpy(src, swap + SWAP_SOURCE(video), sizeof(src));
 	memcpy(dst, swap + SWAP_DEST(video), sizeof(dst));
-	if (dst[0] != 0 || dst[2] != (int32_t)MIX_WIDTH || dst[1] < 0 || dst[3] <= 0 ||
+	if (dst[0] < 0 || dst[2] <= 0 || (int64_t)dst[0] + dst[2] > MIX_WIDTH || dst[1] < 0 || dst[3] <= 0 ||
 	    (int64_t)dst[1] + dst[3] > flip.rows) return SWAP_LAYERS;
 	unsigned slot = flip_next_slot();
 	auto &job = early.job;
 	if (!fbPrepareYuv420(job, flip.va[slot], MIX_WIDTH, flip.rows, flip_native_stride(slot, FLIP_ACE6_ROW_BYTES),
-	    &view, src[0], src[1], src[2], src[3], 0, dst[1], dst[2], dst[1] + dst[3],
+	    &view, src[0], src[1], src[2], src[3], dst[0], dst[1], dst[0] + dst[2], dst[1] + dst[3],
 	    surfaces[ui]->pixels(), surfaces[ui]->info.bytesPerRow) || job.sw != src[2] || job.sh != src[3] ||
 	    flip_retire(0) || !dpu_mix_plan(job, true)) return SWAP_LAYERS;
 	if (measure) early.begin = mach_absolute_time();
@@ -687,6 +699,7 @@ IOMobileFramebuffer::drawYuvJob(YuvJob &video, bool mixed, RowTiming *timing)
 			timing->stagedBytes = video.dstW * video.dstH * 4 + video.sw * (height + height / 2);
 			timing->matchedPitch = video.dstRowBytes == video.overlayStride;
 			timing->dpuPixels = video.dw * video.dh;
+			timing->insetVideo = video.dw != MIX_WIDTH;
 		} else if (video.overlay) timing->mode = parallel ? "blend_helper" : "blend_inline";
 		else timing->mode = parallel ? "yuv_helper" : "yuv_inline";
 		timing->band = video.cy1 - video.cy0;

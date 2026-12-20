@@ -320,6 +320,18 @@ IOMobileFramebuffer::drawShare(RowJob *job, unsigned share, unsigned shares,
 	job->shareDrawn[share] = completed;
 }
 
+/* The presenter and the last worker check the same predicate under the
+ * helper lock. A finished job needs no wakeup while the presenter draws. */
+static void
+joinPanelHelpers(IOLock *lock, unsigned &busy, bool &waiting)
+{
+	while (busy) {
+		waiting = true;
+		IOLockSleep(lock, &busy, THREAD_UNINT);
+	}
+	waiting = false;
+}
+
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
 void
 IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
@@ -353,7 +365,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		}
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
-		if (fb->fHelpersBusy == 0) {
+		if (fb->fHelpersBusy == 0 && fb->fPresenterWaiting) {
 			IOLockWakeup(fb->fHelperLock, &fb->fHelpersBusy, true);
 		}
 		IOLockUnlock(fb->fHelperLock);
@@ -539,9 +551,7 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
 		IOLockUnlock(fHelperLock);
 		hashRows(job, 0, fThreads);
 		IOLockLock(fHelperLock);
-		while (fHelpersBusy > 0) {
-			IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
-		}
+		joinPanelHelpers(fHelperLock, fHelpersBusy, fPresenterWaiting);
 		IOLockUnlock(fHelperLock);
 		job->hashPhase = false;
 		for (unsigned s = 0; s < fThreads; s++) {
@@ -628,9 +638,7 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 	job->shareTime[0] = mach_absolute_time() - began;
 	job->shareCpu[0] = (uint32_t) cpu_number();
 	IOLockLock(fHelperLock);
-	while (fHelpersBusy != 0) {
-		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
-	}
+	joinPanelHelpers(fHelperLock, fHelpersBusy, fPresenterWaiting);
 	IOLockUnlock(fHelperLock);
 }
 

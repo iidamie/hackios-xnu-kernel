@@ -21,9 +21,16 @@ gpuProgressSample(uint32_t fence, uint64_t began, uint64_t now, uint32_t *stalle
 	}
 }
 
-/* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
+/* Only a profiled presenter needs the individual observation times. They
+ * bound the completion as seen by the CPU, not the GPU execution time. */
+struct gpu_wait_trace {
+	uint64_t firstPending, lastPending, firstDone, paused, relocked;
+	uint32_t checks, pauses;
+};
+
+/* Wait for the 3D core with the lock held, dropping it during pauses. */
 static bool
-gpuWait(uint32_t fence, uint64_t milliseconds)
+gpuWait(uint32_t fence, uint64_t milliseconds, gpu_wait_trace *trace = nullptr)
 {
 	static struct {
 		uint32_t stalledAt;
@@ -46,7 +53,19 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
         uint32_t seen = annibale_gpu_irqs();
 
 		now = mach_absolute_time();
-		if (!gGPUReported && annibale_gpu_ready() && annibale_gpu_done(fence)) {
+		/* The dispatcher's completion query already checks BO readiness. */
+		bool done = !gGPUReported && annibale_gpu_done(fence);
+		if (trace) {
+			uint64_t observed = mach_absolute_time();
+			trace->checks++;
+			if (done) {
+				trace->firstDone = observed;
+			} else {
+				if (trace->checks == 1) trace->firstPending = observed;
+				trace->lastPending = observed;
+			}
+		}
+		if (done) {
 			if (waited) {
 				gGPUStat.waits++;
 				gGPUStat.waiting += now - began;
@@ -66,8 +85,15 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			nextSample = now + step;
 		}
 		IOLockUnlock(gGPULock);
+		uint64_t pauseStart = trace ? mach_absolute_time() : 0;
 		annibale_gpu_pause(seen, GPU_ASK_AGAIN_US, GPU_ASK_LONGEST_US);
+		uint64_t lockStart = trace ? mach_absolute_time() : 0;
 		IOLockLock(gGPULock);
+		if (trace) {
+			trace->relocked += mach_absolute_time() - lockStart;
+			trace->paused += lockStart - pauseStart;
+			trace->pauses++;
+		}
 	}
 	/*
 	 * A faulted wait or a multi-second wait whose retired timestamp and CP IB1/IB2 progress
