@@ -115,7 +115,7 @@ USB 的 `gpu-batch-stage` 显示 Adreno8 当前阶段，23 只表示已进入该
 - `--dpu scale` 选择 `fb_flip=2 fb_dpu_scale=1` 和内核默认的逐行检测。启动行的 `qseed=1` 表示双 VIG 布局符合要求。逐帧 `mode dpu` 记录缩放路径，原生尺寸 BGRA 直接走普通翻转。视频与控件继续由合成器处理。
 - `--dpu mix` 选择 `fb_flip=4 fb_rows=0`。按 SwapEnd 合并后的独立图层、格式和几何选择合成路径。横向铺满且位于面板内的 420v/420f 视频与全屏 BGRA 界面由 VIG、QSEED、DMA 和 LM 合成，记录为 `blend_dpu`。[视频合成](PERFORMANCE.md#plq110-two-layer-hardware-composition)
 
-`interactive-18` 还支持原尺寸全屏底层和独立 RGB 前景。双 VIG 读取底图，双 DMA 读取预乘前景，LM0/1 完成混合。两层前景矩形能完整装入辅助缓冲区时记录为 `rgb_dpu`。中间层和超出容量的部分由 CPU 分块合成，记录为 `rgb_hybrid`。单层画面沿用单层扫描输出。新增路径已通过宿主验证，真机待验。[范围和验收方法](PERFORMANCE.md#plq110-interactive-18)
+`interactive-18` 还支持原尺寸全屏底层和独立 RGB 前景。双 VIG 读取底图，双 DMA 读取预乘前景，LM0/1 完成混合。两层前景矩形能完整装入辅助缓冲区时记录为 `rgb_dpu`。中间层和超出容量的部分由 CPU 分块合成，记录为 `rgb_hybrid`。单层画面沿用单层扫描输出。第 18 轮在 PLQ110、23G90 System03 上记录了 947 帧视频双层合成，全部观察到锁存。独立 RGB 前景只通过了宿主测试，真机采集中两条 RGB 多层路径均为 0 帧。[范围和验收方法](PERFORMANCE.md#plq110-interactive-18)
 
 配合 `--profile` 核对启动行 `fb dpu: mix=1`、逐帧 `mode` 和 `dpu.by_mode` 下各模式的 `observed_latches`。`display-staging.csv` 按五秒窗口和路径记录逻辑写入字节、部分更新、行距匹配、硬件与软件混合面积。USB 缩略图和内核录屏按两层重建，验收色彩和分屏接缝需查看面板。
 
