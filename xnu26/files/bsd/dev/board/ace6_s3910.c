@@ -13,6 +13,7 @@
 #include "log.h"
 extern vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define ACE6_TOUCH_SPMI_LOCK(ctx) hakios_spmi_lock()
 #define ACE6_TOUCH_SPMI_UNLOCK(ctx) hakios_spmi_unlock()
 #define ACE6_TOUCH_RSC_LOCK(ctx) hakios_rpmh_lock()
@@ -460,14 +461,22 @@ static int ati_gpio_init(struct ace6_touch_clock_io *io) {
   return ati_cfg(io,48,0x80)&&ati_cfg(io,49,0x240)&&ati_cfg(io,50,0x280)&&
     ati_cfg(io,51,0x240)&&ati_cfg(io,161,0x2c0)&&ati_cfg(io,162,0xc0);
 }
-static int ati_wire(struct ace6_touch_clock_io *io,const uint8_t *tx,uint8_t *rx,size_t n) {
+/* PLQ110 89072c19, plq110-input.c and plq110-s3910-runtime.inc.
+ * MIT notice in devices/ace6/gpu/direct-metal/analysis-tools/PLQ110.LICENSE.
+ * Only the bit timing varies. The CS and continuation gaps are independent. */
+#define ACE6_SPI_STARTUP_HALF_US 10u
+#define ACE6_SPI_FAST_HALF_US 1u
+static int ati_wire(struct ace6_touch_clock_io *io,const uint8_t *tx,uint8_t *rx,size_t n,
+    uint32_t half_us) {
   if(!tx||!rx||!n||n>515)return 0;
   ati_output(io,51,0);io->delay(io->ctx,10);
   for(size_t i=0;i<n;i++) {
     uint8_t value=0;
     for(int bit=7;bit>=0;bit--) {
-      ati_output(io,49,(tx[i]>>bit)&1);io->delay(io->ctx,10);
-      ati_output(io,50,1);io->delay(io->ctx,10);
+      ati_output(io,49,(tx[i]>>bit)&1);
+      if(half_us)io->delay(io->ctx,half_us);
+      ati_output(io,50,1);
+      if(half_us)io->delay(io->ctx,half_us);
       uint32_t in=atp_rd(io,ati_pin(48)+4);
       if(in==UINT32_MAX){ati_output(io,50,0);ati_output(io,51,1);return 0;}
       value=(uint8_t)((value<<1)|(in&1));ati_output(io,50,0);
@@ -482,7 +491,7 @@ static int ati_transfer(void *ctx,const uint8_t *tx,uint8_t *rx,size_t n) {
   struct ace6_touch_identify *r=b->result;
   if(!tx||!rx||n>39||!n||b->transfers>=2)return 0;
   for(size_t i=0;i<n;i++)if(tx[i]!=0xff)return 0;
-  if(!ati_wire(io,tx,rx,n))return 0;
+  if(!ati_wire(io,tx,rx,n,ACE6_SPI_STARTUP_HALF_US))return 0;
   if(!b->transfers&&n==4)for(unsigned i=0;i<4;i++)r->header[i]=rx[i];
   else {for(size_t i=0;i<n;i++)r->body[i]=rx[i];r->body_bytes=(unsigned)n;}
   b->transfers++;r->spi_bytes+=(uint32_t)n;return 1;
@@ -744,8 +753,12 @@ static void ace6_delay(void *ctx, uint32_t us)
   }
 }
 static struct ace6_touch_clock_io ace6_io={NULL,ace6_read,ace6_write,ace6_delay};
+static uint32_t ace6_half_us = ACE6_SPI_STARTUP_HALF_US;
+static unsigned ace6_consecutive_errors;
+static uint32_t ace6_touch_profile;
+static uint64_t ace6_read_total_us, ace6_read_max_us;
 static int ace6_transfer(void *ctx,const uint8_t *tx,uint8_t *rx,size_t n) {
-  (void)ctx;return ace6_io_allowed()&&ati_wire(&ace6_io,tx,rx,n);
+  (void)ctx;return ace6_io_allowed()&&ati_wire(&ace6_io,tx,rx,n,ace6_half_us);
 }
 static struct ace6_tcm_bus ace6_bus={NULL,ace6_transfer,ace6_delay};
 static void ace6_release_points(void) {
@@ -799,6 +812,36 @@ void hakios_ace6_s3910_quiesce(void) {
 static bool ace6_cmd(uint8_t code,const uint8_t *p,unsigned n) {
   return ace6_tcm_command(&ace6_bus,code,p,n,&ace6_packet)!=0;
 }
+/* Reports are disabled here. Qualify each faster rate with a complete
+ * read-only response including the original geometry and payload bounds.
+ * A reset invalidates the volatile TouchComm layout at every rate. */
+static bool ace6_select_report_clock(void)
+{
+  const uint32_t rates[] = {0, ACE6_SPI_FAST_HALF_US, ACE6_SPI_STARTUP_HALF_US};
+  for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
+    struct ace6_tcm_info check;
+    ace6_half_us = rates[i];
+    ace6_packet.code = 0xff;
+    if (ace6_cmd(0x20, NULL, 0) && ace6_tcm_app_info(&ace6_packet, &check) &&
+        check.x == ace6_info.x && check.y == ace6_info.y && check.slots == ace6_info.slots &&
+        check.config_bytes == ace6_info.config_bytes && check.payload_bytes == ace6_info.payload_bytes) {
+      return true;
+    }
+    hakios_say("ace6-touch: rejected GPIO timing half_us=%u code=%x\n", ace6_half_us, ace6_packet.code);
+    if (ace6_packet.code == 0x10 || !ace6_io_allowed()) break;
+  }
+  ace6_half_us = ACE6_SPI_STARTUP_HALF_US;
+  return false;
+}
+
+static void ace6_report_failed(void)
+{
+  if (ace6_half_us == ACE6_SPI_STARTUP_HALF_US || ++ace6_consecutive_errors < 3) return;
+  ace6_consecutive_errors = 0;
+  ace6_half_us = ace6_half_us == 0 ? ACE6_SPI_FAST_HALF_US : ACE6_SPI_STARTUP_HALF_US;
+  hakios_say("ace6-touch: consecutive report errors, GPIO half_us=%u bad=%u\n", ace6_half_us, ace6_bad);
+}
+
 static bool ace6_setup(void) {
   for(unsigned i=0;i<sizeof(ace6_maps)/sizeof(ace6_maps[0]);i++) {
     ace6_maps[i].virtual_address=ml_io_map((vm_offset_t)ace6_maps[i].physical,(vm_size_t)ace6_maps[i].size);
@@ -822,16 +865,27 @@ static bool ace6_setup(void) {
   if(!got||!ace6_cmd(0x24,lbp,3)||!ace6_cmd(0x24,doze,3))return false;
   bzero(ace6_config,sizeof(ace6_config));memcpy(ace6_config,ace6_tcm_layout,sizeof(ace6_tcm_layout));
   if(!ace6_cmd(0x26,ace6_config,ace6_info.config_bytes)||!ace6_cmd(0x25,NULL,0)||
-     ace6_packet.n<sizeof(ace6_tcm_layout)||memcmp(ace6_packet.data,ace6_tcm_layout,sizeof(ace6_tcm_layout))||
-     !ace6_cmd(5,&report,1))return false;
+     ace6_packet.n<sizeof(ace6_tcm_layout)||memcmp(ace6_packet.data,ace6_tcm_layout,sizeof(ace6_tcm_layout)))return false;
+  uint32_t fast = 0;
+  PE_parse_boot_argn("ts_fast", &fast, sizeof(fast));
+  PE_parse_boot_argn("touch_lat", &ace6_touch_profile, sizeof(ace6_touch_profile));
+  if (fast && !ace6_select_report_clock()) return false;
+  /* Send the state-changing enable exactly once at startup speed. */
+  uint32_t report_half_us = ace6_half_us;
+  ace6_half_us = ACE6_SPI_STARTUP_HALF_US;
+  if (!ace6_cmd(5, &report, 1)) return false;
+  ace6_half_us = report_half_us;
+  hakios_say("ace6-touch: report GPIO half_us=%u\n", ace6_half_us);
   ace6_ready=1;
   hakios_say("ACE6 XNU TOUCH READY; part=%s raw=%ux%u slots=%u mode=software-SPI\n",
     ace6_id.identity.part,ace6_info.x,ace6_info.y,ace6_info.slots);
   return true;
 }
+static uint64_t ace6_poll_clock_us(void);
 static void ace6_poll(void) {
   if(ace6_read(NULL,ati_pin(162)+4)&1)return;
   struct ace6_tcm_wire wire;
+  uint64_t began = ace6_touch_profile ? ace6_poll_clock_us() : 0;
   unsigned reason=ace6_tcm_read_detailed(&ace6_bus,&ace6_packet,&wire),index=0xff;
   if(reason){
     ace6_bad++;ace6_diag.read_bad++;ace6_diag.last_read=reason;
@@ -840,6 +894,7 @@ static void ace6_poll(void) {
     ace6_diag.stop_bad+=stopped;
     if(ace6_bad<=8)hakios_say("ace6-touch: reject read=%u stop=%u h=%02x%02x%02x%02x p=%02x%02x t=%02x valid=%u\n",
       reason,stopped,wire.header[0],wire.header[1],wire.header[2],wire.header[3],wire.prefix[0],wire.prefix[1],wire.padding,wire.valid);
+    if (!stopped) ace6_report_failed();
     ace6_release_points();return;
   }
   if(ace6_packet.code!=0x11)return;
@@ -851,9 +906,21 @@ static void ace6_poll(void) {
     unsigned stopped=__atomic_load_n(&ace6_stop_requested,__ATOMIC_ACQUIRE)!=0;ace6_diag.stop_bad+=stopped;
     if(ace6_bad<=8)hakios_say("ace6-touch: reject decode=%u index=%u stop=%u code=%x bytes=%u\n",
       reason,index,stopped,ace6_packet.code,ace6_packet.n);
+    if (!stopped) ace6_report_failed();
     return;
   }
+  ace6_consecutive_errors = 0;
   ace6_frames++;
+  if (ace6_touch_profile) {
+    uint64_t done = ace6_poll_clock_us();
+    uint64_t elapsed = done - began;
+    ace6_read_total_us += elapsed;
+    if (elapsed > ace6_read_max_us) ace6_read_max_us = elapsed;
+    if (ace6_frames == 1 || (ace6_frames & 127u) == 0) {
+      hakios_tl("tl: spi at %llu frames %u bad %u half %u total %llu max %llu\n",
+          done, ace6_frames, ace6_bad, ace6_half_us, ace6_read_total_us, ace6_read_max_us);
+    }
+  }
   for(unsigned i=0;i<10;i++) {
     if(points[i].active) {
       unsigned x=points[i].x*65535u/ace6_info.x,y=points[i].y*65535u/ace6_info.y;

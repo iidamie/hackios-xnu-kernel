@@ -841,6 +841,11 @@ thread_timer_expire(void *p0, __unused void *p1)
 	thread_unlock(thread);
 }
 
+#if defined(ACE6_FULL_PERFORMANCE)
+#include <ipc/ipc_kmsg.h>
+#include "DirectProducer.inc"
+#endif
+
 /*
  *	thread_unblock:
  *
@@ -895,6 +900,11 @@ thread_unblock(
 
 		thread->last_made_runnable_time = thread->last_basepri_change_time = ctime;
 		timer_start(&thread->runnable_timer, ctime);
+#if defined(ACE6_FULL_PERFORMANCE)
+		if (__improbable(os_atomic_load(&producer_tracking, relaxed))) {
+			producer_unblock(thread, ctime, wresult, aticontext);
+		}
+#endif
 
 		ready_for_runq = TRUE;
 
@@ -3737,6 +3747,9 @@ thread_dispatch(
 				if ((thread_state & (TH_TERMINATE | TH_TERMINATE2)) == TH_TERMINATE) {
 					should_terminate = TRUE;
 					thread_state |= TH_TERMINATE2;
+#if defined(ACE6_FULL_PERFORMANCE)
+					if (os_atomic_load(&producer_tracking, relaxed)) producer_release(thread);
+#endif
 				}
 
 				timer_stop(&thread->runnable_timer, processor->last_dispatch);

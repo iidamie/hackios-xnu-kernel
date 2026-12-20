@@ -3,6 +3,69 @@
 extern uint32_t ace6_cluster_preference;
 extern uint32_t ace6_cpu_placement_mode;
 
+#if defined(ACE6_FULL_PERFORMANCE)
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+
+static uint64_t
+direct_schedule_us(uint64_t ticks)
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns / NSEC_PER_USEC;
+}
+
+/* Keep the existing Begin accounting stream. Both endpoints also report
+ * the longest actual sleep in a slow interval on that same thread. */
+void direct_schedule_sample(uint32_t swap, bool submit, uint32_t hz);
+void
+direct_schedule_sample(uint32_t swap, bool submit, uint32_t hz)
+{
+    boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+    thread_t self = current_thread();
+    struct recount_times_mach times = {};
+    if (!submit) times = recount_current_thread_times();
+    uint64_t tid = thread_tid(self);
+    uint64_t now = mach_absolute_time();
+    struct producer_slot previous = producer_take(tid, swap, submit, now);
+    uint64_t runnable = timer_grab(&self->runnable_timer);
+    uint64_t started = self->runnable_timer.tstamp;
+    if (started && now >= started) runnable += now - started;
+    uint64_t made = self->last_made_runnable_time;
+    uint64_t dispatch = current_processor()->last_dispatch;
+    unsigned cpu = current_processor()->cpu_id;
+    int priority = self->sched_pri, base = self->base_pri;
+    ml_set_interrupts_enabled(interrupts);
+
+    const struct producer_wait *wait = &previous.longest;
+    if (wait->count && now > previous.since && direct_schedule_us(now - previous.since) >= 1500000u / hz) {
+        hakios_tl("tl: stall %s %u tid %llu prev %s %u from %llu at %llu count %u wait %llu wake %llu hint %u result %d by %llu msg %u/%d\n",
+            submit ? "s" : "b", swap, tid, previous.submit ? "s" : "b", previous.swap,
+            direct_schedule_us(previous.since), direct_schedule_us(now), wait->count,
+            direct_schedule_us(wait->start), direct_schedule_us(wait->wake), wait->hint, wait->result,
+            wait->waker, (unsigned)wait->received, wait->message);
+    }
+    if (submit) return;
+    hakios_tl("tl: sched %u tid %llu at %llu user %llu system %llu runnable %llu made %llu dispatch %llu cpu %u pri %d base %d\n",
+        swap, tid, direct_schedule_us(now), direct_schedule_us(times.rtm_user),
+        direct_schedule_us(times.rtm_system), direct_schedule_us(runnable),
+        direct_schedule_us(made), direct_schedule_us(dispatch), cpu, priority, base);
+}
+#endif
+
+extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+bool direct_cpu_idle(unsigned cpu, uint64_t *idle);
+
+/* A registered processor can still be waiting for CPU_ON. Its recount
+ * idle counter stays at zero, which would otherwise mean 100% busy. */
+bool
+direct_cpu_idle(unsigned cpu, uint64_t *idle)
+{
+    if (cpu >= MAX_CPUS) return false;
+    processor_t processor = processor_array[cpu];
+    return processor != PROCESSOR_NULL && os_atomic_load(&processor->state, relaxed) >= PROCESSOR_IDLE &&
+        ml_cpu_idle_time((int)cpu, idle);
+}
+
 static inline uint64_t
 ace6_preferred_idle(processor_set_t pset, thread_t thread, uint64_t idle)
 {

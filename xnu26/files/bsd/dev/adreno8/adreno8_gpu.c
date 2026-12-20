@@ -134,12 +134,18 @@ gpu_status_ok(void)
 }
 
 static bool
+gpu_cx_busy(void)
+{
+	return (gpu_gmu_read(GMU(GEN8_GMUAO_GPU_CX_BUSY_STATUS)) & (1u << 23)) != 0;
+}
+
+static bool
 gpu_wait_idle(const char *what)
 {
 	for (unsigned i = 0; i < 2000; i++) {
 		if (!gpu_status_ok())
 			return false;
-		if (!(gpu_gmu_read(GMU(GEN8_GMUAO_GPU_CX_BUSY_STATUS)) & (1u << 23)))
+		if (!gpu_cx_busy())
 			return gpu_status_ok();
 		adreno8_sleep_us(100);
 	}
@@ -905,6 +911,13 @@ adreno8_gpu_commands_ready(void)
 }
 
 bool
+adreno8_gpu_idle_now(void)
+{
+	/* EOP can precede CX idle. Check the always-on register even under IFPC. */
+	return adreno8_gpu_commands_ready() && !gpu_cx_busy() && adreno8_gpu_commands_ready();
+}
+
+bool
 adreno8_gpu_wait_idle(const char *what)
 {
 	if (gpu_state != GPU_TESTED) {
@@ -915,7 +928,7 @@ adreno8_gpu_wait_idle(const char *what)
 		for (unsigned i = 0; i < 2000; i++) {
 			if (!adreno8_gpu_commands_ready())
 				return gpu_fail(what);
-			if (!(gpu_gmu_read(GMU(GEN8_GMUAO_GPU_CX_BUSY_STATUS)) & (1u << 23)))
+			if (!gpu_cx_busy())
 				return adreno8_gpu_commands_ready();
 			adreno8_sleep_us(100);
 		}

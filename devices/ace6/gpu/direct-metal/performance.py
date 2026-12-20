@@ -15,11 +15,19 @@ K90_TOOLS = HERE / 'analysis-tools'
 K90 = runpy.run_path(str(K90_TOOLS / 'frame-split.py'))
 K90_HITCH = runpy.run_path(str(K90_TOOLS / 'hitch.py'))
 K90_UI = runpy.run_path(str(K90_TOOLS / 'ui-fps.py'))
+PLATFORM_REPORTS = runpy.run_path(str(K90_TOOLS / 'profile-counters.py'))
 PAUSE = K90['PAUSE_US']
 
 
-def snapshots(folder):
-    paths = sorted(folder.glob('runtime-log-*.txt'), key=lambda p: p.stat().st_mtime_ns)
+def snapshot_paths(folder):
+    paths = list(folder.glob('runtime-log-*.txt'))
+    paths.extend(folder.glob('usb-[0-9]*.log'))
+    return sorted(paths, key=lambda p: (p.stat().st_mtime_ns, p.name))
+
+
+def snapshots(folder, paths=None):
+    if paths is None:
+        paths = snapshot_paths(folder)
     text, gaps = '', []
     for path in paths:
         chunk = path.read_bytes().decode('utf8', 'replace').replace('\r', '')
@@ -119,13 +127,19 @@ def writeback_samples(text):
 
 
 def data_report(text):
-    if 'ace6-ufs: Data ' not in text:
+    retired = re.search(r'ace6-ufs: retired temp (?:(?:batches=(\d+) removed=(\d+))|open) error=(\d+)', text)
+    if 'ace6-ufs: Data ' not in text and not retired:
         return None
+    cleanup = None
+    if retired:
+        cleanup = dict(batches=int(retired[1] or 0), removed=int(retired[2] or 0), error=int(retired[3]))
     identity = re.search(r'ace6-ufs: Data uuid_crc=([0-9a-fA-F]{8}) xid=(\d+)', text)
     mounted = re.search(r'ace6-ufs: Data mounted reused=([01]) marker=1', text)
     snapshots = re.findall(r'ace6-ufs: Data writes=(\d+) bytes=(\d+) flushes=(\d+) errors=(\d+)', text)
     counters = dict(zip(('writes', 'bytes', 'flushes', 'errors'), map(int, snapshots[-1]))) if snapshots else None
     failure = re.search(r'ace6-ufs: Data (?:failed|identity rejected)[^\n]*|/private/var: xid [^\n]*BROKEN[^\n]*', text)
+    if cleanup and cleanup['error']:
+        failure = failure or retired
     sync = re.search(r'ace6-ufs: Data sync us=(\d+) push=(-?\d+) commit=(-?\d+)', text)
     sync_result = dict(zip(('us', 'push', 'commit'), map(int, sync.groups()))) if sync else None
     if sync and (sync_result['push'] or sync_result['commit']):
@@ -141,7 +155,7 @@ def data_report(text):
     return dict(uuid_crc32=identity[1].lower() if identity else None, initial_xid=int(identity[2]) if identity else None,
                 mounted=bool(mounted), reused=mounted[1] == '1' if mounted else None,
                 failure=failure[0] if failure else None, last_io=counters, last_apfs=apfs, exit_sync=sync_result,
-                exit_io=exit_io, writeback=writeback_samples(text))
+                exit_io=exit_io, retired_temp=cleanup, writeback=writeback_samples(text))
 
 
 def ufs_report(text):
@@ -254,13 +268,14 @@ def cpu_domain_samples(text):
     # separate from both the requested level and the current thermal ceiling.
     domains = {}
     pattern = (r'direct: cpu ([01]) at (\d+) busy (\d+) request (\d+) read (\d+) limit (\d+) '
-               r'ceiling (\d+) temp (-?\d+) boosts (\d+) battery (-?\d+) refused ([01])')
+               r'ceiling (\d+) temp (-?\d+) boosts (\d+) battery (-?\d+) refused ([01])(?: cl5 ([01]))?')
     for values in re.findall(pattern, text):
-        domain, stamp, busy, request, read, limit, ceiling, temp, flags, battery, refused = map(int, values)
+        domain, stamp, busy, request, read, limit, ceiling, temp, flags, battery, refused = map(int, values[:-1])
         domains[stamp, domain] = dict(time_us=stamp, domain=domain, tick_busy_permille=busy,
                                       request_khz=request, read_khz=read or None, limit_khz=limit,
                                       ceiling_khz=ceiling, cluster_c=None if temp == -10000 else temp / 10,
-                                      boosts=flags, battery_c=battery if battery > -100 else None, refused=refused)
+                                      boosts=flags, battery_c=battery if battery > -100 else None, refused=refused,
+                                      cl5_in_flight=values[-1] == '1')
     return domains
 
 
@@ -515,6 +530,77 @@ def summarize_ufs_window(joint, begin, end):
                 wait_ms=round(sum(row['ufs_wait_us'] for row in rows) / 1000, 3))
 
 
+def contact_kind(points):
+    # PLQ110 reports 0..65535 on both axes. Use physical pixels for direction.
+    _, x0, y0 = points[0]
+    dx = max(abs(x - x0) for _, x, y in points) * 1272 / 65535
+    dy = max(abs(y - y0) for _, x, y in points) * 2800 / 65535
+    if max(dx, dy) < 40:
+        return 'short-travel'
+    if dx > dy:
+        return 'horizontal'
+    if y0 < 65535 * .05 and points[-1][2] > y0:
+        return 'top-down'
+    if y0 > 65535 * .95 and points[-1][2] < y0:
+        return 'bottom-up'
+    return 'vertical'
+
+
+def mixed_motion(text, frames, folder=None):
+    """Group observed panel intervals by movement without inferring a foreground app."""
+    contacts = K90_HITCH['touch_contacts'](text)
+    if not contacts:
+        return None
+    kinds = [contact_kind(points) for _, _, points in contacts]
+    moves = [[pt[0] for pt in points[1:]] for _, _, points in contacts]
+    begins = {int(n): int(at) for n, at in re.findall(r'tl: b (\d+) \d+ \d+ backboardd at (\d+)', text)}
+    ready = {row['swap']: row['ready_us'] for row in frames}
+    grouped, dominant, by_motion, after_ready = {}, Counter(), {}, {}
+    long_frames = []
+    active = []
+    following = 0
+    for row in sorted((r for r in frames if r['latch_interval_us']), key=lambda r: r['latch_observed_us']):
+        end, elapsed, beats = row['latch_observed_us'], row['latch_interval_us'], row['latch_panel_ticks']
+        start = end - elapsed
+        while following < len(contacts) and contacts[following][0] < end:
+            active.append(following)
+            following += 1
+        active = [i for i in active if contacts[i][1] > start]
+        covering = [i for i in active if contacts[i][0] <= start and contacts[i][1] >= end]
+        if not any(bisect_right(moves[i], start) < bisect_right(moves[i], end) for i in covering):
+            continue
+        # A second finger may enter or leave during a long latch interval.
+        kind = 'multi' if len(active) > 1 else kinds[covering[0]]
+        grouped.setdefault(kind, []).append(row)
+        if beats < 3 or abs(beats * 1e6 / 120 - elapsed) > 1e6 / 120 + elapsed * .01:
+            continue
+        times = [begins.get(row['swap']), row['submit_us'], row['ready_us'], row['copy_begin_us'], row['copy_end_us'], end]
+        if None in times or times != sorted(times):
+            continue
+        times = [start] + [max(start, t) for t in times]
+        stages = ('before_begin', 'begin_to_submit', 'submit_to_ready', 'ready_to_copy', 'copy', 'copy_to_latch')
+        costs = dict(zip(stages, (b - a for a, b in zip(times, times[1:]))))
+        longest = max(costs, key=costs.get)
+        long_frames.append(dict(swap=row['swap'], motion=kind, start_us=start, end_us=end, beats=beats,
+                                mode=row.get('source_mode'), longest=longest,
+                                **{stage + '_us': cost for stage, cost in costs.items()}))
+        dominant[longest] += 1
+        by_motion.setdefault(kind, Counter())[longest] += 1
+        # show() can first observe the prior CTL_FLUSH after waiting for
+        # the following frame's fences. Keep this delay visible in reports.
+        following_ready = ready.get(row['swap'] + 1)
+        if longest == 'copy_to_latch' and following_ready is not None and times[-2] <= following_ready <= end:
+            after_ready.setdefault(kind, []).append(end - following_ready)
+    if folder and long_frames:
+        write_csv(folder/'motion-long-frames.csv', list(long_frames[0]), long_frames)
+    producer = PLATFORM_REPORTS['motion_scheduler_counters'](folder, text, long_frames, describe, write_csv) if folder else None
+    movement = {kind: dict(latch_pacing(rows), longest_stage_for_three_or_more_beats=by_motion.get(kind, {}),
+                           copy_to_latch_after_next_ready=describe(after_ready.get(kind)))
+                for kind, rows in grouped.items()}
+    return dict(contacts=Counter(kinds), movement=movement,
+                longest_stage_for_three_or_more_beats=dominant, producer_scheduling=producer)
+
+
 def long_latch_stages(samples, frames):
     # Use the preceding observed latch, as in K90's hitch timeline. The
     # ready marker includes queue and fence wait. It is not GPU execution time.
@@ -625,6 +711,62 @@ def summarize_scenario(scene, frames, joint, submissions, sensors, cpus, metal, 
                 cpu=cpu, gpu=gpu, ufs=ufs, actions=action_rows, action_groups=action_groups)
 
 
+def scene_pipeline(text, scenes):
+    """Split submit-to-ready where the preceding presenter finished its copy."""
+    pairs = {}
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        submits, shown, _, latches = K90['parse'](segment)
+        for n, (ready, begin, end) in shown.items():
+            if n - 1 not in shown or n not in submits or n - 1 not in submits or n - 1 not in latches:
+                continue
+            previous, current = submits[n - 1], submits[n]
+            finished = shown[n - 1][2]
+            if not (0 < current - previous < 50000 and previous <= finished <= ready <= begin <= end
+                    and current <= ready and finished <= latches[n - 1][0] <= end):
+                continue
+            overlap = max(0, finished - current)
+            pairs[n] = (previous, end, ready - current, overlap, ready - current - overlap, end - begin)
+    for scene in scenes:
+        if scene['status'] != 'complete':
+            continue
+        selected = [row for row in pairs.values() if any(
+            action['begin_us'] <= row[0] and row[1] <= action['end_us'] for action in scene['actions'])]
+        names = ('submit_to_ready', 'prior_frame_overlap', 'remaining_to_ready', 'presentation')
+        scene['display']['pipeline'] = {name: describe([row[i] for row in selected])
+                                        for i, name in enumerate(names, start=2)}
+
+
+def gpu_vote_report(text):
+    pattern = r'tl: gx (\d+) to (\d+) start (\d+) ack (\d+) early ([01]) touch ([01]) age (\d+)\b'
+    events, first_touch = set(), {}
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        votes = {tuple(map(int, values)) for values in re.findall(pattern, segment)}
+        events.update(votes)
+        if not votes:
+            continue
+        # Require an observed preceding contact in this segment. A second
+        # finger or a motion event within the 300 ms hold is not a new burst.
+        contacts = sorted({(int(at), int(kind)) for kind, at in re.findall(
+            r'tl: p ([123]) \d+ \d+ \d+ at (\d+)', segment)})
+        starts = [at for (prev, _), (at, kind) in zip(contacts, contacts[1:])
+                  if kind == 1 and at - prev >= 300000]
+        for old, new, start, ack, _, touch, age in sorted(votes, key=lambda v: v[2]):
+            i = bisect_right(starts, start) - 1
+            if touch and new > old and ack >= start and i >= 0 and start - starts[i] < 300000:
+                first_touch.setdefault(starts[i], start - starts[i])
+    votes, early_touch, touch_age = [], [], []
+    for old, new, start, ack, early, touch, age in events:
+        if ack < start or new == old:
+            continue
+        votes.append(ack - start)
+        if early and touch and new > old:
+            early_touch.append(ack - start)
+            touch_age.append(age)
+    return dict(vote_to_ack=describe(votes), early_touch_vote_to_ack=describe(early_touch),
+                last_touch_age_at_vote=describe(touch_age),
+                first_touch_to_upvote=describe(list(first_touch.values())))
+
+
 def cpu_change_events(text):
     changes = {}
     for values in re.findall(r'tl: cf ([01]) (\d+) (\d+) at (\d+) t([01]) w([01]) o([01])', text):
@@ -636,6 +778,14 @@ def cpu_change_events(text):
 
 def cpu_report(folder, text):
     domains, cores, changes = cpu_domain_samples(text), {}, cpu_change_events(text)
+    # CPU_ON and an allocated recount record both precede scheduler admission.
+    registration = None
+    for line in re.findall(r'GenericARMPE: [^\n]+processors are running [^\n]+', text):
+        states = re.search(r'\(([-usR]+)[:)]', line)
+        if states:
+            registration = dict(states=states[1], running=states[1].count('R'),
+                                scheduler_ready='the scheduler is told' in line,
+                                timed_out='given up' in line)
     for stamp, loads, mask in re.findall(r'direct: cores at (\d+) permille ((?:-?\d+ ){8})preferred (\d+)', text):
         row = dict(time_us=int(stamp), preferred_mask=int(mask))
         for cpu, load in enumerate(map(int, loads.split())):
@@ -647,7 +797,7 @@ def cpu_report(folder, text):
             write_csv(folder/f'cpu-{name}.csv', list(rows[0]), rows)
     stopped = re.findall(r'cpufreq: stopped, restore verified=([01])\b', text)
     restore_lines = re.findall(r'cpufreq: restore domain [01] [^\n]+', text)
-    if not (domains or cores or changes or stopped or restore_lines):
+    if not (registration or domains or cores or changes or stopped or restore_lines):
         return None
     clusters = []
     for domain in (0, 1):
@@ -655,6 +805,10 @@ def cpu_report(folder, text):
         levels = [r['read_khz'] for r in samples if r['read_khz']]
         temps = [r['cluster_c'] for r in samples if r['cluster_c'] is not None]
         clusters.append(dict(domain=domain, samples=len(samples), valid_reads=len(levels),
+                             cl5_skipped=sum(r['cl5_in_flight'] for r in samples),
+                             failed_reads=sum(not r['cl5_in_flight'] and not r['read_khz'] for r in samples),
+                             mismatched_reads=sum(r['read_khz'] is not None and r['read_khz'] != r['request_khz']
+                                                  for r in samples),
                              min_read_khz=min(levels, default=None), max_read_khz=max(levels, default=None),
                              peak_c=max(temps, default=None), refused_samples=sum(r['refused'] for r in samples),
                              limited_samples=sum(r['limit_khz'] < r['ceiling_khz'] for r in samples),
@@ -665,7 +819,7 @@ def cpu_report(folder, text):
         valid = [r[field] for r in cores.values() if r[field] is not None]
         loads.append(dict(cpu=cpu, samples=len(valid), peak_pct=max(valid, default=None),
                           mean_pct=round(sum(valid) / len(valid), 2) if valid else None))
-    return dict(clusters=clusters, cores=loads, windows=len(cores),
+    return dict(registration=registration, clusters=clusters, cores=loads, windows=len(cores),
                 restore_verified=stopped[-1] == '1' if stopped else None,
                 restore_lines=list(dict.fromkeys(restore_lines)),
                 placement_windows=sum(bool(r['preferred_mask'] & 0xc0) for r in cores.values()),
@@ -686,16 +840,20 @@ def memory_samples(text):
 
 def metal_windows(text):
     # K90 annibalemetal_timing.inc clears these counters after each active window.
+    # Old sysctl logs can end inside the queue fields. Require a delimiter
+    # after errors and keep the unobserved durations distinct from zero.
     pattern = (r'annibalemetal\[([^\]\n]+) (\d+)\]: tl: mt at (\d+) commits (\d+) '
                r'encode (\d+)/(\d+) refresh \d+/\d+ flush \d+/\d+ '
-               r'completions (\d+) completed (\d+) errors (\d+) queue \d+/\d+ '
-               r'fence (\d+)/(\d+) writeback \d+/\d+ total (\d+)/(\d+)')
+               r'completions (\d+) completed (\d+) errors (\d+) '
+               r'(?:queue \d+/\d+ fence (\d+)/(\d+) writeback \d+/\d+ total (\d+)/(\d+)(?=\s|$))?')
     fields = ('pid', 'time_us', 'commits', 'encode_sum_us', 'encode_max_us', 'completions',
               'completed', 'errors', 'fence_sum_us', 'fence_max_us', 'total_sum_us', 'total_max_us')
     windows = {}
     for process, *values in re.findall(pattern, text):
-        row = dict(zip(fields, map(int, values), strict=True))
-        windows[process, row['pid'], row['time_us']] = dict(process=process, **row)
+        row = dict(zip(fields, (int(v) if v else None for v in values), strict=True))
+        key = process, row['pid'], row['time_us']
+        if key not in windows or row['total_sum_us'] is not None:
+            windows[key] = dict(process=process, **row)
     return list(windows.values())
 
 
@@ -765,8 +923,36 @@ def kernel_touch_phases(text, scenes, latches):
         scene['kernel_touch_phases'] = dict(matched_contacts=matched, moving=summarize(scene_moving, beat_us))
 
 
+def profile_counters(folder, text):
+    return PLATFORM_REPORTS['profile_counters'](folder, text, describe, write_csv)
+
+
+def dpu_report(text, frames, latches):
+    report = PLATFORM_REPORTS['dpu_report'](text, frames, latches, describe)
+    # Early preparation moves the CTL observation past the source read.
+    # An interval spanning a gap in the USB ring cannot establish this order.
+    pairs = {}
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        _, shown, _, taken = K90['parse'](segment)
+        spans, modes = K90_HITCH['source_spans'](segment, shown)
+        for swap, (_, _, _, mode, _) in modes.items():
+            if swap - 1 not in taken:
+                continue
+            ready, start, _ = shown[swap]
+            delay = taken[swap - 1][0] - ready
+            before = start + spans[swap][0] - ready
+            pairs.setdefault(mode, {})[swap] = (delay, before)
+    for mode, group in report['by_mode'].items():
+        values = pairs.get(mode, {}).values()
+        group['continuous_pairs'] = len(values)
+        group['ready_to_source'] = describe([before for _, before in values])
+        group['prior_latch_before_read_200us'] = describe([delay for delay, before in values if 200 <= delay <= before])
+    return report
+
+
 def analyze(folder):
-    text, gaps = snapshots(folder)
+    paths = snapshot_paths(folder)
+    text, gaps = snapshots(folder, paths)
     host = (folder / 'host.txt').read_text(encoding='utf8', errors='replace')
     # A final tail can contain both repeated swaps and a disjoint fragment.
     # Only merge the live portion once and never count a gap as an interval.
@@ -794,7 +980,8 @@ def analyze(folder):
             cut = K90['summary'].overlap(text, tail)
             if not cut:
                 gaps.append(filename)
-                text += '\n--- exit log discontinuity ---\n'
+                # The exit tail is a separate capture segment, just like a USB gap.
+                text += '\n--- snapshot discontinuity ---\n'
             text += tail[cut:]
         break
     sensors = hardware_samples(text)
@@ -809,10 +996,14 @@ def analyze(folder):
     processes = {}
     for row in timings:
         totals = processes.setdefault(row['process'], Counter())
+        totals['windows'] += 1
+        totals['timed_windows'] += int(row['total_sum_us'] is not None)
         for name in ('commits', 'completions', 'completed', 'errors', 'total_sum_us', 'fence_sum_us'):
-            totals[name] += row[name]
+            if row[name] is not None:
+                totals[name] += row[name]
     swaps, shown, subs, latch = K90['parse'](text)
-    source_timing, _ = K90_HITCH['source_spans'](text, shown)
+    admissions = K90['summary'].swap_admissions(text)
+    source_timing, row_timing = K90_HITCH['source_spans'](text, shown)
     # K90 emits Q at submission for nonzero fences. Reads also reference BOs.
     submissions = []
     seen = set()
@@ -844,9 +1035,13 @@ def analyze(folder):
                 latches.append(measured)
         copying.append(done-start)
         before, source, after, layers = source_timing.get(n, (None, None, None, None))
+        dirty, draw, other, mode, band = row_timing.get(n, (None,) * 5)
+        queued, waited, depth = admissions.get(n, (None, None, None))
         rows.append(dict(swap=n, submit_us=swaps.get(n), ready_us=ready, copy_begin_us=start,
+                         queued_us=queued, queue_wait_us=waited, queue_depth=depth,
                          copy_end_us=done, copy_cost_us=done-start, copy_interval_us=dt,
                          before_source_us=before, source_us=source, after_source_us=after, source_layers=layers,
+                         source_mode=mode, dirty_us=dirty, draw_us=draw, other_source_us=other, band_rows=band,
                          latch_observed_us=latch.get(n, (None,))[0], latch_interval_us=measured,
                          panel_counter=latch.get(n, (None, None))[1], latch_panel_ticks=panel_ticks))
     if rows:
@@ -880,8 +1075,10 @@ def analyze(folder):
     scenario_metrics = [summarize_scenario(spec, rows, joint, submissions, sensors,
                                            cpus, timings, changes.values())
                         for spec in scenario_specs]
+    gpu_depth = K90_HITCH['gpu_depth_report'](text, scenario_metrics, describe)
     scenario_record = None
     if scenario_plan is not None:
+        scene_pipeline(text, scenario_metrics)
         planned = scenario_plan.get('initial_setup_gestures', 0) + sum(
             scene.get('setup_gestures', 0) + len(scene['labels'])
             for scene in scenario_plan['scenes'])
@@ -901,8 +1098,11 @@ def analyze(folder):
                          r'(\d+) us each in the driver, after (\d+) us waiting for the GPU', text):
         count, ms, driver, waiting = map(int, m.groups())
         if ms > 0:
+            beat = K90['summary'].WINDOW_BEAT.match(text, m.start())
+            full, replaced, lost, late = map(int, beat.groups()[2:]) if beat else (None,) * 4
             windows.append(dict(frames=count, duration_ms=ms, fps=round(count*1000/ms, 2),
-                                driver_us=driver, gpu_wait_us=waiting))
+                                driver_us=driver, gpu_wait_us=waiting, queue_full=full,
+                                replaced=replaced, lost=lost, late=late))
     if windows:
         write_csv(folder/'frame-windows.csv', list(windows[0]), windows)
     gpu = [dict(submissions=int(n), duration_ms=int(t), kernel_us=int(k), queue_us=int(q))
@@ -931,7 +1131,7 @@ def analyze(folder):
     display_matches = re.findall(r'MiniIOMobileFramebuffer: (?:display|flip:)[^\n]+', text)
     run = re.search(r"([\d.]+) fastboot.exe ACE6RAM01 \('oem', 'run'\)", host)
     end = re.search(r'([\d.]+) Android boot completed on slot (_[ab])', host)
-    summary = dict(run=folder.name, snapshots=len(list(folder.glob('runtime-log-*.txt'))),
+    summary = dict(run=folder.name, snapshots=len(paths),
                    exit_source=exit_source, kernel_panic=panic,
                    gpu_faults=sorted(set(re.findall(
                        r'adreno8: (?:GPU fault:|\d+: gpu SMMU fault |AnnibaleGPU faulted;)[^\n]*', text))),
@@ -939,7 +1139,9 @@ def analyze(folder):
                    root_transfer=transfer(host), ufs=ufs_report(text), qualification=qualification_report(text),
                    joint_windows=joint,
                    hardware_samples=sensors, cpu=cpu_report(folder, text), observed_metal_by_process=processes,
-                   shader_cache=shader_cache_report(text),
+                   shader_cache=shader_cache_report(text), gpu_votes=gpu_vote_report(text),
+                   gpu_depth=gpu_depth,
+                   dpu=dpu_report(text, rows, latch), profile_counters=profile_counters(folder, text),
                    min_available_mib=min((r['available_mib'] for r in memory), default=None),
                    last_memory=memory[-1] if memory else None,
                    idle_frequency_drops=re.findall(r'adreno8: idle GPU speed [^\n]+', text),
@@ -957,6 +1159,7 @@ def analyze(folder):
                    first_frame=dict(kernel_s=float(first[1]), swap=int(first[2])) if first else None,
                    gestures=gestures,
                    workload_scope='named-scenes' if scenario_plan is not None else 'mixed-or-unlabeled',
+                   mixed_motion=mixed_motion(text, rows, folder) if scenario_plan is None else None,
                    scenario_plan=scenario_record, scenario_metrics=scenario_metrics,
                    gpu_work_us_per_submission=[int(x) for x in re.findall(
                        r'AnnibaleGPU: the GPU worked (\d+) us on each of [1-9]\d* ', text)],

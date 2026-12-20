@@ -18,7 +18,9 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
-	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
+	/* A delayed callback can rearm itself before its notification returns. */
+	fVSyncCall = thread_call_allocate_with_options(&IOMobileFramebufferUserClient::vsyncFired,
+	    this, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
 	return fLock != NULL && fVSyncCall != NULL;
 }
 
@@ -75,6 +77,7 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
 	IOLockLock(fLock);
 	old = fPorts[type];
 	fPorts[type] = port;
+	if (type == kFBNotifyVSync) armVSync();
 	IOLockUnlock(fLock);
 	if (old != NULL) {
 		releaseNotificationPort(old);
@@ -89,18 +92,15 @@ IOMobileFramebufferUserClient::vsyncFired(thread_call_param_t self, thread_call_
 	((IOMobileFramebufferUserClient *) self)->vsync();
 }
 
-/* With the lock held. */
+/* With the lock held. Either the port or the callback can arrive first. */
 void
 IOMobileFramebufferUserClient::armVSync(void)
 {
-	uint64_t period, now = mach_absolute_time();
-
-	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+	if (fClosed || fVSyncRunning || !fCallbacks[kFBNotifyVSync] || !fPorts[kFBNotifyVSync]) return;
+	uint64_t period;
 	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
-	fVSyncTime += period;
-	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
-		fVSyncTime = now + period;
-	}
+	fVSyncTime = mach_absolute_time() + period;
+	fVSyncRunning = true;
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 }
 
@@ -113,15 +113,22 @@ IOMobileFramebufferUserClient::vsync(void)
 {
 	OSAsyncReference64 ref;
 	io_user_reference_t args[6];
-	uint64_t now;
-	bool send = false;
-
+	uint64_t due = 0, fired = 0, missed = 0;
+	IOReturn result = kIOReturnSuccess;
 	IOLockLock(fLock);
-	now = fVSyncTime;
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
 	} else {
-		fVSyncCount++;
+		/* Coalesce missed ticks into one notification. Keep the timestamp,
+		 * counter and next deadline on the original refresh grid. */
+		uint64_t period;
+		fired = mach_absolute_time();
+		due = fVSyncTime;
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		missed = fired > due ? (fired - due) / period : 0;
+		if (missed) __atomic_fetch_add(&gFBVSyncMissed, missed, __ATOMIC_RELAXED);
+		uint64_t now = fVSyncTime + missed * period;
+		fVSyncCount += missed + 1;
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
 		args[0] = (uint32_t) now;
 		args[1] = now >> 32;
@@ -129,12 +136,19 @@ IOMobileFramebufferUserClient::vsync(void)
 		args[3] = now >> 32;
 		args[4] = (uint32_t) fVSyncCount;
 		args[5] = fVSyncCount >> 32;
-		send = true;
-		armVSync();
+		fVSyncTime = now + period;
+		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+		/* Port replacement releases the old send right after dropping fLock.
+		 * Keep it valid through the zero-timeout IOKit send. */
+		result = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+		if (result == kIOReturnSuccess) {
+			__atomic_fetch_add(&gFBVSyncNotifications, 1, __ATOMIC_RELAXED);
+		}
 	}
 	IOLockUnlock(fLock);
-	if (send && sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop) == kIOReturnSuccess) {
-		__atomic_fetch_add(&gFBVSyncNotifications, 1, __ATOMIC_RELAXED);
+	if (gTouchLat && due && (missed || result != kIOReturnSuccess || (fired > due && micros(fired - due) >= 2000))) {
+		annibale_tl("tl: vsync due %llu fired %llu missed %llu result %x\n",
+		    micros(due), micros(fired), missed, (unsigned)result);
 	}
 }
 
@@ -232,6 +246,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			annibale_tl("tl: b %u %d %llu %s at %llu\n", (unsigned) out[0],
 			    proc_pid(current_proc()), (unsigned long long) thread_tid(current_thread()), who,
 			    micros(mach_absolute_time()));
+#if defined(ACE6_FULL_PERFORMANCE)
+			direct_schedule_sample((uint32_t)out[0], false, refreshHz());
+#endif
 		}
 		return kIOReturnSuccess;
 
@@ -291,10 +308,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		IOLockLock(fLock);
 		fCallbacks[in[2]] = in[0];
 		fRefcons[in[2]] = in[1];
-		if (in[2] == kFBNotifyVSync && in[0] != 0 && !fVSyncRunning && !fClosed) {
-			fVSyncRunning = true;
-			armVSync();
-		}
+		if (in[2] == kFBNotifyVSync) armVSync();
 		IOLockUnlock(fLock);
 		return kIOReturnSuccess;
 

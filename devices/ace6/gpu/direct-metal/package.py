@@ -383,6 +383,32 @@ def build_screenshot_log(tmp, dest):
                     '-install_name', '/hakios/lib/' + dest.name, source, '-o', dest], check=True)
 
 
+def touch_arguments(cmd, fast, kernel):
+    if not fast:
+        return cmd
+    require(b'ace6-touch: report GPIO half_us=' in kernel, 'kernel lacks S3910 report timing selection')
+    require(re.search(r'(?:^| )ace6_perf=[1-9]\d*(?: |$)', cmd),
+            '--fast-touch requires adaptive touch polling')
+    return cmd + ' ts_fast=1'
+
+
+def dpu_arguments(cmd, mode, kernel):
+    if mode is None:
+        return cmd
+    require(b'fb dpu: slots=' in kernel, 'kernel lacks PLQ110 DPU slot reporting')
+    require(' fb_flip=2 ' in cmd, 'DPU profiles require the two-slot base configuration')
+    if mode == 'mix':
+        require(b'fb dpu: mix=' in kernel and b'blend_dpu' in kernel, 'kernel lacks DPU layer mixing')
+        require(' fb_rows=0 ' in cmd, 'DPU layer mixing requires full-frame writes')
+        return cmd.replace(' fb_flip=2 ', ' fb_flip=4 ')
+    if mode == 'triple':
+        require(' fb_rows=0 ' in cmd, 'three-slot scanout requires full-frame writes')
+        return cmd.replace(' fb_flip=2 ', ' fb_flip=3 ')
+    require(mode == 'scale' and b'fb_dpu_scale' in kernel, 'missing QSEED scaler')
+    # The kernel defaults to dirty rows. Reuse the space in the boot string.
+    return re.sub(r' fb_rows=[01] ', ' fb_dpu_scale=1 ', cmd)
+
+
 def kernel_tap_arguments(script):
     args = []
     first_wait = True
@@ -610,6 +636,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('out', type=Path)
     parser.add_argument('--profile', action='store_true', help='K90 frame-split touch_lat timeline')
+    parser.add_argument('--fast-touch', action='store_true', help='Qualify S3910 GPIO report timing at startup')
+    parser.add_argument('--dpu', choices=('triple', 'scale', 'mix'),
+                        help='Test three slots, dual-VIG scaling or NV12 + BGRA hardware mixing')
     parser.add_argument('--ramlog', action='store_true', help='PLQ110 reserved RAM exit log, requires rooted Android for retrieval')
     parser.add_argument('--trace-init', action='store_true', help='Allow time to read USB logs during GPU initialization')
     parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
@@ -881,6 +910,8 @@ def main():
     if args.speaker_firmware:
         require(b'ace6-speaker: ADSP and GPR ready' in raw, 'kernel lacks the PLQ110 AudioReach speaker path')
         cmd += ' speaker=1'
+    cmd = dpu_arguments(cmd, args.dpu, raw)
+    cmd = touch_arguments(cmd, args.fast_touch, raw)
     limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
     if wifi:
         limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')

@@ -1,5 +1,30 @@
 # Ace 6 Joint Performance Runs
 
+## Hardware-First Performance
+
+**硬件优先，效率优先，体验优先。**
+
+1. 充分释放 CPU、GPU、DPU 的原生硬件能力。
+2. 减少软件模拟、重复合成和无意义的数据搬运。
+3. 消除硬件之间不必要的等待和资源竞争。
+4. 在保证画质、稳定性、功耗和响应速度的前提下最大化有效吞吐量。
+5. 不把满帧率作为唯一验收标准。
+
+### 验收指标
+
+| 链路 | 在相同场景、输入路径和温控条件下核对的证据 |
+| --- | --- |
+| CPU | 八核在线和实际调度分布、各簇频率与限频原因。结合可运行队列判断大小核分工，区分正常空闲和有任务却无法运行。 |
+| GPU（Adreno 830） | 提交到执行、执行到完成、完成到唤醒的耗时，异步提交重叠、队列积压、空闲窗口和动态调频。 |
+| DPU | 按提交层数和格式统计 VIG、DMA、LM、QSEED 实际接管的工作、软件混合面积及回退原因。覆盖桌面、应用、视频和场景切换，区分已合成单层与独立多层。 |
+| 内存 | 每帧复制字节、重复读写、零拷贝覆盖、缓存命中、带宽与缓冲区峰值。标明几何推算量和硬件实测量。 |
+| 显示链路 | 关联 Fence、VSync、缓冲区轮换和 CTL 锁存，核对可提前准备的帧、复用等待、丢帧、画面连续性和输入到显示的延迟。 |
+| 系统调度 | 区分发帧线程主动休眠、资源阻塞和唤醒后等待调度，按线程关联唤醒源、占锁时间及长尾延迟。 |
+
+记录有效工作量、耗时分布和长帧原因，核对画质、稳定性、功耗、温升和交互响应。注明采集缺口、未覆盖场景和待验证项。宿主回归、内核构建与真机实测分别记录。
+
+## Measurement procedure
+
 The scene set follows the K90 `ui-fps.py` cases for desktop paging, App Library scrolling, Notification Center, and Control Center. The boot script unlocks the device, then measures six gestures each for desktop and App Library and four open/close pairs for each panel. The scene plan records each measured and setup gesture's normalized starting coordinates. [Touch script](performance-scenarios.taps.txt) · [Scene plan](performance-scenarios.json)
 
 Package the boot payload with `package.py OUT --profile --ramlog --ufs-root --ufs-data DEPLOYMENT --ufs-nvram --ufs-queue-mutex --base SYSTEM03 --kernel KERNEL --kernel-taps --tap-script devices/ace6/gpu/direct-metal/performance-scenarios.taps.txt`. Pass both `--scenario-plan devices/ace6/gpu/direct-metal/performance-scenarios.json` and `--scenario-taps devices/ace6/gpu/direct-metal/performance-scenarios.taps.txt` to `test-resident-ramboot.py`. The package manifest binds the tap script by SHA-256. Each output directory retains the plan, script, and input path. `performance.json` contains the per-scene and per-action results.
@@ -213,7 +238,7 @@ The Auto-Hibern8 profile passed its interaction and storage handback run. The si
 
 The `--joint-perf-full` payload combined the four-slot PLQ110 UFS transport, PSCI C4 and OSI CL5, early vnode sizing, a 16 GiB zone VA reservation, the K90 compressor default ceiling and APFS device-reference changes. The explicit compressor settings were 2 GiB and an input-page multiplier of six. It also enabled the K90 screen-off refresh mode and adapted the 30 ms screen-off touch interval to S3910. The existing GPU idle-downvote worker remains active. The candidate linked all 52 kernel units. The storage simulator passed 1,272 cases including queued write/read overlap, out-of-order completion, cache flush fencing and a stuck doorbell. [Image manifest](../../../../ios26-work/ace6-23g90-resident/desktop-expanded-direct-metal-ufs-perf-qualification-01/ace6-23g90.xnup.json)
 
-The single RAM boot reached eight-core XNU, switched to UFS System, read the native arm64e dyld cache, and passed the 64 KiB USB round trip in both directions. The last verified USB snapshot was collected about 10 seconds after the run command. Its final progress line was the start of writable filesystem initialization. Android slot A finished booting about 40 seconds after the run command. The host had issued no stop command, and the final XNU/UEFI logs and Android ramoops record were unavailable. The restart reason remains undetermined. The run yielded no desktop frames or scene FPS. The Auto-Hibern8 batch above remains the measured interaction baseline. [USB logs](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-01/host.txt) · [Last verified XNU snapshot](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-01/runtime-log-010.031.txt) · [Report](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-01/performance.json)
+The single RAM boot requested eight CPUs and reported seven running at the initial check, switched to UFS System, read the native arm64e dyld cache, and passed the 64 KiB USB round trip in both directions. The last verified USB snapshot was collected about 10 seconds after the run command. Its final progress line was the start of writable filesystem initialization. Android slot A finished booting about 40 seconds after the run command. The host had issued no stop command, and the final XNU/UEFI logs and Android ramoops record were unavailable. The restart reason remains undetermined. The run yielded no desktop frames or scene FPS. The Auto-Hibern8 batch above remains the measured interaction baseline. [USB logs](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-01/host.txt) · [Last verified XNU snapshot](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-01/runtime-log-010.031.txt) · [Report](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-01/performance.json)
 
 | Item | Evidence from this boot | Remaining qualification |
 | --- | --- | --- |
@@ -242,7 +267,7 @@ The serialized control measured 142,250 effective vnodes and a 2 GiB compressor 
 
 ### Corrected four-slot qualification
 
-The corrected RAM payload booted eight-core 23G90 with UFS System 03. It recovered 97 framebuffer samples and all 28 measured gestures, plus the setup gestures. XNU recorded GPU submissions from SpringBoard, backboardd and MercuryPosterExtension. FPS uses the panel latch timeline and touch markers. The capture protocol's per-frame producer field remained unattributed. The run used dynamic wallpaper. K90's 114.2 moving FPS for Notification Center used photo wallpaper. [Ace 6 performance report](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-05/performance.json) · [K90 wallpaper and scene data](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/00fd5d0a3611b1cc0f88e84501ff008f518aa9a0/docs/analysis/2026-12-09-ui-gestures-120hz-baseline.md)
+The corrected RAM payload booted 23G90 with seven running CPUs (RRRRRRRu at the final registration check) with UFS System 03. It recovered 97 framebuffer samples and all 28 measured gestures, plus the setup gestures. XNU recorded GPU submissions from SpringBoard, backboardd and MercuryPosterExtension. FPS uses the panel latch timeline and touch markers. The capture protocol's per-frame producer field remained unattributed. The run used dynamic wallpaper. K90's 114.2 moving FPS for Notification Center used photo wallpaper. [Ace 6 performance report](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-05/performance.json) · [K90 wallpaper and scene data](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/00fd5d0a3611b1cc0f88e84501ff008f518aa9a0/docs/analysis/2026-12-09-ui-gestures-120hz-baseline.md)
 
 | Scene | Gestures | Active latch FPS | Moving FPS | Moving FPS by direction |
 | --- | ---: | ---: | ---: | --- |
@@ -265,3 +290,467 @@ USB acknowledged the active stop at 128.1 seconds and returned the XNU UFS exit 
 Android readback matched both GPT copies, all 11,275,714,560 bytes of System 03, the ten original A/B boot partition digests and the three V66 artifacts. The Data checkpoint advanced from 94553 to 97463, matching the XNU handback. Both NVRAM banks passed their checksums at generations 43 and 41. [Android verification](../../../../ios26-work/ace6-23g90-resident/hardware-desktop-expanded-direct-metal-ufs-perf-qualification-05/android-readback.json) · [Tested XNUP manifest](../../../../ios26-work/ace6-23g90-resident/desktop-expanded-direct-metal-ufs-perf-qualification-05/ace6-23g90.xnup.json)
 
 The six audited performance items are integrated. The K90 review covered board revision `00fd5d0`, kernel `c810294`, AIR userland `3b33f37` and same-model PLQ110 `89072c1`. The K90 UFS bandwidth idle timer requires its board-specific bandwidth vote owner. Ace 6 uses the PLQ110 vote and verified Auto-Hibern8 path. APFS low-space rollback and sync CPU overhead remain upstream qualification items. [Reference status](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/00fd5d0a3611b1cc0f88e84501ff008f518aa9a0/docs/backlog/experience-and-performance.md)
+
+## CPU startup, PLL retention and presentation on PLQ110, 23G90 (2026-12-19)
+
+The pre-change mixed trace contained 7,884 swaps. Of 376 single-layer intervals from 25 to under 90 ms with consecutive latch records, the median portion before submission was 22.822 ms. The corresponding copy portion was 0.671 ms. In 67 two-layer intervals the median copy portion was 11.270 ms. These samples include differing application cadences and have no individual scene labels.
+
+GenericARMPE reported RRRRRRRu through its last check. CPU 7 had an allocated recount record with no idle progress, so all 177 governor samples attributed 100% load to it. The PSCI idle path could build its cluster membership from partially registered CPUs during CPU_ON. C4 and CL5 now wait for scheduler registration. The governor also excludes unschedulable cores. All three desktop runs below reached RRRRRRRR.
+
+The Ace 6 FDT names CL5 ret-pll-off. The SCMI governor cached the last acknowledged request across cluster suspend. On CPU 6 and 7 the display thread's independent clock samples also repeatedly measured about 1.02 GHz. The governor now permits CL5 after a minimum-level vote and invalidates a racing higher vote on successful resume. The next decision applies the thermal limits before reissuing it. C4 remains available during higher votes.
+
+| Large cluster, requests above 1,017,600 kHz | Samples | Same level | Minimum level | Missing |
+| --- | ---: | ---: | ---: | ---: |
+| Startup ordering fix, CL5 enabled | 108 | 7 | 85 | 16 |
+| C4 control | 46 | 45 | 1 | 0 |
+| Coordinated governor and CL5 | 45 | 45 | 0 | 0 |
+
+The first C4 control exceeded the init boot argument budget and failed to switch root. The successful control and coordinated run omitted the optional panel capture and GPU log arguments. Both retained the source timeline. The coordinated run captured 400 snapshots with eight gaps and 2,107 swaps. CPU 7 averaged 32.06% across 72 windows. All 72 CPU 0–5 cluster reads matched. Of 27 minimum requests on the large cluster, 18 reads returned SCMI status -2 and remain unverified. The battery temperature field was unavailable. The last captured PSCI sample reported 3,577 CL5 returns, 578 denials and zero errors. Requests, readbacks and idle calls do not establish continuous hardware residency.
+
+The five-finger return verified both CPU boot levels, Data sync and UFS handback. Android A booted. The captured signal 10 failures for 19 process instances appeared after the Data exit record. The exit sequence needs separate investigation. No GPU fault or SpringBoard/backboardd crash was captured. The active latch p95 was 20.669 ms with 37 intervals above 33.333 ms. Workloads and capture coverage differ across runs.
+
+Host checks passed for CPU placement, offline sampling, CL5 vote races, the GX level-4 touch path with a busy context, and 26 timeline tests. Clang and GCC ASan/UBSan compared 22 composite geometries and color combinations at one through eight shares and 132 panel copy boundaries. The full kernel linked 80 units. The coordinated run passed USB readback in both directions (65,536 bytes each). GPU votes reached 1,100 MHz. First-submission latency and two-layer parallel composition still need device measurements. No two-layer frames were present in the recovered portions of this run.
+
+### CL5 arbitration and Data volume pressure on PLQ110, 23G90
+
+The next kernel reserved CL5 with an atomic owner before PSCI entry. A competing vote closed admission and requested a wake on the owning CPU. Firmware sampling skipped 25 in-flight CL5 windows. The other 32 minimum-level samples on the large cluster matched. Three mismatches across the two clusters and one SCMI busy response coincided with a SET on the same tick. The subsequent build samples the preceding vote before SET. All 80 units linked. That timing change awaits hardware verification.
+
+The arbitration run stopped presenting at swap 94 despite ongoing GPU completions. SpringBoard relaunched repeatedly. SQLite reported 4618 and writes to WAL files returned EROFS. The exit page push returned 30 and APFS commit returned 5. UFS reported flush 0 and restored 1. The initial APFS failure was outside the recovered evidence. Exclude this run from frame rate comparisons.
+
+The prior governor with the same userspace suspension at shutdown and local APFS diagnostics reached swap 2,732. No read-only transition or signal 10 was observed in the captured portions. The final large-cluster GET failed on this control. APFS push and commit succeeded and the UFS checkpoint matched Android readback at xid 722313. Both runs reached all eight CPUs and passed the two-way 65,536-byte USB check. Neither captured a two-layer video frame.
+
+At that checkpoint all 128 main-device chunk bitmaps agreed with the free counts, leaving 105,845 of 4,186,107 blocks free. A read-only walk of 36,882 file-system tree nodes accounted for 4,028,686 distinct file blocks. Archived temporary directories under /private/var/dirs_cleaner held 10,219 MiB, including 9,683 MiB of audiomxd caches across 123 populated groups. Of these, 101 had matching relative paths and allocation sizes of 86.80 MiB per group. The flash-backed Data path reuses these directories across boots. The archive exclusions in common/init/var_store.c apply to the packed store. The initial cause of the failed APFS transaction remains open.
+
+### Mixed use on PLQ110, 23G90 System 03 (interactive-05 and interactive-06)
+
+Both runs reached eight CPUs. Sampling before the next SCMI SET gave 499 and 364 matching level readbacks on the two clusters in 05, then 347 and 181 in 06. The sampler skipped 135 and 166 large-cluster windows during CL5. Battery temperature was unavailable. Both runs verified the boot frequencies on exit. The [Data volume record](../../ufs/README.md) covers the persistent storage changes.
+
+The presenter split the YUV420 and BGRA source-over pass across helpers in 05. In 06 the unfiltered path reused the horizontal index table and processed four pixels together with the scalar path's rounding. The table restricts both traces to 715-row helper blends. The cost measures drawing within the source pass. The runs had different workloads.
+
+| Run | Frames | Draw p50 | p95 | p99 | Over 8.333 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 05 | 2,778 | 6.005 ms | 7.883 ms | 9.223 ms | 86 |
+| 06 | 901 | 3.402 ms | 4.524 ms | 5.348 ms | 0 |
+
+The single-layer helper p95 was 1.516 ms in 05 and 1.647 ms in 06. Replaying both captures with [performance.py](performance.py) recovered 223 and 162 complete finger contacts within continuous USB segments. There were 9 and 11 capture gaps. The process reports include SpringBoard, backboardd, Runner, WebKit.GPU, widget and wallpaper processes. They lack a reliable foreground application label.
+
+Each interval below spans consecutive observed latches during movement with a consistent 120 Hz hardware counter delta. An overlapping second contact anywhere in the interval puts it in the multi-finger group. Short travel under 40 pixels and multi-finger intervals are reported separately in the JSON. The stage columns count the longest measured stage in each interval of at least three refreshes.
+
+| Movement | Intervals | ≥3 refreshes | Before SwapBegin | Begin to submit | Submit to ready | Copy end to latch observation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Horizontal | 643 | 41 | 37 | 1 | 0 | 3 |
+| Vertical | 573 | 18 | 15 | 0 | 0 | 3 |
+| Up from bottom | 304 | 29 | 8 | 7 | 1 | 13 |
+| Down from top | 160 | 7 | 6 | 0 | 0 | 1 |
+| Total | 1,680 | 95 | 66 | 8 | 1 | 20 |
+
+In 19 of the 20 last-column intervals the presenter observed CTL_FLUSH only 2–10 µs after the following frame became ready. The presenter can wait on that frame's surfaces before reading CTL_FLUSH, so this measurement includes observation delay. Copy itself never dominated these 95 intervals. Swap 7974 in 05 (681 ms) overlaps another contact. The longest single-finger pre-Begin segment was 167.212 ms at swap 1191 in 05. The intended application cadence and the cause of the pre-Begin gaps remain unresolved.
+
+### Host regression and kernel link (interactive-07)
+
+* CPU requests stepped down twice within 5.690 ms on cluster 0 and 16.314 ms on cluster 1 in 06. Request logs alone lack the reason for each step. A host reproduction held TSENS hot and advanced the governor by 1 ms, which previously consumed another thermal step. Each cluster now limits gradual drops to one per 50 ms and requires 200 ms continuously below 65 °C per recovery step. The 70 °C hot threshold, immediate 75 °C cut, missing-reading protection and battery limits apply on early wakes. A pending request bridges the gap between polling and registering a wait. Both clusters use the same boost snapshot.
+* In 05 two GX changes took 25.966 and 13.815 ms and overlapped GPU lock waits of 24.684 and 12.171 ms. Ordinary changes probe EOP and CX once, deferring a busy vote to the next submission or idle worker. The worker resamples demand across 100 ms boundaries. Thermal reductions retain the bounded drain. An acknowledged HFI reply is required to update the level.
+* A foreground submission every 10 ms used to reset the GX down timer even when requesting only the floor. The host test now reaches the floor after 500 ms of light work. A busy downvote keeps its elapsed time across retries until the vote is acknowledged or demand changes.
+* VSync starts with either registration order, serializes port replacement with zero-timeout notification and advances counter and timestamp together after a delayed callback. The trace cannot attribute the pre-Begin gaps to this timer.
+* The Metal statistics emitter uses the larger line buffer. The offline reader retains complete counters from older truncated records and leaves missing timings unknown.
+
+At 120 Hz, a frame reaches 75% of its budget after 6.25 ms. In a host reproduction, a frame-start wake suppressed the ceiling request at 6.3 ms because both fell inside the 8 ms debounce interval. The 32 ms boost could expire before the next 50 ms poll. The governor now accepts one escalation within that window and coalesces repeated requests. Each work interval class publishes its timestamp and run state together. Tests include duplicate completions, late updates and callbacks arriving out of order.
+
+When several A830 clients waited on the same end-of-pipe (EOP) fence, one retirement freed one entry. The first client used the entry and the others could wait again in `context_wait_slot` while holding the GPU lock. The host test reproduced that second wait. Each full hardware context now queues submitters in arrival order. Only the head waits on a fixed EOP target, releasing the driver lock while asleep. The FIFO wait counts against the same five-second budget. The driver rechecks queue ownership after waiting.
+
+Run `test-cpu.py`, `test-gpu-speed.py`, `test-vsync.py` and `test-performance.py` with Python 3 on the host. Checks passed for 131,072 idle maps, thermal and early wake timing, CL5 ownership, busy GX retries, thermal priority, rejected ACK, VSync at 1–240 Hz and 36 timeline tests. Run `CXX=clang++ python3 test-gpu-submit.py` or `CXX=g++ python3 test-gpu-submit.py` in this directory. Both compilers passed ASan and UBSan checks for depths 1, 4 and 8, up to 16 submitters, independent contexts, timeout handoff, shutdown, framebuffer layers and the video compositor at one to eight shares. The kernel linked all 81 units. The 07 changes await device validation.
+
+### Offline replay of PLQ110 System 03, 23G90
+
+The archived kernel-touch B2, joint-batch-01 through 08, perf-final and perf-qualification-04/05 logs still contain the original swap markers. [performance.py](performance.py) now reports `display.pipeline` for complete named scenes. It pairs consecutive swaps within one continuous USB segment and one gesture, with submissions less than 50 ms apart and an observed preceding latch. All times below are means in milliseconds. The overlap runs from the current submission to the previous presenter's done marker when the latter is later. The remainder includes scheduling, queue and fence latency. The presentation interval runs from shown to done and can include CTL polling.
+
+| Qualification | Scene | Pairs | Submit to ready | Prior frame overlap | Remaining to ready | Presentation |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 04 | Desktop | 340 | 2.895 | 0.000 | 2.895 | 1.003 |
+| 05 | Desktop | 369 | 3.035 | 0.323 | 2.712 | 1.377 |
+| 04 | App Library | 325 | 8.227 | 1.873 | 6.354 | 1.521 |
+| 05 | App Library | 312 | 6.987 | 1.497 | 5.490 | 2.423 |
+| 04 | Notification Center | 353 | 25.014 | 9.685 | 15.328 | 1.316 |
+| 05 | Notification Center | 355 | 25.297 | 9.919 | 15.377 | 1.073 |
+| 04 | Control Center | 950 | 5.429 | 1.285 | 4.144 | 2.983 |
+| 05 | Control Center | 953 | 5.144 | 0.939 | 4.205 | 2.595 |
+
+Across the eight joint batches, Notification Center averaged 13.837–15.897 ms remaining to ready. B2 had a different submission limit and averaged 10.222 ms. Concurrent wallpaper and compositor work appears in the captures. Per-submission GPU start and end timestamps are unavailable for attributing that time to individual passes.
+
+`gpu_depth` pairs D/d markers by process, thread and target within each continuous capture segment. A group counts once when waits from different processes overlap on one fence. Notification Center had 130, 95, 64, 73, 54, 78, 58 and 66 such groups in batches 01–08, with up to five simultaneous processes. Qualification 04/05 recorded 60/72 groups in 412/377 waits in Notification Center and 5/2 groups in 36/18 waits in App Library. Desktop and Control Center had zero paired waits in those two runs. Mixed runs 05/06 recorded 17/11 groups in 116/147 waits. These counts establish concurrent demand. The old markers cannot quantify second waits under the lock or time saved by the FIFO.
+
+Of the 66 single-finger intervals dominated by time before SwapBegin, 46 came from 05 and 20 from 06. Between the prior observed latch and SwapBegin, 100/37 movement samples matched a delivery record. Posted-to-sent latency was 0.122/0.128 ms at p95 and 1.630/1.331 ms at maximum. The first movement in the 167.212 ms gap arrived 57.195 ms after the preceding latch. No recorded depth wait, GPU lock acquisition of at least 2 ms or logged fence wait on the thread issuing SwapBegin overlapped these gaps. Fence waits on other threads overlapped 15/11 gaps. The captures lack per-frame work interval callbacks and leave the cause of the gaps open.
+
+In interactive-05 and 06, `gpu_votes.first_touch_to_upvote` measured medians of 30.420 ms (35 bursts) and 27.283 ms (11 bursts). Each burst starts with a down event at least 300 ms after the last observed touch event in the same segment. The statistic requires a successful touch-related upward vote starting within 300 ms. It measures the time to the start of that request. The old idle worker skipped touch boosts until submission. The input path now wakes the GX worker alongside the CPU governor. The worker tries the existing GPU lock and keeps its 50 ms watchdog deadline. Host tests reproduced the missed wake and a queued boost surviving display power-off. They cover wake before sleep, wake during processing, invalidated touch, stop, and one profile sample after 20 periodic ticks.
+
+### PLQ110 DPU scanout and scaling
+
+The 23G90 System 03 captures used a native 1272×2800 canvas, 5,088-byte panel rows, `fb_flip=2` and `fb_rows=0`. The table pairs each ready marker with the preceding swap's observed CTL_FLUSH clearance. Statistics cover the subset whose prior clearance was observed at least 200 µs after readiness. They include polling and scheduling delays. Actual overlap and frame-rate gains require a device comparison.
+
+| Capture | Draw path | Paired | ≥200 µs | Median in subset | p95 in subset |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 05 | Single-layer BGRA | 20,998 | 5,749 | 3.701 ms | 8.216 ms |
+| 06 | Single-layer BGRA | 10,087 | 2,924 | 3.752 ms | 8.254 ms |
+| 05 | Video with overlay | 2,781 | 914 | 2.610 ms | 8.294 ms |
+| 06 | Video with overlay | 895 | 238 | 3.767 ms | 6.010 ms |
+
+The presenter checks the previous flush before the next GPU wait and publishes the scanout address and geometry to the loader on retirement. The optional three-slot mode uses 14 MiB spacing within the 43 MiB splash reservation. The last two slots remain protected until the previous CTL update retires. A timeout discards the prepared frame, counts the loss and retains the outstanding update. Buffer ownership still transfers through the splash copies.
+
+The host test delays every 1 ms sleep by another 4 ms. Counting sleeps previously stretched the 40 ms CTL poll to about 200 ms. The poll now charges elapsed time and returns within one delayed wake of the budget. With `fb_queue=1`, the stalled swap itself occupied the only queue entry, so the former retry loop could never see a second swap. Failure now releases that software entry and lets the watchdog check the outstanding hardware update. `dpu.timed_out` counts lost swaps waiting for CTL and `dpu.refresh_failures` counts failed refresh resumes. Tests cover both queue occupancies and verify the published address changes only after retirement.
+
+All 14 replayed runs above contained native backboardd BGRA imports with a 5,120-byte pitch. The panel uses 5,088 visible bytes per row. The native copy loop handles unequal pitches directly. With three slots and a matching dual-VIG split, B and C use the source pitch, so each full-width share can use one contiguous copy up to its final visible pixel. Slot A retains the boot pitch. Address and pitch change together in one CTL flush. The loader receives the matching geometry, and handback repacks visible rows into A and verifies both VIG strides. Check `dpu.config.offscreen_stride` for the selected pitch. The source timeline uses `fb_src_tl=1`. Level 2 also runs the 32,768-add clock probe on each measured RGB draw.
+
+The separate dual-VIG mode checks the boot layout, packs valid source pixels, handles smaller full-screen input and uses a continuous horizontal phase across the split. The USB thumbnail and kernel recording paths read the configured geometry. Common loader raw screenshots only carry BGRA geometry. The previous traces establish native dimensions and flip activity. Interactive-07 confirmed the native split with QSEED disabled. Scaling still needs device validation. [K90 QSEED implementation](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/iokit/Kernel/MiniFramebufferDpuScale.inc) · [PLQ110 scaler reference](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c1/devices/ace6/xnu26/k90-gpu/iokit/Kernel/MiniFramebufferDpuScale.inc)
+
+Run `CXX=clang++ python3 test-dpu.py` or `CXX=g++ python3 test-dpu.py` in this directory. Both compilers passed ASan and UBSan tests with simulated registers, 302 flips, timeout and retry, protected memory, return from slot C, poweroff, full-width writes, padded rows ending at the final pixel, RGB565 capture, 1206×2622 and 1320×2868 sources and the K90 split. The updated 81-unit kernel linked on the host. The two new modes await hardware testing. In `performance.json`, `dpu.config` records the detected layout and `prepared_while_pending` counts frames started with a pending update. The recorded retirement time is an observation after drawing.
+
+### PLQ110 two-layer hardware composition
+
+In the archived PLQ110 23G90 System 03 run `iris-layer-trace-01`, 135 swap IDs paired a 1272×2800 BGRA surface on layer 1 with a 1272×715 420v crop on layer 2 at (0, 354). Another 85 updates set only layer 1 and cleared no layers. The presenter selects the pair after resolving the client's incremental layer state. A 1280×720 decoder session can therefore deliver an odd-height rectangle to the display driver.
+
+`package.py --dpu mix` selects `fb_flip=4`. The kernel checks the active CTLs, both VIG source and destination rectangles, the split mixers, an unused stage above the VIGs, DMA ownership and the splash reservation. The profile uses the boot A/B UI buffers and a pair of 7 MiB NV12 buffers starting 28 MiB into the 43 MiB splash region. CPU staging copies the visible pixels from the submitted surfaces. Each VIG reads an even-width half, QSEED processes luma and chroma, CSC10 converts to RGB, and the two mixers apply the premultiplied BGRA UI from DMA0/1. The 715-row crop repeats its last luma row in private storage for a 716-row fetch. The scaler uses the original 715-row height for its phase step. The driver accepts matrix IDs 0, 1, 5, 6 and 9 with limited or full range. The existing software compositor handles other inputs, additional layers and incompatible boot layouts. [SM8750 catalog](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h) · [Source pipes](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c) · [Scaler and CSC](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_util.c) · [Mixer stages](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_lm.c) · [Blend equations](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c) · [CTL routing](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c)
+
+Both planes change in a single CTL flush. Stable geometry needs six address writes and the flush on an auto-refresh panel. A pending update protects both planes until retirement. The first regular frame restores the saved pipe and mixer configuration with its own address change. At handback the driver flattens the last pair into the free BGRA slot, restores the registers and checks retirement before returning to the loader.
+
+With `--profile`, check `dpu.config.mix_capable`, then `dpu.by_mode.blend_dpu.frames` and `observed_latches`. The draw time covers CPU staging. USB thumbnails and kernel recordings sample the retained layers in software before QSEED filtering. The loader's single-buffer raw screenshot sees only the UI during mixed scanout. Validation on the panel still needs to cover controls appearing and disappearing, color range, the center seam, scrolling, app exit and power transitions. Compare latch intervals and CPU cost against the same software workload.
+
+The host runs of `test-dpu.py` with Clang++ and G++ under ASan and UBSan exercised the production layer resolver, presenter layer selection and register programming. Cases include 23G90 partial submissions, 357 and 358 chroma rows, 1280×720 input, fallback and re-entry, timeout, poweroff, handback and capture. The 81-unit kernel linked.
+
+### PLQ110 interactive-07 on 23G90 System 03
+
+One RAM boot used the previous Boot and auxiliary images, the deployed System 03 and kernel SHA-256 prefix `e296168c94edaa8e`. The only command-line change from 06 was `fb_flip=4`. The USB loopback verified 65,536 bytes each way. The initial snapshot, 875 runtime tails and the final UFS tail yielded 12,010 swap events through ID 12,102 with eight capture gaps. The log recorded a five-finger return, Data sync in 14.964 ms, flush status 0, UFS restoration, both boot frequencies verified and Android slot A on recheck. Captured segments contained zero GPU faults, fence failures, assertions, crashes or panic markers.
+
+#### Mixer qualification
+
+At swaps 1 and 120 CTL0 reported fetch and active masks 0x30000 and mixers 0x3. VIG0/1 each covered 636×2800 pixels at x=0/636, stride 5088, BGRA 0x237ff, QSEED 0 and CSC10 0x2. Each LM routed 0x4140 through stage 5. Both DMA sizes were zero. The run reported `mix=0`, 732 software blends with observed latches and zero `blend_dpu` frames. For 730 blends spanning 715 rows the draw median was 2.520 ms, p95 3.822 ms and maximum 5.771 ms. Another two covered 697 rows. On 11,276 single-layer frames draw p95 was 1.603 ms. The driver reported zero flip timeouts and refresh failures.
+
+The initial guard rejected every nonzero CSC10 mode. PLQ110 leaves the selector in bit 1 set while bit 0 disables conversion. Replaying 0x2 failed initialization on the tested code. The follow-up accepts only 0x0 and 0x2, preserves the original mode per VIG and checks exact restoration. Both sanitized host builds verified the observed state, rejection of enabled and unknown bits, switching and handback. The follow-up kernel linked separately (SHA-256 prefix `374c70147d3e639f`). Hardware qualification remains open. The next capture should check `dpu.config.mix_rejection` for any additional failed gate, then match mixed register readback, `blend_dpu` and latch IDs against physical panel observations. [Linux CSC10 enable and source format bits](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_sspp.c)
+
+#### CPU, GPU and movement
+
+All eight CPUs entered scheduling. The two clusters returned 161 and 155 matching frequency reads with six CL5 skips on the big cluster. Limits were below ceiling during 119 and 78 of the 161 samples, respectively. Peak cluster temperatures were 70.2 and 72.9 °C, GPU peak 73.3 °C. Battery temperature was unavailable. The last work-interval sample counted 62 wakes, 39 ceiling requests and zero in-window escalations. All 31 display samples had zero callback ticks. The escalation and VSync callback paths retain host-only coverage.
+
+For 21 matched touch bursts, the first upward GPU request started after a median 0.117 ms and p95 0.143 ms. Across 77 votes the HFI acknowledgement p95 was 0.909 ms. Among 160 paired depth waits the maximum concurrent process count on a fence was one. All 28 contended admissions succeeded, queue p95 5.689 ms, total p95 11.091 ms. The mixed workloads differ across boots.
+
+The 185 complete contacts include 43 short movements. The table uses the same 120 Hz interval rules as 05/06. Each of the 90 long intervals had both latch timestamps and its SwapBegin in one continuous segment.
+
+| Motion | Intervals | ≥3 refreshes | Before SwapBegin | Begin to submit | Submit to ready | Copy end to observed latch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Horizontal | 320 | 14 | 13 | 0 | 0 | 1 |
+| Vertical | 537 | 61 | 55 | 0 | 1 | 5 |
+| Up from bottom | 73 | 12 | 3 | 1 | 0 | 8 |
+| Down from top | 45 | 3 | 3 | 0 | 0 | 0 |
+
+The 74 pre-Begin cases include swap 5146 (80.985 ms before Begin) and 5611 (76.295 ms). In this subset, 101 matched movements reached the event system in 0.087 ms at p95. No logged depth wait, slow GPU lock or slow fence wait on the issuing thread overlapped these gaps. Other threads had slow fence waits in 50 gaps. In all eight bottom-up cases dominated by latch observation, the following frame was ready within 6 µs before that observation. Inspect the scheduling of the presenter and the producer separately from the hardware counter. The actual instant of CTL clearance is unknown.
+
+Replay with `python3 performance.py <capture-directory>`. Use `motion-long-frames.csv` for the six stage durations and join by kernel microseconds with `motion-delivery.csv`, `cpu-work-intervals.csv`, `display-counters.csv` and the CPU and GPU samples. Across 1,252 matched movements, 11 deliveries exceeded one refresh. At 36.304702 s, 73.170 ms of the 74.482 ms delay preceded the input thread read. Investigate that startup backlog separately from the later pre-Begin gaps. The traces lack scheduler runnable-to-running timestamps for the relevant user threads.
+
+### PLQ110 follow-up host validation for interactive-08
+
+#### S3910 report transport
+
+Replaying the existing 05, 06 and 07 captures found the following intervals between consecutive movement records while exactly one contact was active. The calculation resets contact state at every capture gap and excludes intervals of 90 ms or more. These are report posting intervals. The current captures do not timestamp the controller's report-ready edge.
+
+| Capture | Intervals | Median | p95 |
+| --- | ---: | ---: | ---: |
+| 05 | 1,310 | 13.239 ms | 14.026 ms |
+| 06 | 859 | 13.246 ms | 14.292 ms |
+| 07 | 1,104 | 13.201 ms | 13.970 ms |
+
+The GPIO transport waited 10 µs before and after every rising clock edge. A ten-slot report uses a four-byte header and a 53-byte continuation, so explicit bit waits alone cost 9.120 ms. The two CS sequences and continuation gap add 0.640 ms before MMIO and scheduling costs. The adaptive 2 ms active polling period still pays that transport cost on each read.
+
+The follow-up ports the short GPIO timing from the same PLQ110 device reference. Its osios21/22 records report mean reads of 1.610/1.625 ms and zero malformed reports with zero per-bit delay. This Ace 6 build has separate hardware validation pending. The startup identity retains 10 µs half-periods. With explicit `package.py --fast-touch`, reports remain disabled while read-only GetAppInfo responses qualify 0, 1 and 10 µs timings in order. Each accepted response must reproduce the startup geometry, slot count, configuration length and payload bound. An unexpected reset aborts qualification. Report enable is sent once at the startup timing, then subsequent reads use the qualified timing. Three consecutive rejected reports select the next slower timing and retain the rejection counters. A valid report clears the consecutive count. [PLQ110 input source](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/devices/ace6/xnu26/plq110-input.c) · [PLQ110 runtime source](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/devices/ace6/xnu26/plq110-s3910-runtime.inc) · [MIT notice](analysis-tools/PLQ110.LICENSE)
+
+With `touch_lat=1`, the first successful report and every 128th report record cumulative successful read-and-decode time, the maximum, decoded frame count, rejected count and current half-period. `profile_counters.touch_spi` and `touch-spi.csv` preserve these fields with duplicate samples removed. The mean and maximum span all successful reports since startup, including any timing changes. The three historical captures have no SPI timing samples. Posted-to-delivered delay remains a separate measurement.
+
+#### Parallel DPU staging
+
+The two-layer path previously copied the full BGRA plane and both NV12 planes on the presenter. It now splits each plane across the existing display helpers. Each worker owns disjoint destination rows, including independent Y and UV partitions. The final share extends an odd-height crop directly from the last source row. The presenter publishes the pair only after all helper shares complete. Pipe programming and CTL publication retain their existing entry points.
+
+The host regression checks 1 through 8 shares in reverse completion order and with real host threads. Inputs include an x=8/y=2 crop, a 715-row luma plane, 357 visible chroma rows, padded strides and a UI allocation ending at its final visible pixel. It compares every copied row, the repeated edge rows and untouched padding. The production presenter also exercises the helper selection path. Hardware CPU cost and latch pacing remain pending. The CSC10 qualification correction from interactive-07 remains included.
+
+#### Validation scope
+
+The 81-unit full-performance kernel compiled and linked to `out/interactive-08/mach.development.bcm2837`, SHA-256 prefix `2691c54b73e6c7a5`. This follow-up has host validation only. System 03 remains the deployment base.
+
+- Clang++ and G++ passed the S3910 production-function tests under ASan and UBSan. Cases cover mode-0 bit order, read bytes, 0/1/10 µs timing, length bounds, inaccessible MISO, startup timing, qualification rejection, reset, single report enable and runtime error counts.
+- Both compilers passed the DPU regression under ASan and UBSan, including parallel staging, mixing, scanout ownership, capture, timeout, power transitions and handback.
+- Both compilers passed the software video composition comparison under ASan and UBSan.
+- CPUCP, TSENS, touch boost, shutdown and 131,072 idle-map checks passed. GPU speed and HFI acknowledgement handling, submit admission, independent contexts, timeout and shutdown passed. VSync host tests passed.
+- All 38 performance parser tests passed, and captures 05/06/07 replayed successfully.
+
+Fast touch stays explicit until hardware validation. The device follow-up needs to verify report error counts and actual read timing, confirm `mix=1` and latched `blend_dpu` frames, and check controls, app transitions and five-finger return. The recorded pre-Begin gaps and startup delivery backlog remain open. CPU/GPU thermal limits and asynchronous completion remain in force.
+
+### PLQ110 interactive-08 on 23G90 System 03
+
+The RAM payload reused interactive-07's Boot, auxiliary volume and deployed System 03. Its kernel SHA-256 is `4e88eb8f2a6ea23659f228cdc96d3361cb0b97ee898a0c083bc7a4f8ea3d638c`. It adds the current-thread accounting profile and `ts_fast=1`. Actual arguments were read back from XNUP and checked at 948 bytes against the 954-byte loader budget. USB verified 65,536 bytes each way. The local record is `ios26-work/ace6-23g90-resident/interactive-08-device-test`.
+
+#### Captured performance
+
+The 194 console snapshots cover host runtime through 119.2 seconds, with 33 capture discontinuities. They contain 7,453 swap events and 726 hardware-mixed draws, of which 721 have observed CTL retirement. The mixed frames all span 715 rows. Staging draw median was 0.876 ms, p95 1.886 ms and maximum 4.964 ms. The previous 07 software path for 715 rows measured 2.520 ms median and 3.822 ms p95. Workloads differ across boots. The remaining two software blends in 08 used other geometry. There were zero recorded flip timeouts and refresh failures.
+
+The S3910 selected a zero additional half-period. Nineteen sparse samples reached 2,432 valid reports with zero rejects. Successful read-and-decode mean was 1.708 ms and maximum 4.706 ms. Under the same single-contact interval rule used for 05/06/07, 1,258 intervals had median 8.014 ms and p95 8.566 ms. The initial input backlog remains visible. In the 20–30 second kernel-time window, 125 delivered movement events had before-read median 8,091.673 ms. Later ten-second windows had before-read p95 values of 0.029–0.207 ms. Retain the startup samples when investigating input service readiness.
+
+All 111 little-cluster and 107 big-cluster frequency reads matched, with four big-cluster CL5 skips. Peak cluster temperatures were 70.6/69.5 °C. Thermal limits remained active. Six matched touch-triggered upward GPU requests started after median 0.109 ms and p95 0.165 ms. All 22 contended admissions succeeded. The captured segments contain zero GPU faults, fence failures, assertions, application crash records and panic markers.
+
+#### Producer scheduling evidence
+
+With `touch_lat=1` in the full-performance build, SwapBegin records cumulative current-thread user time, system time and runnable time, plus its latest runnable and dispatch timestamps, CPU and priorities. The snapshot holds interrupts off only for the accounting reads. Formatting and logging occur after restoring the prior interrupt state. The active runnable timer is included in its cumulative value. These counters cover the interval between successive calls on the same thread. They do not identify every intervening wait channel.
+
+`scheduler-samples.csv` retains 7,451 records on two issuing threads and 7,410 valid same-segment intervals. Differences require monotonic counters and running ≤ runnable ≤ wall time. All raw samples remain available when an interval fails that check. `motion-scheduler.csv` joins the 22 pre-Begin-dominated long frames to their issuing-thread samples. In that subset, accumulated runnable waiting was at most 44 µs, current-thread execution at most 65 µs and blocked time ranged through 91.452 ms. For swap 3117, 68.449 ms preceded SwapBegin while the issuing thread accumulated 4 µs of runnable waiting between its calls. The next investigation should follow the upstream producer's wait and wake chain. The data does not identify that wait's source.
+
+#### Capture and exit limits
+
+Android slot A was confirmed booted at host runtime 178.422 seconds. The runner exited with an error after failing to recover an exit log. The payload had `loader_return_after=0`, but the host parser recognized only positive timer values and scheduled reads through its 120-second fallback. Consequently the late part of the run and the actual return event were outside the captured window. The host now treats a disabled timer as a request to sample through the configured host deadline. Accounting profiles use quarter-second sampling after startup. All 12 simulated return tests pass, including disabled-timer, explicit deadline and normal-timer cases. This host correction has no additional device run in this round.
+
+The user confirmed that the return was initiated by the five-finger gesture and that the tested scenes appeared normal on the panel. The inherited payload had reserved-RAM exit logging and framebuffer image capture disabled. Android pstore was empty after return. Final synchronization and controller handback remain outside the captured window. Keep this round's log validation partial and retain `hardware_tested=false` for complete-exit acceptance. No Git submission or push is part of this test record.
+
+The scheduler snapshot passed Clang and GCC ASan/UBSan tests for active timer accounting and interrupt restoration. All 39 performance parser tests passed, alongside the previously listed driver regressions. The new data files include `scheduler-samples.csv`, `motion-scheduler.csv` and `touch-spi.csv` among 17 CSV files. Raw logs and device data remain local.
+
+### Follow-up using interactive-08 logs
+
+The user's panel observation and five-finger return confirmation are recorded above. The following changes have host validation and no further device run.
+
+#### Input queue draining
+
+The Ace 6 input bridge read one 24-byte record per system call and dispatched each queued position through IOHID. The common HakiOS reader already reads batches of 64 records and coalesces a finger's moves up to its next contact boundary in the batch. Replaying old positions adds work after a dispatch stall while newer positions continue to arrive. The Ace 6 bridge now uses that implementation's batching and coalescing rules. Down, up and button transitions retain their ordering, and forwarded events retain their source timestamps. Single-record steady-state reads keep every event.
+
+The input thread lives in the userland component's `userland/src/ace6/InputThread.inc`, included by `inject26.c`. The source reference is `common/userland/userland/src/inject.c` as imported in kernel commit `8163af27896758ce66f1a58d8b0b5f4595235b3f`. Report transport, HID dispatch and contact locking keep their existing implementations.
+
+Clang++ and G++ passed `hackios-xnu-userland/tools/test-input.py` under ASan and UBSan using the production input thread and mocked service IO. Coverage includes all ten contacts, interleaved movement, release and re-contact within a batch, button transitions, wake consumption, interrupted reads, partial records, EOF and reopen. A simulated 256-record backlog requires four reads and six HID dispatches. The previous reader required 256 reads and dispatched every sample in that sequence. This count measures the synthetic case's work, without predicting wall-clock latency on the device.
+
+The normal and profiling iOS 26.5 arm64e input libraries compiled and linked. The startup delay before the first read remains unresolved. Interactive-08's first captured down was posted at 19.347483 seconds and read at 28.069475 seconds. Service creation precedes the read loop, and the existing trace lacks timestamps for its individual steps. The batch change addresses queue draining after reading resumes. The recorded service-readiness delay still needs its own cause established.
+
+#### Correlating the preceding frame
+
+`performance.py` now generates `motion-scheduler.csv` and `mixed_motion.producer_scheduling` directly. It pairs pre-Begin-dominated movement intervals with consecutive samples on the same issuing thread, then finds that thread's preceding swap's copy-end and observed-latch markers. Each pairing stays inside one continuous log segment. Missing, conflicting and out-of-interval completion markers leave the corresponding fields empty. Repeated samples at the start of overlapping segments retain previously observed valid accounting intervals.
+
+Replaying interactive-08 matched all 22 pre-Begin cases. The timings between preceding completion observations and the next Begin sample are as follows.
+
+| Measurement | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: |
+| Issuing-thread runnable wait | 0.013 ms | 0.041 ms | 0.044 ms |
+| Issuing-thread blocked time between Begin samples | 33.337 ms | 66.562 ms | 91.452 ms |
+| Previous copy end to next Begin sample | 30.633 ms | 54.045 ms | 77.550 ms |
+| Previous observed latch to next Begin sample | 26.126 ms | 49.506 ms | 68.453 ms |
+
+The previous observed latch precedes the next Begin sample by 10.628–68.453 ms in these cases. Copy-end and latch timestamps identify display progress. The issuing-thread accounting still does not identify the upstream producer's blocking primitive or its wake source. This attribution remains open.
+
+All 41 performance parser tests passed. The added cases cover same-thread predecessor selection, another issuing thread, capture discontinuities, repeated snapshots, missing markers, conflicting markers and future completion times. Existing captures 05 through 08 replayed successfully. System 03 remains the deployed system volume. The input change awaits device validation before a Git commit or push.
+
+### PLQ110 interactive-10 on 23G90 System 03
+
+The completed interactive capture used the interactive-08 kernel (SHA-256 prefix `4e88eb8f2a6ea236`), Boot and deployed System 03. The auxiliary image replaced only `lib/libhakios26.dylib` with the current input bridge. Readback compared every file, directory and POSIX mode against the baseline in a POSIX temporary directory. No System image was rebuilt. The local capture is `ios26-work/ace6-23g90-resident/interactive-10-device-test`.
+
+#### Packaging correction before this capture
+
+Interactive-09 failed before the desktop because its local repack removed `ufs=0` to fit another diagnostic argument. `Ace6Ufs.c` and `DirectRamLog.inc` explicitly require that argument. The missing UFS device prevented mounting the root and Data volumes. That attempt provides no input or rendering acceptance result.
+
+Interactive-10 restores both original legacy-disable arguments. Five kernel-only true booleans use the native parser's equivalent bare spelling to retain space for `ace6_ramlog=1`. The production ARM boot parser passed Clang and GCC ASan/UBSan checks for all five spellings and the explicit UFS-disable requirement. XNUP readback verified 952 argument bytes against the 954-byte payload budget. The runner now rejects missing, conflicting or duplicate UFS-root arguments before starting a boot. All 13 return tests passed.
+
+#### Capture and return
+
+The run verified 65,536 bytes in both USB directions. There are 512 console snapshots through host runtime 144.031 seconds, 11 capture discontinuities, 9,821 swap records through ID 9,994 and 19 CSV files. The capture includes input initialization phases, sparse input batches, scheduler accounting, CPU and GPU counters, frame stages and 27 unique timestamped backboardd thread samples.
+
+The live console records the five-finger hold return. Data synchronization took 27.374 ms with push and commit status 0. The final Data record reports flush 0 and UFS controller restoration. Android slot A was confirmed at host runtime 172.609 seconds, before the planned 360-second host request. The final live snapshot is preserved as `return-live.txt`.
+
+The runner returned code 1 because no complete RAM/UEFI exit packet was recovered. The reserved-RAM tag was present during startup, but no matching final packet was available from USB or Android pstore. Live Data synchronization and UFS restoration are confirmed. Complete USB teardown and both CPU restore records remain outside the recovered evidence. This is a runtime capture with partial exit coverage. Panel appearance has no independent observation in this record. Framebuffer image capture stayed disabled for the performance capture.
+
+#### Input and display
+
+| Measurement | Recorded result |
+| --- | --- |
+| S3910 valid reports / rejects | 2,688 / 0 |
+| Selected additional GPIO half-period | 0 microseconds |
+| Successful read and decode | 1.711 ms mean, 4.429 ms maximum |
+| Movement delivery, posted to sent | 1,590 matches, 0.190 ms p95, 11.007 ms maximum |
+| Input batch markers | 25 unique markers, largest observed batch 3, one coalesced move |
+| Input batch processing | 0.227 ms p95, 0.289 ms maximum |
+| DPU mixed draws / observed latches | 1,129 / 1,129 |
+| DPU mixed CPU staging | 0.663 ms median, 1.878 ms p95 |
+| Ordinary BGRA draw | 8,691 frames, 0.638 ms median, 1.657 ms p95 |
+| Flip timeouts / refresh failures | 0 / 0 |
+
+One additional software blend used another geometry. Captured segments contain zero input-reader recovery errors, GPU faults, fence failures, assertions, application crash records or panic markers. These observations cover this run's captured scenes. Workloads differ from earlier boots, so their drawing-time distributions are not a controlled comparison.
+
+The input thread started at kernel time 24.019842 seconds, opened the device 19 microseconds later and entered its read loop at 27.228188 seconds. The existing server-start delay occupied 3.002457 seconds. HID client creation took 1.575 ms, followed by 101.881 ms for the touch service and 101.600 ms for buttons. The timestamps establish the stages in this run. They do not establish whether a service can safely be created before the existing startup delay. This capture had no large observed input backlog to reproduce the previous eight-second startup queue.
+
+#### Evidence for the next performance changes
+
+All eight CPUs reached scheduling. Little-cluster frequency reads matched in 136 samples. Big-cluster reads matched in 129 samples with seven CL5 skips. There were zero failed or mismatched reads. Peak cluster temperatures were 70.2 and 72.9 degrees Celsius, and thermal limits remained active. All 56 contended GPU admissions succeeded.
+
+Movement intervals include 44 long frames with full stage attribution. Thirty were dominated by time before SwapBegin, twelve by copy-end to observed latch, one by Begin to submit and one by submit to ready. All thirty pre-Begin cases matched same-thread scheduler accounting. Runnable waiting p95 was 0.069 ms and maximum 0.190 ms, while blocked time p95 was 92.838 ms and maximum 133.192 ms.
+
+The sparse sample at kernel time 114.374 seconds identifies issuing threads `com.apple.coreanimation.display.primary` and `com.apple.coreanimation.frameinfo.primary` in `mach_msg2_trap` through the CoreFoundation run loop and QuartzCore. This identifies their wait state at one instant. It does not identify the message or wake source responsible for each long frame. Some higher frame image offsets retain pointer-authentication bits and require mapping validation before symbolization.
+
+`performance.json`, `motion-scheduler.csv`, `scheduler-samples.csv`, `input-service-phases.csv`, `input-batches.csv`, `frame-timing.csv` and the local `sparse-thread-stacks.json` retain the measurements for follow-up. `capture-validation.json` records the return evidence and incomplete-exit limits. The parser regression suite passed all 42 tests. Clang and GCC ASan/UBSan input tests and three arm64e input-library build configurations passed before deployment. No Git commit or push is part of this capture.
+
+### Display worker batching after interactive-10
+
+This stage uses the existing captures and host tests. No additional device boot was performed. System 03 remains the deployed system volume. The changes remain in the working trees pending a combined device validation.
+
+#### Fixed-share imbalance
+
+The presenter and helper previously retained fixed, equal portions until the whole job completed. Their measured durations differed substantially more when the sampled completion CPU IDs belonged to different clusters. The CPU fields describe where each worker finished. They do not record every migration during its work.
+
+| Draw mode and sampled CPU pair | Frames | Median difference | p95 difference | Maximum difference | At least 30 percent imbalance |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| helper, same cluster | 5,991 | 0.007 ms | 0.053 ms | 0.609 ms | 0 |
+| helper, different cluster | 2,700 | 0.054 ms | 0.440 ms | 2.126 ms | 174 |
+| blend_dpu, same cluster | 860 | 0.007 ms | 0.036 ms | 0.500 ms | 0 |
+| blend_dpu, different cluster | 269 | 0.035 ms | 0.490 ms | 2.581 ms | 7 |
+
+Imbalance is the absolute duration difference divided by the longer duration. Logs are deduplicated by swap and source interval. These distributions describe the captured workload. They provide no device measurement for the new scheduler.
+
+MiniFramebufferRows.inc now divides eligible whole-dirty jobs into pieces of at most 64 destination rows. Existing workers claim the next piece with a relaxed atomic counter. The counter allocates disjoint output ranges. Source ownership and the helper lock continue to protect publication, joining and the job lifetime. Each worker records its completed-piece count once after drawing.
+
+The same dispatcher covers native BGRA, transformed BGRA, l10r conversion, DPU scaling copies, software YUV composition and the BGRA/Y/UV staging for DPU mixing. Each video plane retains its own partition calculation and source-based odd-height padding. Hash jobs, sparse dirty-row work and the island timing path retain their existing division. The presenter publishes the completed planes after all helpers finish.
+
+The source timeline appends the first two workers' completed-piece counts and the total pieces. The display-workers.csv file and profile_counters.display_workers retain durations, sampled CPUs and counts. Older captures keep their missing counts empty. More than two workers can contribute to the total, so the first two counts can sum to less than it. This supports a future combined test of actual redistribution and copying costs.
+
+#### Source review of other recorded waits
+
+The CPU governor retains pending boost requests across SCMI work and checks them after registering its wait. The separate GPU tick registers its wait before checking its pending-touch and stop flags. GPU FIFO admission keeps one EOP waiter per context, releases the driver lock while waiting and passes admission to the successor. These reviewed mechanisms remain in place.
+
+With two scanout slots, flip_target must observe the preceding CTL flush before its old scanout memory becomes writable. The mix profile uses both VIG and DMA staging resources. Its observed-latch timestamp can be sampled only after the following frame becomes ready. Ten of the twelve copy-to-observed-latch-dominated movement intervals have a following-ready match, followed by the observation within 2–3 microseconds. That timing leaves the physical latch time uncertain. It cannot establish an equivalent hardware stall.
+
+The thirty pre-Begin-dominated movement intervals still require the producer's message and wake source to be identified. The existing three-second input-server startup delay also remains under investigation. Neither finding is marked resolved by the worker change.
+
+#### Stack sampling corrections
+
+The userland sampler used a fixed 39-bit mask before formatting code addresses. The 38-bit Ace 6 process address space exposed a remaining high bit in recorded frame offsets such as the 0x4000000000 displacement. Code-address normalization now uses the SDK's ptrauth_strip debugging API before dladdr lookup and offset calculation. The repeated-sampling filter also named the previous libhakios-air library while the loaded AIR image is libannibaleair.dylib. It now matches the deployed library name.
+
+These changes correct diagnostic addresses and repeated-sample selection. Existing captures remain raw evidence. Their affected offsets still require executable mapping validation before symbolization.
+
+#### Host validation
+
+- The test-rows.py regression executes the production dispatcher, helper loop and join with real host threads. Clang++ and G++ pass 504 cases under ASan/UBSan, covering 1–8 workers, nonzero origins, short and odd spans, all drawing dispatches, static fallbacks, hash-phase separation and repeated job reuse. Separate gated cases delay the presenter or helper and verify redistribution plus source retention through joining.
+- The DPU regression passes both compilers under ASan/UBSan. Native and padded copies, transformed BGRA/l10r, filtered and nearest sampling, cropped scaling copies and three-plane staging include 44-piece cases, reverse completion and concurrent execution. Existing ownership, single-publication, timeout, power and handback checks pass.
+- Software video comparison and input delivery regressions pass both compilers under ASan/UBSan. CPUCP, TSENS, placement, GPU speed/ACK and submit admission, touch and scheduler regressions, VSync and thirteen resident-return tests pass.
+- All 43 performance parser tests pass. Captures 05, 06, 07, 08 and 10 replay successfully and generate worker CSVs.
+- The userland test-sample.py regression passes Clang++ and G++ with a modeled debug-pointer API. Native SDK builds check compilation of the actual arm64e intrinsic. Normal, timeline and screenshot library configurations compile and link for iOS 26.5 arm64e.
+- The current kernel compiles and links all 81 units into the local out/interactive-11 build. No System image was rebuilt. Device performance, visual correctness and complete exit coverage remain pending for this stage.
+
+### Software video alignment and input delivery analysis
+
+This stage continues the offline work after interactive-10. The current software composition changes have host validation and a complete kernel build. Device performance and visual acceptance remain pending.
+
+#### Software composition work
+
+The four-pixel YUV path previously required the first clipped destination pixel to be 16-byte aligned. Otherwise it converted the entire row with scalar operations. MiniFramebufferYuv.inc now converts up to three leading pixels individually, then uses naturally aligned four-pixel stores and a scalar tail. This preserves vector processing across clipped left edges and differing row-pitch alignments.
+
+For each four-pixel group, the compositor checks the UI source alpha before reading the underlying video. When all four UI pixels are opaque, it copies those pixels directly. Covered video samples have no contribution to premultiplied source-over. This removes their luma and chroma reads, color conversion and blending. Mixed-opacity groups retain the existing conversion and blending arithmetic. Stores remain aligned and use only source memory for blending.
+
+The regression compares output pixels and guards against the scalar calculation across 2,688 cases per compiler. Coverage includes four destination base offsets, all four row-pitch alignments, clipped starts, source cropping and scaling, opacity patterns, incomplete chroma, absent column maps and 1/3/44 shares. A PROT_NONE mapping for both video planes confirms that a fully opaque overlay performs no underlying video reads through the leading, vector and trailing paths. Frame-rate and latency gains require the combined device test.
+
+#### Input delivery within producer waits
+
+The parser now pairs valid type-2 delivery timestamps with pre-Begin movement intervals inside each continuous capture segment. Each window begins at the same issuing thread's previous observed latch and ends at the current Begin sample. Duplicate delivery timestamps count once. Missing latch evidence leaves the fields empty. An observed window with no recorded delivery has count zero.
+
+| Existing capture | Matched pre-Begin frames | Frames with observed delivery in the window | Last observed delivery to Begin median | p95 | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| interactive-08 | 22 | 20 | 3.346 ms | 6.218 ms | 6.218 ms |
+| interactive-10 | 30 | 28 | 2.968 ms | 7.295 ms | 7.401 ms |
+
+In interactive-10, the first observed delivery to Begin has a median of 19.053 ms, p95 of 41.339 ms and maximum of 50.796 ms. The issuing thread's runnable wait still has p95 of 0.069 ms and maximum of 0.190 ms. The long blocked interval and the shorter interval after the last observed delivery refer to different events. Delivery completion records return from HID dispatch. CoreAnimation event consumption, the blocking message and the wake source remain unresolved. A movement near the end of a long latch interval cannot establish that the full interval required continuous rendering.
+
+Across the interactive-10 framebuffer reports, queue-full waits range from zero to 304 per five-second window, with zero lost swaps and no fb_beat waits. The counter records how often SwapEnd encountered a full queue, not the time spent there, so these results establish frequent producer backpressure in several workloads but do not yet attribute the 30–50 ms gaps to it. The full-performance diagnostic now records per-thread sleep intervals at the framebuffer checkpoints and wait durations for queue admission, plus the block hint, wake result, waking thread and received Mach message ID. profile-counters.py emits producer-blocks.csv and framebuffer-queue-waits.csv, grouping thread sleeps by wait hint/message ID and preserving each queue wait's duration by swap. The interactive-10 capture predates these per-wait records, so the relative contribution of queue waits and other blocking sources remains unmeasured.
+
+motion-scheduler.csv retains the observed count, first and last delivery timestamps and both delivery-to-Begin intervals. The new summary fields are after_first_observed_move_delivery, after_last_observed_move_delivery and frames_with_observed_move_delivery_after_latch. Captures 05, 06 and 07 have no eligible producer pairings for this report. Captures 08 and 10 produce the results above.
+
+#### Verification and pending acceptance
+
+Clang++ and G++ pass the video, DPU and production worker regressions under ASan/UBSan. Each compiler passes 2,688 new video cases and 504 dispatcher cases, including the gated redistribution and join checks. All 45 performance parser tests and 13 resident-return tests pass. The delivery and producer-blocking regressions cover duplicate events, interval boundaries, invalid timestamps, missing latches, capture discontinuities and message attribution. Captures 05, 06, 07, 08 and 10 replay successfully.
+
+The kernel compiles and links all 81 units into out/interactive-11. The local host-validation.json retains the current source and kernel hashes, coverage and unresolved items. Combined device validation still needs to check worker redistribution, software video pixels, DPU composition and exit coverage. System 03 remains in use. These changes remain uncommitted pending that validation.
+
+### SwapEnd backpressure on PLQ110, 23G90 System 03
+
+The interactive-12 replay shows 93 queue-full waits with no timeout. The project percentile function gives 1.232 ms at p50, 20.547 ms at p95 and 34.597 ms maximum. Nine intervals overlap the longest sleep of the thread that entered the corresponding SwapEnd. Eight exceed 18 ms, all between swaps 144 and 154. The ninth is swap 677. Match the previous submit checkpoint to its own swap in the same continuous USB segment. A concurrent SwapBegin sleep on another thread has a different wake chain.
+
+The eight long waits total 191.454 ms. Of that, 182.493 ms (95.3%) elapsed before the preceding frame's ready marker. For swap 144, admission waited 34.126 ms, including 32.405 ms before swap 143 became ready. Swap 143 took 1.630 ms to copy. Readiness includes fence observation and presenter scheduling. The trace leaves the other producer sleeps and the cause of long GPU completion times open.
+
+#### Source lifetime and queue admission
+
+Interactive-13 uses the K90 BoardGPU and MiniIOMobileFramebuffer two-slot queue and MSM access flags as references. The Ace 6 presenter reserves every resolved pixel backing at enqueue, including child aliases and retained layers. The presenter samples the display fence under the submission lock. It releases the backing after the last source read, before CTL retirement when the DPU owns a separate staging copy. An idle filtered redraw takes a fresh reservation and verifies the fence again. A failed GPU wait counts a lost swap and preserves the last completed picture.
+
+Conflicting submissions sleep on the backing with the GPU lock released. The queue head keeps its context position through depth and display waits. Timeout rejects publication. Buffer retirement and CPU access still track readers. The current Freedreno softpin path initializes relocation flags with both READ and WRITE, so conservative writer waits can still occur. Measure these together with SwapEnd rather than inferring a frame-rate gain from queue occupancy.
+
+#### Host validation and device acceptance
+
+The validation figures immediately below are the interactive-13 baseline, before the SwapEnd producer-blocking change. The later section records the replacement queue semantics and the current host regressions.
+
+The interactive-13 kernel built with --full-performance and the PLQ110 Wi-Fi object used for interactive-11 (81/81 units). The interactive-12 kernel lacked the Ace 6 WLAN driver despite the Wi-Fi boot argument. Its auxiliary image includes the firmware. XNUP readback verified the new kernel and identical auxiliary, identity, resident size and 952-byte command line. The selected profile uses fb_flip=4, fb_beat=0, fb_hz=120 and touch_lat=1. The kernel supplies fb_queue=2 by default.
+
+G++ and Clang++ ASan/UBSan tests cover actual SwapEnd admission with a paused presenter at depths one and two, full-queue timeout, ring reuse, shared backings, an EOP race, writer timeout and context ordering. Both compilers pass the DPU, layer, worker and video tests. All 47 performance tests and 13 resident-return tests pass.
+
+Device validation remains pending. Compare frame-timing.csv queue_wait_us and queued_us, producer-blocks.csv queue_overlap_us, gpu-display-reuse.csv and GPU admission waits with observed latch intervals. Check rapid home-screen reversals, app transitions, Safari controls, video exit, mixed DPU layers and visual stability in the same run. Retain the five-finger return and check Data sync and USB teardown.
+
+### SwapEnd producer blocking fix
+
+The interactive-12 source and replay now identify the framebuffer's full-queue sleep as a direct producer-blocking point. present() previously slept on fSwapsWaiting whenever the ring was full. The eight queue waits longer than 18 ms total 191.454 ms, and 182.493 ms of them ended before the preceding frame's ready marker. show() sets ready only after the display thread has observed each source GPU fence. This establishes the dependency between a saturated ring and the producer's wait. The trace does not isolate whether the long time before readiness came from GPU completion or presenter scheduling, and this change does not shorten either operation.
+
+SwapEnd no longer sleeps for ring space. When both ring slots are occupied, it replaces the newest frame that the presenter has not started, retaining the in-progress frame and preserving its surface read reservations until copying completes. With fb_queue=1, an additional single-entry mailbox retains only the latest frame until the ring head completes. Replaced frames release their display reservations and surface references after dropping the queue lock. This keeps queue depth unchanged at the default of two and prevents stale queued frames from holding the producer behind the presenter. GPU fence checks, failure handling, and display-copy ordering remain on their existing paths.
+
+Host regressions cover queue depths one and two, the presenter-owned head, replacement of an unstarted frame, mailbox promotion, retained layers, surface references and display-read counts. The GPU submit tests exercise reader reservation and fence publication. Subsequent PLQ110 boots exercised depth two. Depth one remains host-tested.
+
+### Interactive-14 and interactive-15 device evidence
+
+PLQ110, 23G90 System 03. Both RAM boots passed the 64 KiB USB round trip in each direction. The collector saved 599 and 351 snapshots, with 14 and 10 gaps. The runtime tails include exit activity. Both runs returned to Android A before the host recovered the final RAM boot log. Neither capture contains a kernel panic or GPU fault.
+
+The kernel defaults to `fb_queue=2`. All 9,160 and 4,248 valid queue samples used depth two. The elapsed time from SwapEnd entry to the enqueue timestamp was 5 µs median and 14 µs p95 in both runs. The nonblocking path stores zero in the legacy wait field. Use the measured timestamps and driver window counters for admission analysis. The 26 and 12 complete windows reported zero full arrivals, replacements and losses.
+
+The backboardd thread calling SwapEnd also waited for display reads before GPU writes. Across 668 and 624 waits, median duration was 5.529 and 5.216 ms, p95 11.117 and 11.722 ms. In 192 and 166 slow producer intervals the longest sleep fell entirely inside one reuse wait on the same thread and within one uninterrupted capture segment. Those sleeps totaled 1.714 and 1.542 s. Interactive-15 includes surface IDs. All 624 waits matched one source read by ID and time. The wait ended a median 16 µs after the read. In 274 cases the writer waited across part of the interval from readiness to the preceding CTL observation before drawing. This overlap totaled 850,536 µs in the baseline.
+
+The GPU component of recorded display fence waits had medians of 3.603 and 3.934 ms and p95 of 10.893 and 12.344 ms at the 1 ms logging threshold. Only interactive-15 separated relocking from pause time. Its 405 detailed samples had a median 11.260 ms in the pause path including wakeup delay and 0.058 ms reacquiring the lock. The timestamps leave the actual hardware completion time uncertain. Both runs used single-layer helper drawing throughout the classified frames. Both Wi-Fi scans missed the requested network in three attempts. The linker had used an older external ath12k build.
+
+### PLQ110 interactive-17 on 23G90 System 03
+
+With `fb_flip=4`, two RGB slots required the presenter to retire the pending CTL update before reading the next GPU surface. The GPU writer retained its dependency on that source throughout the wait. Full-frame single-layer RGB can now draw into the idle pair of 7 MiB NV12 regions while the previous flip is pending. The presenter releases the source after its last read and retires the old CTL update before programming the next one. A raw source recording retains its read until recording finishes. Only one CTL update is outstanding.
+
+The extended B mapping requires verified splash pages and pipe ownership. If unavailable the presenter retains two RGB slots and the independent video pair. A transition from displayed C to video first retires the pending update, then exchanges B and C address and history entries. Live video and the previous scanout keep their slots until retirement. Slot A retains the boot address. Fence checks, cache visibility and timeout errors remain mandatory. Display fence logging retains failures and samples of at least 8 ms. The historical detail parser supports the earlier traces.
+
+Built all 81 units with `build-kernel.py out/interactive-17 --full-performance --wifi-source .`. The ath12k object came from `tools/mk-ath12k-ace6.sh` using the Wi-Fi tree at ace6-port f4f2bd7a. The resident XNUP reused Boot, auxiliary, identity, cmdline and rdres. SHA-256 `84f63410b9eae5789e992a484c184f0409eded9bd53ae1e220c8773075c2228c`. GCC and Clang passed DPU and GPU submission ASan/UBSan tests, including startup mapping, unavailable pages, slot rotation, transitions, timeout and handback. Host row, scale, CPU, GPU speed, scheduler, VSync, 13 resident-return and 53 performance tests passed.
+
+One manual RAM boot produced 436 snapshots with 10 gaps and 8,630 frame records. The host verified the XNUP readback and 65,536 bytes in each direction over XNU USB. All 8,620 valid admission records reported depth two. Entry to queue p95 was 12 µs. In 22 driver windows, six full arrivals replaced six pending frames. The driver counted zero display failures and the trace shows zero CTL timeouts or refresh recovery failures.
+
+For each pair, require a frame, its source timestamps and the preceding CTL observation in one continuous USB segment. The last column counts observations at least 200 µs after readiness and at or before the beginning of the read. The CTL timestamp measures when software checked the register. The three interactive workloads differ.
+
+| Run and source | Paired frames | Ready to read p95 | Prior CTL observed before read ≥200 µs after ready |
+| --- | ---: | ---: | ---: |
+| 14 RGB helper | 9,163 | 7.109 ms | 3,032 |
+| 15 RGB helper | 4,248 | 7.237 ms | 1,340 |
+| 17 RGB helper | 7,613 | 0.007 ms | 2 |
+| 17 NV12 + BGRA | 1,003 | 7.104 ms | 412 |
+
+The panel reported three slots, two mixers and 2,528 preparations during a pending update. The two remaining RGB cases were swaps 4067 and 4068 leaving video. The trace records 1,006 `blend_dpu` frames with 1,002 observed latches. Readbacks show fetch and active masks 0x30003 in mixed mode and 0x30000 in RGB mode. Four mixed frames lack a latch record. Panel appearance and frame continuity still need user assessment.
+
+All 146 surface reuse waits completed. Their median was 6.952 ms and p95 13.188 ms. Of 138 uniquely matched single-layer reads, zero overlapped the preceding CTL observation window as defined above. In 120 matches the writer also waited during a recorded slow GPU fence, totaling 847,871 µs of overlap. Shorter fences are below the current capture threshold. The 56 longest producer sleeps inside reuse waits totaled 547,790 µs. These signals identify remaining delays without isolating GPU execution from notification latency.
+
+The movement report has 27 single-contact intervals of at least three panel ticks and seven multi-contact intervals near the five-finger exit. Of the 27, 18 had their longest phase before SwapBegin, four from copy to latch observation, three from Begin to submission and two from submission to readiness. In 17 of the 18 pre-Begin cases, thread 529 slept once and thread 528, the SwapEnd caller, woke it 22–68 µs before Begin. The remaining sample spans several wakeups. The next investigation should correlate the submitter's activity with the wakeup and distinguish it from surface reuse. The wait hint is zero. A specific userspace wait primitive remains unidentified.
+
+Wi-Fi initially missed the network, then joined and remained associated until shutdown. At 86 seconds associated, the driver reported 13,578 frames sent, zero send failures and 23,542 received for the station. Internet throughput was outside this run's measurements. The trace contains three analyticsd signal 11 reports and no SpringBoard or backboardd crash, kernel panic marker or GPU fault. Their relation to the changes is unknown.
+
+The five-finger return marker, both CPU frequency restores, WLAN shutdown, Data flush and UFS restoration were captured. All 216,726 asynchronous UFS requests completed with zero failures. The speaker exit line reports phase 15, code 15 and safe=0. ADSP PAS shutdown remains unresolved. USB disconnected during the final upload. The runner returned an error after confirming Android A. The final loader handshake and complete hardware teardown remain unverified.
+
+### PLQ110 interactive-18
+
+The `interactive-18` snapshot covers the eighteenth performance round and includes accumulated changes since the last stable release. Earlier device results apply to the individual builds identified above. The complete combination awaits device verification.
+
+#### Workload evidence and scope
+
+The archived `frame-timing.csv` samples for 08, 10, 14, 15 and 17 contain 6,723, 8,691, 9,166, 4,253 and 7,621 full-height single-layer helper frames respectively. In 17 the other populated masks are 1,006 hardware video pairs and two software pairs. These captures provide no evidence of a separate RGB foreground from desktop paging. A flattened 1272 × 2800 BGRA frame has 14,246,400 visible bytes. One full write per helper frame in 17 would total 101.1 GiB, a geometry estimate excluding padding, reads and bus transactions.
+
+In the three-slot `--dpu mix` layout, B and C now use 5,120 bytes per row after geometry and memory ownership checks. A retains the loader's 5,088-byte pitch. When a native 5,120-byte source matches B or C, 44 worker pieces require 44 contiguous copies instead of 2,800 row copies. This trades 88,192 bytes of intervening padding for fewer calls per frame. The final pixel bounds every piece. The same helper handles the full-panel video UI and eligible RGB background pieces. Measure draw time, bandwidth, power and frame intervals on the panel before judging this tradeoff.
+
+#### RGB layer planning
+
+With an unscaled full-panel background and two to four independent BGRA or l10r layers, the presenter prepares a BGRA base for VIG0/1 and a premultiplied foreground for DMA0/1. LM0/1 combine the two. Horizontal extents are bounded independently at the split. The CPU converts l10r and samples scaled foregrounds. A 7 MiB inactive auxiliary plane fits 1,442 full-width rows. The CPU merges overflow and intermediate layers in 64-pixel tiles from cacheable sources. The other half stays available to the active scanout until CTL retirement. Video and RGB switch scaler, CSC, pitch and addresses together. When falling back to software, reject rectangles wholly above or left of the panel before comparing their endpoints with unsigned dimensions. The prior conversion extended negative endpoints across the panel.
+
+The merged layer mask includes retained surfaces. A retained reference alone provides no content version, so partial submissions still stage both planes and respect the GPU completion and display reader protocol. The 412 mixed-frame CTL observations and GPU wait overlaps recorded in 17 remain separate investigation targets.
+
+#### Offline verification for 23G90
+
+From the kernel root, run `python3 devices/ace6/gpu/direct-metal/build-kernel.py out/interactive-18 --full-performance --wifi-source .` in WSL. The build compiled 81/81 units and linked the kernel with the local PLQ110 ath12k object. GCC and Clang ran `test-dpu.py` with ASan and UBSan. The fake register bank and full-frame software reference cover sparse layer masks, clipping, scaling, alpha, two pitches, NV12 transitions, timeout retry, RGB565 capture, recording and loader handback. Both compilers passed 576 worker cases in `test-rows.py`. The video compositor passed 2,688 cases and the off-panel regression. The scaling suite passed 11,616 cases. Layer retention, CPU, GPU submission and speed, VSync, scheduler, touch and 54 performance parser tests passed on the host.
+
+With source timing enabled, `profile_counters.display_staging.by_mode` and `display-staging.csv` aggregate complete reported window records. `partial_frames` counts submissions retaining a layer and `matched_pitch_frames` compares the primary source and destination pitches. `staged_bytes` counts logical writes to the primary and auxiliary planes including transparent margins and replicated chroma or luma rows, excluding row padding. Pixel counts cover visible layer rectangles, including transparent pixels. CPU pixels count each software blend layer separately. Missing windows, unclassified paths and the unfinished final window are outside the totals. Device validation is pending for RGB routing, seams, transitions, power, throughput and producer latency.

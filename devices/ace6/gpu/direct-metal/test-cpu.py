@@ -15,6 +15,12 @@ def fixture():
              if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)}
     head = parts['head'].replace('cpus[2]', 'cpus[8]').replace('idle_ns[2]', 'idle_ns[8]')
     head = head.replace('i < 2; i++)\n        idle_ns', 'i < 8; i++)\n        idle_ns')
+    # An already signalled wait resumes before even a short work interval expires.
+    head = head.replace('static void thread_wakeup', 'static unsigned at_wait;\nstatic void thread_wakeup')
+    head = head.replace('assert(interval * scale', 'at_wait = wakeups; assert(interval * scale')
+    head = head.replace('now_ns += 50000000ULL;', '''uint64_t elapsed = wakeups == at_wait ? 50000000ULL : 180000ULL;
+    now_ns += elapsed;''')
+    head = head.replace('idle_ns[i] += 50000000ULL', 'idle_ns[i] += elapsed')
     head = head.replace('if (!strcmp(name, "cpufreq")', '''if (!strcmp(name, "ace6_sched")) {
         *(uint32_t *)value = placement_arg; return true;
     }
@@ -50,9 +56,25 @@ SHIMS = r'''
 #define __unused __attribute__((unused))
 #define __printflike(a,b)
 #define current_thread() NULL
+#define os_atomic_and_orig(p,v,order) __atomic_fetch_and(p,v,__ATOMIC_ACQ_REL)
+#define os_atomic_and(p,v,order) __atomic_and_fetch(p,v,__ATOMIC_RELEASE)
+#define os_atomic_or(p,v,order) __atomic_or_fetch(p,v,__ATOMIC_RELEASE)
+static unsigned kicks;
+static unsigned gpu_wakes;
+void direct_gpu_touch(void) { gpu_wakes++; }
+static int cpu_immediate_xcall(int cpu, void (*fn)(void *), void *arg) {
+    assert(cpu == 7);
+    kicks++;
+    fn(arg);
+    return KERN_SUCCESS;
+}
 kern_return_t thread_terminate(thread_t t) { return 0; }
 void annibale_cpufreq_init(void);
 #define PROCESSOR_NULL NULL
+#define MAX_CPUS 8
+#define PROCESSOR_IDLE 4
+typedef struct processor { unsigned state; } *processor_t;
+static processor_t processor_array[8];
 #define BASEPRI_RTQUEUES 97
 #define BASEPRI_FOREGROUND 47
 #define BASEPRI_DEFAULT 31
@@ -67,6 +89,11 @@ typedef struct pset *processor_set_t;
 CHECKS = r'''
 static void prepare(unsigned mode_arg) {
     reset(mode_arg);
+    static struct processor cores[8];
+    for (unsigned i = 0; i < 8; i++) {
+        cores[i].state = PROCESSOR_IDLE;
+        processor_array[i] = &cores[i];
+    }
     topology = (ml_topology_info_t){8, {{0}, {256}, {512}, {768}, {1024}, {1280}, {65536}, {65792}}};
     cap_given = cap_mhz = ace6_cluster_preference = 0;
     cpu_stop_requested = cpu_worker_active = cpu_restore_failed = false;
@@ -74,7 +101,9 @@ static void prepare(unsigned mode_arg) {
     busy_reads = pending_busy = cpu_restore_retry = 0;
     perfcontrol_registered = NULL;
     offline = -1;
-    wi_boost_until = wi_overrun_until = ui_quantum_expiries = 0;
+    boost_pending = false;
+    wi_boost_until = wi_overrun_until = wi_last_wake = ui_quantum_expiries = 0;
+    memset(wi_frame_at, 0, sizeof(wi_frame_at));
     placement_arg = 1;
     performance_arg = 0;
 }
@@ -115,13 +144,127 @@ static void check_idle_maps(void) {
     ace6_cluster_preference = 0xc0;
 }
 
+static unsigned thermal_sample(unsigned domain, unsigned ms, int temp) {
+    return perf_want(domain, 1000, now_ns + ms * NSEC_PER_MSEC, temp != NO_READING, temp, 6);
+}
+
+static void check_wake_intervals(void) {
+    prepare(1);
+    direct_cpu_init();
+    assert(thermal_sample(0, 0, 700) == 8);
+    for (unsigned ms = 1; ms < 50; ms++) {
+        assert(thermal_sample(0, ms, ms == 2 ? 660 : 710) == 8);
+    }
+    assert(thermal_sample(1, 49, 700) == 8);
+    assert(thermal_sample(0, 50, 710) == 7);
+    assert(thermal_sample(1, 50, 710) == 8);
+    assert(thermal_sample(0, 51, 750) == 0);
+    assert(thermal_sample(1, 51, NO_READING) == 0);
+    for (unsigned ms = 52; ms < 252; ms++) {
+        assert(thermal_sample(0, ms, 640) == 0);
+    }
+    assert(thermal_sample(0, 252, 640) == 1);
+    assert(thermal_sample(0, 451, 650) == 1);
+    assert(thermal_sample(0, 452, 640) == 1);
+    assert(thermal_sample(0, 651, 640) == 1);
+    assert(thermal_sample(0, 652, 640) == 2);
+    assert(thermal_sample(0, 653, 700) == 1);
+    batt_temp_c = 45;
+    assert(thermal_sample(0, 654, 710) == 0 && perf_domain[0].limit == 1);
+}
+
+static void check_wake_before_wait(void) {
+    prepare(1);
+    direct_cpu_init();
+    busy_now = 0;
+    run(12);
+    assert(!level_key[1]);
+    /* Fake wakeups are counted, even when the thread has no wait yet.
+     * The governor must signal once more after registering its wait. */
+    gpu_wakes = 0;
+    annibale_cpufreq_touch();
+    unsigned before = wakeups;
+    annibale_cpufreq_touch();
+    assert(wakeups == before && gpu_wakes == 1);
+    run(1);
+    assert(wakeups == before + 1 && level_key[1] == 6);
+    run(12);
+    assert(wakeups == before + 1 && !level_key[1]);
+    annibale_perfctl_work_interval(8, WORK_INTERVAL_TYPE_COREAUDIO, 1, 10, 11);
+    before = wakeups;
+    run(1);
+    assert(wakeups == before + 1 && now_ns < wi_overrun_until);
+    assert(level_key[0] == 9 && level_key[1] == 9);
+    run(1);
+    assert(wakeups == before + 1 && now_ns > wi_overrun_until);
+}
+
+static void check_frame_escalation(void) {
+    prepare(1);
+    direct_cpu_init();
+    busy_now = 0;
+    run(12);
+    const unsigned render = WORK_INTERVAL_TYPE_CA_RENDER_SERVER;
+    annibale_perfctl_work_interval(6, render, now_ns, 0, now_ns + 8333333);
+    now_ns += 8333333;
+    uint64_t start = now_ns;
+    annibale_perfctl_work_interval(6, render, start, 0, start + 8333333);
+    run(1);
+    assert(level_key[1] == 6);
+    /* A 120 Hz frame can consume 75% of its budget before the 8 ms
+     * wake debounce expires. The 50 ms poll would miss a 32 ms boost. */
+    now_ns = start + 6300000;
+    unsigned before = wakeups;
+    annibale_perfctl_work_interval(8, render, start, now_ns, start + 8333333);
+    annibale_perfctl_work_interval(8, render, start, now_ns, start + 8333333);
+    assert(wakeups == before + 1);
+    run(1);
+    assert(level_key[0] == 9 && level_key[1] == 9 && now_ns < wi_overrun_until);
+    run(12);
+    assert(!level_key[1]);
+    /* A late update alone does not establish a new run. */
+    before = wakeups;
+    annibale_perfctl_work_interval(7, render, now_ns, 0, now_ns + 8333333);
+    assert(wakeups == before && wi_boost_until < now_ns);
+    /* A delayed callback from another CPU cannot rewind the run. */
+    assert(!perfctl_wi_frame(0, 6, now_ns));
+    assert(!perfctl_wi_frame(0, 2, start));
+    assert(!perfctl_wi_frame(0, 2, now_ns + 1000000));
+    assert(perfctl_wi_frame(0, 6, now_ns + 8333333));
+}
+
 int main(void) {
+    check_frame_escalation();
+    check_wake_intervals();
+    check_wake_before_wait();
+    prepare(1);
+    processor_array[7]->state = 2; /* PROCESSOR_START, allocated but not running */
+    direct_cpu_init();
+    busy_now = 0;
+    run(22);
+    assert(strstr(last_of("direct: cores"), " -1 preferred"));
+    assert(!level_key[1]);
+    assert(ace6_cpu_pll_suspend(1, 7));
+    assert(!ace6_cpu_pll_suspend(1, 6));
+    unsigned held_reads = level_gets[1];
+    run(22);
+    assert(level_gets[1] == held_reads && strstr(last_of("direct: cpu 1"), "read 0 "));
+    assert(strstr(last_of("direct: cpu 1"), "cl5 1"));
+    ace6_cpu_pll_resumed(1);
+    processor_array[7]->state = PROCESSOR_IDLE;
+    run(42);
+    assert(!strstr(last_of("direct: cores"), " -1 preferred"));
+
     prepare(1);
     direct_cpu_init();
     assert(threads == 1 && perfcontrol_registered && !direct_cpu_quiet());
     busy_now = 1000;
     run(20);
     assert(level_key[0] == 9 && level_key[1] == 9 && ace6_cluster_preference == 192);
+    assert(!ace6_cpu_pll_suspend(0, 0) && !ace6_cpu_pll_suspend(1, 7));
+    unsigned previous_sets = sets;
+    run(2);
+    assert(sets == previous_sets && level_key[1] == 9);
     assert(strstr(last_of("direct: cpu 1"), "read 3072000"));
     check_idle_maps();
     busy_now = 0;
@@ -129,7 +272,17 @@ int main(void) {
     assert(level_key[1] == 9);
     run(6);
     assert(level_key[1] == 0);
+    assert(ace6_cpu_pll_suspend(1, 7));
+    previous_sets = sets;
+    ace6_cpu_pll_resumed(1);
+    run(2);
+    assert(sets == previous_sets);
+    assert(ace6_cpu_pll_suspend(1, 7));
     annibale_cpufreq_touch();
+    run(1);
+    assert(kicks == 1 && level_key[1] == 0);
+    ace6_cpu_pll_resumed(1);
+    assert(!ace6_cpu_pll_suspend(1, 7));
     run(1);
     assert(level_key[1] == 6);
     run(12);
@@ -144,7 +297,7 @@ int main(void) {
     now_ns += 10000000;
     annibale_perfctl_work_interval(8, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000, 109000000, 112000000);
     assert(wi_overrun_until > now_ns);
-    assert(perf_want(1, 100, now_ns, 300000000, true, 500, true, true) == 9);
+    assert(perf_want(1, 100, now_ns, true, 500, 6) == 9);
     struct perfcontrol_thread_data ui = {PERFCONTROL_CLASS_USER_INITIATED};
     for (int i = 0; i < 2; ++i) perfcontrol_registered->state_update(QUANTUM_EXPIRY, 0, 0, 0, &ui, NULL);
     run(1);
@@ -216,6 +369,19 @@ int main(void) {
     assert(direct_cpu_preference(1) == 0x3f);
     batt_thermal_state = 1;
     assert(!direct_cpu_preference(1));
+
+    prepare(1);
+    direct_cpu_init();
+    busy_now = 0;
+    run(20);
+    assert(ace6_cpu_pll_suspend(1, 7));
+    cpu_stop_requested = true;
+    held_reads = level_gets[1];
+    run(1);
+    assert(!direct_cpu_quiet() && level_gets[1] == held_reads);
+    ace6_cpu_pll_resumed(1);
+    run(1);
+    assert(direct_cpu_quiet() && level_gets[1] > held_reads);
 
     for (unsigned stale = 1; stale <= 2; stale++) {
         prepare(1);

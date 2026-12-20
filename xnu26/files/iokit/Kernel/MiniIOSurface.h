@@ -73,8 +73,13 @@ public:
 	task_t                          clientTask;     /* whose memory it is (not held: only compared) */
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
-	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; AnnibaleGPU.cpp) */
-	uint32_t                        cpuSyncedFence; /* last GPU fence synced back to CPU PoC cache (AnnibaleGPU.cpp) */
+	/* A child shares both the pixel store and its synchronization with its parent. */
+	MiniIOSurface * pixelOwner() { return useParent ? useParent : this; }
+	uint32_t                        drawn;          /* last writer or explicit display fence */
+	uint32_t                        lastAccess;     /* CPU_PREP also waits for GPU readers */
+	uint32_t                        cpuSyncedFence;
+	uint32_t                        shownReading;   /* queued and in-progress display reads */
+	bool                            shownWake;      /* a writer may be asleep on this owner */
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -91,6 +96,8 @@ public:
 		sharedABI = MINISURF_UNCLAIMED;
 		backing = NULL;
 		backingOffset = backingLength = 0;
+		drawn = lastAccess = cpuSyncedFence = shownReading = 0;
+		shownWake = false;
 		probeCount[0] = probeCount[1] = probeCount[2] = probeCount[3] = 0;
 		return OSObject::init();
 	}
@@ -138,7 +145,9 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (AnnibaleGPU.cpp). */
-bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayRead = false,
+				   uint32_t swapId = 0);
+void            MiniIOSurfaceDisplayDone(MiniIOSurface * owner);
 /*
  * True once GPU submissions are closed, by the backend after a fault or by AnnibaleGPU after a
  * failed wait or unmap: a surface the GPU has not finished by then never will be.

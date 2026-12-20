@@ -1,12 +1,9 @@
 /*
  * DPU 12.0 hardware scaling for single-layer full-screen swaps (boot-arg fb_dpu_scale=1, default 0).
  *
- * When enabled on SM8750 dual-VIG split scanout (vig0 + vig1 -> lm0 + lm1), the presenter copies
- * the raw 1206x2622 BGRA8888 or l10r (BGR10A2) surface into splash_region A/B buffers and programs
- * vig0/vig1 QSEED3LITE scalers (scaler_blk at +0xa00, mainline Linux dpu_12_0_sm8750.h /
- * dpu_hw_util.c / dpu_hw_sspp.c) to scale 603+603 -> 578+578 horizontally and 2622 -> 2510
- * vertically in hardware. Any multi-layer swap, partial-rect swap, unsupported format, quiesce, or
- * poweroff restores the exact boot 1:1 1156x2510 register snapshot.
+ * K90's dual VIG QSEED3LITE path, with PLQ110's bounded upscale range. The boot
+ * split supplies the destination geometry. Native BGRA needs only a flip.
+ * Other layouts return to the saved boot registers before software drawing.
  *
  * Included by MiniFramebufferFlip.inc (and directly by host unit tests with FB_DPU_SCALE_HOST_TEST).
  */
@@ -182,17 +179,23 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
 		return false;
 	}
-	if (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
+	if (dst_w0 > 0xffffu || dst_w1 > 0xffffu || dst_h > 0xffffu || src_h > 0xffffu ||
+	    src_w > 0x3fffu || src_w * 2u < dst_w || src_h * 2u < dst_h ||
+	    src_w > dst_w * 4u || src_h > dst_h * 4u) {
 		return false;
 	}
-	if (stride < src_w * 4u || (stride & 3u) != 0) {
+	if (stride < src_w * 4u || stride > 0xffffu || (stride & 3u) != 0) {
 		return false;
 	}
 
-	uint32_t step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
+	/* Round up the upscale step so an exact half-width boundary never
+	 * falls just below the next source pixel at the right VIG. */
+	uint32_t step_h = (uint32_t) ((((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) +
+	    (src_w < dst_w ? dst_w - 1u : 0u)) / dst_w);
 	uint32_t step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
-	int64_t init_x0 = (int64_t) (step_h - FLIP_QSEED3_PHASE_UNIT) / 2;
-	int64_t init_y = (int64_t) (step_v - FLIP_QSEED3_PHASE_UNIT) / 2;
+	int64_t init_x0 = step_h > FLIP_QSEED3_PHASE_UNIT ? (step_h - FLIP_QSEED3_PHASE_UNIT) / 2 : 0;
+	int64_t init_y = step_v > FLIP_QSEED3_PHASE_UNIT ? (step_v - FLIP_QSEED3_PHASE_UNIT) / 2 : 0;
+	if (init_x0 > FLIP_QSEED3_PHASE_INIT_MASK || init_y > FLIP_QSEED3_PHASE_INIT_MASK) return false;
 	int64_t seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
 	uint32_t split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
 	int64_t init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
@@ -244,9 +247,15 @@ dpu_scale_init(void)
 	uint32_t h0 = dpuScale.boot[0].out_size >> 16;
 	uint32_t w1 = dpuScale.boot[1].out_size & 0xffffu;
 	uint32_t h1 = dpuScale.boot[1].out_size >> 16;
-	if (w0 == 0 || w1 == 0 || h0 == 0 || h0 != h1 ||
+	if (w0 == 0 || w1 == 0 || h0 == 0 || h0 != h1 || h0 != flip.rows ||
 	    dpuScale.boot[0].out_xy != 0 || dpuScale.boot[1].out_xy != w0) {
 		return;
+	}
+	for (const auto &pipe : dpuScale.boot) {
+		if (pipe.src_size != pipe.out_size || pipe.src_xy != pipe.out_xy ||
+		    pipe.ystride0 != (w0 + w1) * 4u || (uint64_t)pipe.ystride0 * h0 != flip.bytes ||
+		    pipe.src_format != dpuScale.boot[0].src_format || pipe.unpack_pattern != dpuScale.boot[0].unpack_pattern ||
+		    pipe.op_mode != dpuScale.boot[0].op_mode || (pipe.q_op_mode & FLIP_QSEED3_OP_ENABLE)) return;
 	}
 	dpuScale.dst_w[0] = w0;
 	dpuScale.dst_w[1] = w1;
@@ -340,6 +349,8 @@ dpu_scale_report_scanout(uint64_t pa)
 {
 	if (dpuScale.active) {
 		loader_set_scanout_mode(pa, dpuScale.src_w, dpuScale.src_h, dpuScale.stride, dpuScale.fmt);
+	} else if (flip.padded && flip.shown != 0) {
+		loader_set_scanout_mode(pa, FLIP_ACE6_ROW_BYTES / 4u, flip.rows, FLIP_ACE6_PITCH, FLIP_FOURCC_BGRA);
 	} else {
 		loader_set_scanout_pa(pa);
 	}
@@ -364,15 +375,19 @@ flip_dpu_scale_prepare(uint8_t * dst_buf, const uint8_t * pixels, uint32_t surf_
 	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable || dst_buf == NULL || pixels == NULL) {
 		return false;
 	}
-	if (px0 != 0 || py0 != 0 || px1 != (int32_t) panel_w || py1 != (int32_t) panel_h) {
+	if (panel_w != dpuScale.dst_w[0] + dpuScale.dst_w[1] || panel_h != dpuScale.dst_h ||
+	    px0 != 0 || py0 != 0 || px1 != (int32_t) panel_w || py1 != (int32_t) panel_h) {
 		return false;
 	}
 	if (sw <= 0 || sh <= 0 || sx < 0 || sy < 0 ||
-	    (uint32_t) (sx + sw) > surf_w || (uint32_t) (sy + sh) > surf_h) {
+	    (uint64_t)sx + sw > surf_w || (uint64_t)sy + sh > surf_h || surf_w > stride / 4u) {
 		return false;
 	}
-	bool whole_surf = (sx == 0 && sy == 0 && (uint32_t) sw == surf_w);
-	uint32_t copy_stride = whole_surf ? stride : (uint32_t) sw * 4u;
+	if (fmt == FLIP_FOURCC_BGRA && (uint32_t)sw == panel_w && (uint32_t)sh == panel_h) return false;
+	/* An IOSurface may end at the last pixel of the last row. Never
+	 * fetch padding or make it part of the scanout stride. */
+	uint32_t copy_stride = (uint32_t)sw * 4u;
+	bool whole_surf = sx == 0 && sy == 0 && copy_stride == stride;
 
 	if (!flip_config_scale((uint32_t) sw, (uint32_t) sh, copy_stride, fmt)) {
 		return false;
@@ -390,13 +405,13 @@ dpu_scale_copy_rows(uint8_t * dst_buf, const uint8_t * pixels, uint32_t stride, 
 		return;
 	}
 	if (whole_surf) {
-		memcpy(dst_buf + (size_t) r0 * (size_t) stride,
+		direct_panel_copy((uint32_t *)(dst_buf + (size_t) r0 * stride),
 		    pixels + (size_t) r0 * (size_t) stride,
-		    (size_t) (r1 - r0) * (size_t) stride);
+		    (size_t) (r1 - r0) * stride / 4u);
 	} else {
 		for (int32_t y = r0; y < r1; y++) {
-			memcpy(dst_buf + (size_t) y * (size_t) copy_stride,
-			    pixels + (size_t) (sy + y) * (size_t) stride + (size_t) sx * 4u, copy_stride);
+			direct_panel_copy((uint32_t *)(dst_buf + (size_t)y * copy_stride),
+			    pixels + (size_t) (sy + y) * stride + (size_t) sx * 4u, copy_stride / 4u);
 		}
 	}
 }

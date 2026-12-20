@@ -266,7 +266,7 @@ cpusReady(thread_call_param_t, thread_call_param_t)
 	looks++;
 	if (running == topology) {
 		ml_cpu_init_completed();
-		hakios_cpus_ready = true;
+		__atomic_store_n(&hakios_cpus_ready, true, __ATOMIC_RELEASE);
 		snprintf(line, sizeof(line), "GenericARMPE: all %u processors are running (%s): the scheduler is told\n", topology,
 		    states);
 		loader_log_line(line);

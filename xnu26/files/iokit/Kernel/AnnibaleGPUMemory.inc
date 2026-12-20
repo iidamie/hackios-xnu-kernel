@@ -271,7 +271,7 @@ AnnibaleGPUUserClient::buffer(uint32_t handle)
 /*
  * The submission a processor access to buffer `handle` has to wait for: the last one that named
  * the buffer here, or, for a surface's pixels, the last one in any program that named the surface
- * (MiniIOSurface::drawn). Waiting for annibale_gpu_last() instead, as CPU_PREP did, made a program
+ * (including GPU readers). Waiting for annibale_gpu_last() instead, as CPU_PREP did, made a program
  * that writes one buffer wait for all the work every other program had given the GPU. A handle
  * that is not there waits for everything, as before. With the lock held.
  */
@@ -285,7 +285,7 @@ AnnibaleGPUUserClient::lastUse(uint32_t handle)
 		return annibale_gpu_last();
 	}
 	fence = b->fence;
-	drawn = b->surface != NULL ? b->surface->drawn : 0;
+	drawn = b->surface != NULL ? b->surface->pixelOwner()->lastAccess : 0;
 	if (drawn == 0) {
 		return fence;
 	}

@@ -1,0 +1,86 @@
+/* Included by sched_prim.c only in the full performance build. SwapBegin
+ * and SwapEnd can come from different threads. Register only callers of
+ * those methods under touch_lat. A slot belongs to one live thread ID.
+ * Its owner samples while running, thread_unblock updates while the owner
+ * is off CPU under its thread lock, and final dispatch releases the slot.
+ * No object references, message bodies or wait addresses are retained. */
+struct producer_wait {
+    uint64_t start, wake, waker;
+    uint32_t hint, count;
+    int result, message;
+    bool received;
+};
+
+struct producer_slot {
+    uint64_t tid, since;
+    uint32_t swap;
+    bool submit;
+    struct producer_wait longest;
+};
+
+static struct producer_slot producer_slots[8];
+static bool producer_tracking;
+
+static struct producer_slot *
+producer_find(uint64_t tid, bool claim)
+{
+    for (unsigned i = 0; i < 8; i++) {
+        struct producer_slot *slot = &producer_slots[i];
+        if (os_atomic_load(&slot->tid, acquire) == tid) return slot;
+    }
+    if (claim) {
+        for (unsigned i = 0; i < 8; i++) {
+            struct producer_slot *slot = &producer_slots[i];
+            if (os_atomic_cmpxchg(&slot->tid, 0, tid, acq_rel)) return slot;
+        }
+    }
+    return NULL;
+}
+
+static void
+producer_release(thread_t thread)
+{
+    struct producer_slot *slot = producer_find(thread_tid(thread), false);
+    if (slot) {
+        slot->since = 0;
+        slot->longest = (struct producer_wait){};
+        os_atomic_store(&slot->tid, 0, release);
+    }
+}
+
+/* Called only when TH_RUN was clear. last_run_time is the switch-out
+ * timestamp. A preemption or a wake racing the switch is not a sleep. */
+static void
+producer_unblock(thread_t thread, uint64_t now, wait_result_t result, boolean_t interrupt)
+{
+    struct producer_slot *slot = producer_find(thread_tid(thread), false);
+    uint64_t start = thread->last_run_time;
+    if (!slot || start < slot->since || start >= now) return;
+    struct producer_wait *wait = &slot->longest;
+    wait->count++;
+    if (now - start < wait->wake - wait->start) return;
+    wait->start = start;
+    wait->wake = now;
+    wait->waker = interrupt ? 0 : thread_tid(current_thread());
+    wait->hint = thread->block_hint;
+    wait->result = result;
+    /* ipc_mqueue_post installs the successful receive before the identified
+     * thread resumes. Timeouts and too-large indications have no such ID. */
+    wait->received = wait->hint == kThreadWaitPortReceive && result == THREAD_AWAKENED &&
+        thread->ith_state == MACH_MSG_SUCCESS && thread->ith_kmsg != NULL;
+    wait->message = wait->received ? ikm_header(thread->ith_kmsg)->msgh_id : 0;
+}
+
+static struct producer_slot
+producer_take(uint64_t tid, uint32_t swap, bool submit, uint64_t now)
+{
+    if (!os_atomic_load(&producer_tracking, relaxed)) os_atomic_store(&producer_tracking, true, release);
+    struct producer_slot *slot = producer_find(tid, true);
+    if (!slot) return (struct producer_slot){};
+    struct producer_slot previous = *slot;
+    slot->swap = swap;
+    slot->submit = submit;
+    slot->since = now;
+    slot->longest = (struct producer_wait){};
+    return previous;
+}

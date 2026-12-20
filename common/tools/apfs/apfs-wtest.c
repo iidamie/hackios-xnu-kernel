@@ -2,6 +2,7 @@
  * Tests of the APFS write path's pieces on the build machine, against images that apfsck (apfsprogs) then judges.
  *
  *   apfs-wtest commit IMAGE [N] N transactions (1) that change nothing: the checkpoint machinery alone
+ *   apfs-wtest queues IMAGE     deferred frees across all chunks of a sparse 16 GiB test image
  *   apfs-wtest mkdirs IMAGE N   N directories (and as many empty files) made under the root, one transaction
  *   apfs-wtest files IMAGE N SEED  N files of random sizes written (some appended to, some overwritten in the middle),
  *                               every third one removed after, over several transactions; each kept file's contents
@@ -174,6 +175,49 @@ open_w(const char *path, struct apfs_w *w)
 		fprintf(stderr, "apfs_w_open: %d (%s)\n", err, w->why ? w->why : "");
 		return 1;
 	}
+	return 0;
+}
+
+static int
+cmd_queues(const char *path)
+{
+	static struct apfs_w w;
+	if (open_w(path, &w) != 0) return 1;
+	uint64_t space = apfs_w_space(&w);
+	apfs_w_set_deferred(&w, true);
+	for (int i = 0; i < 8; i++) {
+		/* Force bitmap COW in every chunk, including both chunk-info blocks. */
+		for (uint64_t chunk = 0; chunk < w.chunk_count; chunk++) {
+			uint64_t addr;
+			w.hint = chunk * w.bs * 8;
+			if (apfs_w_alloc_run(&w, 1, &addr) || addr / (w.bs * 8) != chunk || apfs_w_free(&w, addr, 1)) {
+				fprintf(stderr, "allocation failed in chunk %llu\n", (unsigned long long)chunk);
+				return 1;
+			}
+		}
+		int err = apfs_w_commit(&w);
+		if (err) {
+			fprintf(stderr, "commit %d: %d (%s), IP entries %u\n", i + 1, err, w.why ? w.why : "", w.fq[APFS_SFQ_IP].count);
+			return 1;
+		}
+		struct apfs_wiolist *io = apfs_w_take_io(&w);
+		if (!io || w.durable >= io->xid || w.fq[APFS_SFQ_MAIN].count < w.chunk_count) return 1;
+		err = apfs_w_io_write(&w.dev, w.bs, io);
+		if (apfs_w_io_done(&w, io, err) || w.fq[APFS_SFQ_IP].count ||
+		    w.fq[APFS_SFQ_MAIN].count || apfs_w_space(&w) != space) return 1;
+	}
+	uint64_t durable = w.durable;
+	/* Failed deferred I/O must leave both the queue and the checkpoint intact. */
+	if (apfs_w_commit(&w) || !w.fq[APFS_SFQ_IP].count) return 1;
+	uint32_t queued = w.fq[APFS_SFQ_IP].count;
+	if (apfs_w_io_done(&w, apfs_w_take_io(&w), EIO) != EIO || w.durable != durable ||
+	    w.fq[APFS_SFQ_IP].count != queued) return 1;
+	apfs_w_close(&w);
+	close(fd_dev);
+	if (open_w(path, &w) != 0 || w.durable != durable || apfs_w_space(&w) != space) return 1;
+	printf("queues: %llu chunks, 8 commits, free space matched on reopen\n", (unsigned long long)w.chunk_count);
+	apfs_w_close(&w);
+	close(fd_dev);
 	return 0;
 }
 
@@ -1264,7 +1308,7 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 				return 0;
 			}
 			err = apfs_w_io_write(&w.dev, w.bs, l);
-			apfs_w_io_done(&w, l, err);
+			err = apfs_w_io_done(&w, l, err);
 			if (err != 0) {
 				fprintf(stderr, "io write: %d\n", err);
 				return 1;
@@ -1374,6 +1418,9 @@ main(int argc, char **argv)
 	}
 	if (argc >= 4 && strcmp(argv[1], "mkdirs") == 0) {
 		return cmd_mkdirs(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 1000000);
+	}
+	if (argc == 3 && strcmp(argv[1], "queues") == 0) {
+		return cmd_queues(argv[2]);
 	}
 	if (argc >= 3 && strcmp(argv[1], "commit") == 0) {
 		return cmd_commit(argv[2], argc > 3 ? atoi(argv[3]) : 1);

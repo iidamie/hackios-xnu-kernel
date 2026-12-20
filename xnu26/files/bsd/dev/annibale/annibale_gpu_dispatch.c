@@ -143,7 +143,7 @@ annibale_gpu_caller_is_compositor(void)
 	return strcmp(who, "backboardd") == 0;
 }
 
-static uint32_t
+uint32_t
 annibale_gpu_caller_slot(void)
 {
 	if (!adreno8_gpu8_preempt) {

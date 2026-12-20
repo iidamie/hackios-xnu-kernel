@@ -33,7 +33,14 @@ l10r_to_bgra(uint32_t p)
 	return b | (g << 8) | (r << 16) | (a << 24);
 }
 
+struct YuvJob;
+static void fbDrawYuvShare(const YuvJob *job, unsigned share, unsigned shares);
+struct RgbJob;
+static void fbDrawRgbRows(const RgbJob *job, int32_t begin, int32_t end);
+
 struct RowJob {
+	const YuvJob *  video;
+	const RgbJob *  rgb;
 	uint8_t *       dstBase;
 	const uint8_t * pixels;
 	uint32_t        stride, copyStride;
@@ -46,6 +53,7 @@ struct RowJob {
 	int32_t         hashFirst[8], hashLast[8], hashCount[8];
 	uint64_t        shareTime[8], topTime;  /* (fb_src_tl) each share's drawing, the presenter's rows to the island's bottom */
 	uint32_t        shareCpu[8], topRows;
+	uint32_t        nextShare, drawShares, shareDrawn[8];
 };
 
 /*
@@ -84,9 +92,19 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
-	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	bool is_l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');
+	/* A native share needs no per-row transform. Matching pitches let us
+	 * copy through intermediate padding, never past the final pixel. */
+	if (job->unscaled && job->pixelFormat == FLIP_FOURCC_BGRA && job->allDirty && !px0 && !sx &&
+	    (uint32_t)sw == fPanelWidth && y0 >= 0 && y1 > y0 && (uint32_t)y1 <= fPanelHeight &&
+	    (!fSingleLayer || !fIsland.h || y0 >= fIsland.y0 + fIsland.h || y1 <= fIsland.y0)) {
+		const uint8_t *source = pixels + (size_t)(sy + y0 - py0) * stride;
+		uint8_t *target = fBase + (size_t)y0 * fRowBytes;
+		direct_panel_copy_rows(target, fRowBytes, source, stride, sw, y1 - y0);
+		return;
+	}
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -270,6 +288,38 @@ IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y, int32_t end)
 	}
 }
 
+/* Drawing and staging have independent destination rows and private scratch. Let
+ * either processor claim another bounded piece when its current one finishes.
+ * Source surfaces and the job stay held until every helper has joined. */
+void
+IOMobileFramebuffer::drawShare(RowJob *job, unsigned share, unsigned shares,
+    uint32_t *blendRow, uint32_t *islandRow)
+{
+	unsigned count = job->drawShares ? job->drawShares : shares;
+	unsigned completed = 0;
+	for (;;) {
+		unsigned piece = share;
+		if (job->drawShares) piece = __atomic_fetch_add(&job->nextShare, 1u, __ATOMIC_RELAXED);
+		if (piece >= count) break;
+		int32_t rows = job->by1 - job->by0;
+		int32_t y0 = job->by0 + (int32_t)((int64_t)rows * piece / count);
+		int32_t y1 = job->by0 + (int32_t)((int64_t)rows * (piece + 1) / count);
+		if (job->video) {
+			fbDrawYuvShare(job->video, piece, count);
+		} else if (job->rgb) {
+			fbDrawRgbRows(job->rgb, y0, y1);
+		} else if (job->dpuScaleCopy) {
+			copyDpuRows(job, y0, y1);
+		} else {
+			drawRows(job, y0, y1, blendRow, islandRow);
+		}
+		completed++;
+		if (!job->drawShares) break;
+	}
+	/* Each worker writes its counter once, outside the shared claim loop. */
+	job->shareDrawn[share] = completed;
+}
+
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
 void
 IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
@@ -282,9 +332,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 	index = fb->fHelpersStarted++;
 	IOLockUnlock(fb->fHelperLock);
 	for (;;) {
-		const RowJob * job;
-		int32_t rows, y0, y1;
-		uint32_t * blend;
+		RowJob * job;
 
 		IOLockLock(fb->fHelperLock);
 		while (fb->fHelperGeneration == done) {
@@ -295,21 +343,13 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		IOLockUnlock(fb->fHelperLock);
 		/* share index + 1 of fThreads (the presenter takes share 0) */
 		if (job->hashPhase) {
-			fb->hashRows((RowJob *) job, index + 1, fb->fThreads);
+			fb->hashRows(job, index + 1, fb->fThreads);
 		} else {
 			uint64_t began = mach_absolute_time();
 
-			rows = job->by1 - job->by0;
-			y0 = job->by0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
-			y1 = job->by0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
-			if (job->dpuScaleCopy) {
-				fb->copyDpuRows(job, y0, y1);
-			} else {
-				blend = fb->fHelperBlend[index];
-				fb->drawRows(job, y0, y1, blend, fb->fIslandRow[index + 1]);
-			}
-			((RowJob *) job)->shareTime[index + 1] = mach_absolute_time() - began;
-			((RowJob *) job)->shareCpu[index + 1] = (uint32_t) cpu_number();
+			fb->drawShare(job, index + 1, fb->fThreads, fb->fHelperBlend[index], fb->fIslandRow[index + 1]);
+			job->shareTime[index + 1] = mach_absolute_time() - began;
+			job->shareCpu[index + 1] = (uint32_t) cpu_number();
 		}
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
@@ -556,6 +596,14 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 {
 	int32_t y0 = job->by0;
 	int32_t y1 = y0 + (int32_t) ((int64_t) (job->by1 - y0) / fThreads);
+	job->nextShare = job->drawShares = 0;
+	job->topTime = job->topRows = 0;
+	bzero(job->shareDrawn, sizeof(job->shareDrawn));
+	/* Hashing keeps its fixed, separately accumulated shares. Retain the
+	 * island timing path and the fixed division for sparse dirty rows. */
+	if (job->allDirty && !fIsland.h) {
+		job->drawShares = ((uint32_t)(job->by1 - job->by0) + 63u) / 64u;
+	}
 
 	IOLockLock(fHelperLock);
 	fHelperJob = job;
@@ -564,8 +612,8 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
 	uint64_t began = mach_absolute_time();
-	if (job->dpuScaleCopy) {
-		copyDpuRows(job, y0, y1);
+	if (job->drawShares || job->video || job->rgb || job->dpuScaleCopy) {
+		drawShare(job, 0, fThreads, blendRow, fIslandRow[0]);
 	} else {
 		/* (in two, timed apart: the rows down to the island's bottom are the only ones the island reads back) */
 		int32_t top = fIsland.h != 0 ? fIsland.y0 + fIsland.h : y0;
@@ -575,6 +623,7 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 		job->topTime = mach_absolute_time() - began;
 		job->topRows = (uint32_t) (top - y0);
 		drawRows(job, top, y1, blendRow, fIslandRow[0]);
+		job->shareDrawn[0] = 1;
 	}
 	job->shareTime[0] = mach_absolute_time() - began;
 	job->shareCpu[0] = (uint32_t) cpu_number();
@@ -613,7 +662,7 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	job.sh = sh;
 	job.px1 = sw;
 	job.py1 = sh;
-	job.bufferSeq = fBufferSeq[flip.shown ^ 1];
+	job.bufferSeq = fBufferSeq[flip_next_slot()];
 	job.dpuScaleCopy = true;
 	job.dpuScaleWhole = wholeSurf;
 
@@ -633,16 +682,26 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	/* dirtyBand's first/last changed rows describe only the last frame, not the target slot. */
 	job.by0 = 0;
 	job.by1 = sh;
-	if (fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&job)) {
+	bool parallel = fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&job);
+	if (parallel) {
 		runHelperRows(&job, NULL);
 	} else {
 		copyDpuRows(&job, 0, sh);
 	}
-	fBufferSeq[flip.shown ^ 1] = fRowSeq;
+	fBufferSeq[flip_next_slot()] = fRowSeq;
 	flip_dpu_scale_finish();
 	if (timing) {
 		timing->draw = mach_absolute_time() - began;
 		timing->band = (uint32_t) sh;
+		if (parallel) {
+			timing->presenter = job.shareTime[0];
+			timing->helper = job.shareTime[1];
+			timing->presenterCpu = job.shareCpu[0];
+			timing->helperCpu = job.shareCpu[1];
+			timing->presenterPieces = job.shareDrawn[0];
+			timing->helperPieces = job.shareDrawn[1];
+			timing->totalPieces = job.drawShares ? job.drawShares : fThreads;
+		}
 	}
 	return true;
 }
@@ -658,7 +717,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1, cx0, cx1;
-	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
+	unsigned targetBuf = flip_next_slot();
 	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
 	RowJob job = {};
 
@@ -672,14 +731,17 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		dw = (int32_t) fWidth;
 		dh = (int32_t) fHeight;
 	}
-	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
+	if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 || (uint64_t)sx + sw > s->info.width ||
+	    (uint64_t)sy + sh > s->info.height || s->info.width > s->info.bytesPerRow / 4u ||
+	    (uint64_t)s->info.offset + ((uint64_t)sy + sh - 1) * s->info.bytesPerRow +
+	    ((uint64_t)sx + sw) * 4u > s->info.allocSize) {
 		return;
 	}
 	/* the rectangle on the panel */
 	px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
 	py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
-	px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
-	py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+	px1 = (int32_t) (((int64_t)dx + dw) * fPanelWidth / fWidth);
+	py1 = (int32_t) (((int64_t)dy + dh) * fPanelHeight / fHeight);
 	if (px1 <= px0 || py1 <= py0 || px1 <= 0 || py1 <= 0 ||
 	    px0 >= (int32_t)fPanelWidth || py0 >= (int32_t)fPanelHeight) {
 		return;
@@ -788,7 +850,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fLastAllDirty = job.allDirty;
 	fStatBandRows += (uint64_t) (job.by1 - job.by0);
 	bool inline_draw = fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads || !shouldParallelDraw(&job);
-	uint32_t clock_mhz = timing ? fb_clock_mhz() : 0;
+	uint32_t clock_mhz = timing && fSourceTl >= 2 ? fb_clock_mhz() : 0;
 	uint64_t draw_began = timing ? mach_absolute_time() : 0;
 	if (inline_draw) {
 		drawRows(&job, job.by0, job.by1, fBlendRow, fIslandRow[0]);
@@ -798,6 +860,12 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (timing) {
 		timing->draw = mach_absolute_time() - draw_began;
 		timing->mode = inline_draw ? "inline" : "helper";
+		if (job.unscaled && job.allDirty && job.pixelFormat == FLIP_FOURCC_BGRA && !px0 && !py0 && !sx &&
+		    (uint32_t)sw == fPanelWidth && (uint32_t)sh == fPanelHeight && !fIsland.h) {
+			timing->path = RowTiming::Native;
+			timing->stagedBytes = fPanelWidth * fPanelHeight * 4;
+			timing->matchedPitch = job.stride == fRowBytes;
+		}
 		timing->band = job.by1 > job.by0 ? static_cast<uint32_t>(job.by1 - job.by0) : 0;
 		timing->clockMhz = clock_mhz;
 		if (!inline_draw) {
@@ -807,6 +875,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			timing->presenterCpu = job.shareCpu[0];
 			timing->helperCpu = job.shareCpu[1];
 			timing->topRows = job.topRows;
+			timing->presenterPieces = job.shareDrawn[0];
+			timing->helperPieces = job.shareDrawn[1];
+			timing->totalPieces = job.drawShares ? job.drawShares : fThreads;
 		}
 	}
 	fBufferSeq[targetBuf] = fRowSeq;

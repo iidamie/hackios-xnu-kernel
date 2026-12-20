@@ -88,7 +88,8 @@ void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
 uint64_t annibale_cpufreq_touched(void);        /* mach_absolute_time() of the last touch, 0 for none */
-void AnnibaleGPUIdleSpeed(void);                /* iokit/Kernel/AnnibaleGPU.cpp: lowers an idle A830's speed vote */
+void direct_gpu_touch(void);                    /* wake the board's GX worker at the start of a touch burst */
+void AnnibaleGPUIdleSpeed(void);                /* iokit/Kernel/AnnibaleGPU.cpp: try the GX vote between submissions */
 void annibale_freeze_check(uint64_t touched);    /* bsd/dev/annibale_threads.c: thread dumps when a touched screen gets no frame */
 uint32_t annibale_touch_unread(void);              /* bsd/dev/annibale_input.c: touch samples the input service has not read */
 uint64_t annibale_touch_last(void);                /* ... mach_absolute_time() of the last finger sample (no buttons), 0 for none */
@@ -133,6 +134,7 @@ uint32_t annibale_gpu_irqs(void);                /* the GPU's completion interru
 /* Between two looks at annibale_gpu_done(): until the next interrupt after `seen`, at most longest_us; without interrupts poll_us. */
 void annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
 uint32_t annibale_gpu_last(void);
+uint32_t annibale_gpu_caller_slot(void);
 uint32_t annibale_gpu_last_for(int32_t slot);
 uint32_t annibale_gpu_depth_target(int32_t slot, uint32_t depth);
 uint32_t annibale_gpu_retired(void);

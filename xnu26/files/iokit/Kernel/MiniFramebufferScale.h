@@ -3,7 +3,7 @@
  * makes a row of the picture from the two around where a panel row falls, scaleRow() a panel row
  * from that. Four pixels at a time where it can, with the processor's vector unit (the compiler's
  * own vector types: -mkernel builds see no arm_neon.h); the result is exactly blend()'s for every
- * pixel either way (tools/test-fb-scale.py).
+ * pixel either way (devices/ace6/gpu/direct-metal/test-scale.py).
  *
  * Kept apart from the driver so that the host can build it as it is.
  */
@@ -28,6 +28,7 @@ typedef uint8_t  fb_u8x16 __attribute__((vector_size(16)));
 typedef uint8_t  fb_u8x8 __attribute__((vector_size(8)));
 typedef uint16_t fb_u16x8 __attribute__((vector_size(16)));
 typedef uint16_t fb_u16x4 __attribute__((vector_size(8)));
+typedef uint32_t fb_u32x4 __attribute__((vector_size(16)));
 typedef uint64_t fb_u64x2 __attribute__((vector_size(16)));
 
 static inline int
@@ -91,44 +92,51 @@ mixRows(const uint32_t * upper, const uint32_t * lower, uint32_t * __restrict mi
 
 /*
  * `n` panel pixels from a row of `width`: the ith is pixel column[i] mixed with the next,
- * weights[i] of 256 of the next (0 where there is none). Four at a time where they take four
- * pixels side by side, as all do but those where the panel repeats a pixel of the picture.
+ * weights[i] of 256 of the next (0 where there is none). The output may start at a
+ * clipped column of a Device mapping. Keep wide stores naturally aligned.
  */
 static inline void
 scaleRow(const uint32_t * from, uint32_t * __restrict out, const uint32_t * __restrict column,
     const uint16_t * __restrict weights, uint32_t n, uint32_t width)
 {
+	auto sample = [&](uint32_t i) {
+		uint32_t c = column[i], w = weights[i];
+		return w ? blend(from[c], from[c + 1], w) : from[c];
+	};
 	uint32_t i = 0;
-
-	for (; i + 4 <= n; i += 4) {
+	for (; i < n && ((uintptr_t)(out + i) & 15); i++) out[i] = sample(i);
+	for (; n - i >= 4; i += 4) {
 		uint32_t c = column[i];
+		fb_u8x16 a, b;
 
-		/* (column[] goes up by the same one or two steps all along: three in three is one each) */
+		/* sample_at uses one fixed scale per row. Steps are all <= 1
+		 * when enlarging, all >= 1 when shrinking. A span of three
+		 * therefore implies three consecutive single-column steps. */
 		if (column[i + 3] == c + 3 && c + 4 < width) {
-			fb_u8x16 a = load4(from + c), b = load4(from + c + 1);
-
-			if (same4(a, b)) {
-				store4(out + i, a);
-				continue;
+			a = load4(from + c);
+			b = load4(from + c + 1);
+		} else {
+			/* Gather repeated or skipped columns. At the right edge the second
+			 * sample must stay on the last pixel, even for an invisible weight. */
+			fb_u32x4 left, right;
+			for (unsigned lane = 0; lane < 4; lane++) {
+				uint32_t x = column[i + lane];
+				left[lane] = from[x];
+				right[lane] = from[x + (x + 1 < width)];
 			}
-			fb_u16x4 w;
-
-			__builtin_memcpy(&w, weights + i, sizeof(w));
-			store4(out + i, blend4(a, b, __builtin_shufflevector(w, w, 0, 0, 0, 0, 1, 1, 1, 1),
-			    __builtin_shufflevector(w, w, 2, 2, 2, 2, 3, 3, 3, 3)));
+			a = (fb_u8x16)left;
+			b = (fb_u8x16)right;
+		}
+		if (same4(a, b)) {
+			store4(out + i, a);
 			continue;
 		}
-		for (uint32_t k = i; k < i + 4; k++) {
-			uint32_t a = from[column[k]], wk = weights[k];
-
-			out[k] = wk == 0 || a == from[column[k] + 1] ? a : blend(a, from[column[k] + 1], wk);
-		}
+		fb_u16x4 w;
+		__builtin_memcpy(&w, weights + i, sizeof(w));
+		store4(out + i, blend4(a, b, __builtin_shufflevector(w, w, 0, 0, 0, 0, 1, 1, 1, 1),
+		    __builtin_shufflevector(w, w, 2, 2, 2, 2, 3, 3, 3, 3)));
 	}
-	for (; i < n; i++) {
-		uint32_t a = from[column[i]], w = weights[i];
-
-		out[i] = w == 0 || a == from[column[i] + 1] ? a : blend(a, from[column[i] + 1], w);
-	}
+	for (; i < n; i++) out[i] = sample(i);
 }
 
 #endif /* _MINI_FRAMEBUFFER_SCALE_H */

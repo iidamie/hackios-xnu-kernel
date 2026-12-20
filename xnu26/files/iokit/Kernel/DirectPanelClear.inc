@@ -46,3 +46,19 @@ direct_panel_copy(uint32_t *dst, const void *source, size_t pixels)
         memcpy(dst, src, pixels * sizeof(*dst));
     }
 }
+
+/* A padded source can end immediately after the last visible pixel.
+ * Copy through the padding between rows of a share, never beyond it. */
+static inline void
+direct_panel_copy_rows(uint8_t *dst, uint32_t pitch, const uint8_t *src, uint32_t stride,
+    uint32_t width, uint32_t rows)
+{
+    if (!rows) return;
+    if (pitch == stride && !(pitch & 3u)) {
+        direct_panel_copy((uint32_t *)dst, src, (size_t)(rows - 1) * (pitch / 4u) + width);
+        return;
+    }
+    for (uint32_t y = 0; y < rows; ++y) {
+        direct_panel_copy((uint32_t *)(dst + (size_t)y * pitch), src + (size_t)y * stride, width);
+    }
+}

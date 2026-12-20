@@ -20,7 +20,7 @@ KERNEL_NAME = XNU["KERNEL"]
 
 
 def compile_unit(unit, args, config, database):
-    path = SOURCE / unit
+    path = (KERNEL if unit.startswith("common/") else SOURCE) / unit
     xnu = args.obj.parents[2]
     headers = xnu / "iokit/Kernel"
     common_board = xnu / "bsd/dev/board"
@@ -29,6 +29,9 @@ def compile_unit(unit, args, config, database):
         flags = ["-iquote", str((xnu / recipe).parent)]
         if unit == "iokit/Kernel/GenericARMPE.cpp":
             flags.append(f"-I{headers}")
+        if unit == "bsd/miscfs/apfs/apfs_rw.c":
+            # The cached XNU tree can predate the writer's completion API.
+            flags.extend(("-include", str(COMMON / "fs/apfs/apfs_w.h")))
     elif unit == "loader_return.c":
         recipe, flags = "osfmk/arm64/loader_return.c", []
     elif unit == "ace6_usb.c":

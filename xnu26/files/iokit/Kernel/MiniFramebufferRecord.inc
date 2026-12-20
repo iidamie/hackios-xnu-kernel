@@ -96,16 +96,24 @@ void
 IOMobileFramebuffer::recordScanout(uint8_t * to, uint32_t width, uint32_t height)
 {
 	const uint8_t * scanout = flip.ready ? flip.va[flip.shown] : (const uint8_t *) vinfo.v_baseaddr;
+	uint32_t stride = dpuScale.active ? dpuScale.stride : fRowBytes;
+	if (flip.padded) stride = flip_native_stride(flip.shown, (uint32_t)vinfo.v_rowbytes);
+	uint32_t sw = dpuScale.active ? dpuScale.src_w : fPanelWidth;
+	uint32_t sh = dpuScale.active ? dpuScale.src_h : fPanelHeight;
 
 	for (uint32_t y = 0; y < height; y++) {
-		const uint32_t * from = (const uint32_t *) (scanout + (size_t) (y * REC_STEP + 1) * fRowBytes);
+		uint32_t sy = (uint64_t)(y * REC_STEP + 1) * sh / fPanelHeight;
+		const uint32_t * from = (const uint32_t *) (scanout + (size_t)sy * stride);
 
-		if (fRecRow != NULL) {
-			memcpy(fRecRow, from, (size_t) fPanelWidth * 4);
+		if (fRecRow != NULL && sw <= fPanelWidth && !(stride & 7u)) {
+			memcpy(fRecRow, from, (size_t)sw * 4);
 			from = fRecRow;
 		}
 		for (uint32_t x = 0; x < width; x++) {
-			uint32_t pixel = from[x * REC_STEP + 1];
+			uint32_t sx = (uint64_t)(x * REC_STEP + 1) * sw / fPanelWidth;
+			uint32_t pixel = from[sx];
+			if (dpuMix.active) pixel = dpu_mix_sample(sx, sy, pixel);
+			if (dpuScale.active && dpuScale.fmt == FLIP_FOURCC_L10R) pixel = dpu_scale_l10r_to_bgra(pixel);
 
 			*to++ = (uint8_t) (pixel >> 16);
 			*to++ = (uint8_t) (pixel >> 8);
@@ -195,6 +203,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 			for (uint32_t x = 0; x < header->width; x++) {
 				uint32_t sx = (uint32_t) (((uint64_t) (x * REC_STEP + 1) * sw) / fPanelWidth);
 				uint32_t pixel = from[sx < sw ? sx : sw - 1];
+				if (s->info.pixelFormat == FLIP_FOURCC_L10R) pixel = dpu_scale_l10r_to_bgra(pixel);
 
 				*to++ = (uint8_t) (pixel >> 16);
 				*to++ = (uint8_t) (pixel >> 8);

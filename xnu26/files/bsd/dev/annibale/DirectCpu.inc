@@ -50,6 +50,11 @@ direct_cpu_init(void)
     PE_parse_boot_argn("touch_lat", &cpu_profile, sizeof(cpu_profile));
     PE_parse_boot_argn("ace6_cpu_restore_retry", &cpu_restore_retry, sizeof(cpu_restore_retry));
     annibale_cpufreq_init();
+    if (!governing) {
+        for (unsigned d = 0; d < PERF_DOMAINS; d++) {
+            pll_release(d);
+        }
+    }
 }
 
 /* Take firmware readbacks on the governor thread. The timeline's cf events
@@ -60,6 +65,9 @@ direct_cpu_sample(uint64_t now, const uint32_t *busy, uint32_t boosts,
 {
     uint64_t ns;
     absolutetime_to_nanoseconds(now, &ns);
+    annibale_tl("tl: wi at %llu wakes %u ceiling %u escalated %u\n", ns / 1000,
+        os_atomic_load(&wi_wakes, relaxed), os_atomic_load(&wi_ceiling_wakes, relaxed),
+        os_atomic_load(&wi_escalations, relaxed));
     int32_t core[MAX_CORES];
     for (unsigned cpu = 0; cpu < MAX_CORES; ++cpu) {
         core[cpu] = running[cpu] == UINT64_MAX ? -1 : (int32_t)(running[cpu] * 1000 / elapsed);
@@ -71,12 +79,13 @@ direct_cpu_sample(uint64_t now, const uint32_t *busy, uint32_t boosts,
         const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
         if (!pd->known || !pd->ours) continue;
         uint32_t level, khz = 0;
-        if (perf_read_level(d, &level)) khz = pd->khz[level];
+        bool asleep;
+        if (pll_sample(d, &level, &asleep)) khz = pd->khz[level];
         uint32_t limit = pd->limit;
         limit = MIN(limit, battery_level_limit(d));
-        annibale_tl("direct: cpu %u at %llu busy %u request %u read %u limit %u ceiling %u temp %d boosts %u battery %d refused %u\n",
+        annibale_tl("direct: cpu %u at %llu busy %u request %u read %u limit %u ceiling %u temp %d boosts %u battery %d refused %u cl5 %u\n",
             d, ns / 1000, busy[d], pd->khz[pd->now], khz, pd->khz[limit], pd->khz[pd->ceiling], pd->prev,
-            boosts, annibale_battery_temperature(), (unsigned)pd->refused);
+            boosts, annibale_battery_temperature(), (unsigned)pd->refused, (unsigned)asleep);
     }
 }
 

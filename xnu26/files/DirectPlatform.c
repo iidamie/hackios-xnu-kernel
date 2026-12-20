@@ -112,18 +112,38 @@ void loader_set_scanout_mode(uint64_t pa, uint32_t w, uint32_t h, uint32_t strid
 enum { DIRECT_IDLE, STARTING, READY, CLOSED };
 static uint32_t state;
 static bool stop_tick;
+static bool gpu_touch_pending;
+
+/* Input only signals the worker. GPU MMIO and HFI stay under gGPULock. */
+void direct_gpu_touch(void)
+{
+    if (os_atomic_load(&state, acquire) == READY && !os_atomic_load(&stop_tick, acquire)) {
+        os_atomic_store(&gpu_touch_pending, true, release);
+        thread_wakeup((event_t)&gpu_touch_pending);
+    }
+}
 
 /* Keep GPU idle ticks independent of CPU boosts and SCMI round trips. */
 static void direct_gpu_tick(__unused void *arg, __unused wait_result_t result)
 {
     uint32_t profile = 0, ticks = 0;
+    uint64_t deadline;
     PE_parse_boot_argn("touch_lat", &profile, sizeof(profile));
+    clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
     while (!os_atomic_load(&stop_tick, acquire) && annibale_gpu_accepting()) {
-        assert_wait_timeout((event_t)&stop_tick, THREAD_UNINT, 50, NSEC_PER_MSEC);
+        assert_wait_deadline((event_t)&gpu_touch_pending, THREAD_UNINT, deadline);
+        if (os_atomic_load(&gpu_touch_pending, acquire) || os_atomic_load(&stop_tick, acquire)) {
+            thread_wakeup((event_t)&gpu_touch_pending);
+        }
         thread_block(THREAD_CONTINUE_NULL);
         if (os_atomic_load(&stop_tick, acquire)) break;
-        annibale_freeze_check(annibale_touch_last());
+        bool touched = os_atomic_xchg(&gpu_touch_pending, false, acquire);
+        if (!touched && mach_absolute_time() < deadline) continue;
         AnnibaleGPUIdleSpeed();
+        /* Early touches must neither postpone the watchdog nor advance the sample count. */
+        if (mach_absolute_time() < deadline) continue;
+        clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
+        annibale_freeze_check(annibale_touch_last());
         if (profile && ++ticks == 20) {
             char line[256];
             int32_t tenths = 0;
@@ -174,6 +194,7 @@ void hakios_ace6_gpu_inputs_init(void)
 void direct_gpu_stop(void)
 {
     os_atomic_store(&stop_tick, true, release);
+    thread_wakeup((event_t)&gpu_touch_pending);
 }
 void hakios_adreno_stop(void) { direct_gpu_stop(); }
 uint32_t hakios_adreno_core_mhz(void)
@@ -234,7 +255,9 @@ annibale_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 		return 0;
 	}
 	proc_selfname(name, sizeof(name));
-	annibale_tl("say %d %s: %s\n", proc_selfpid(), name, text);
+	/* A 255-byte sysctl payload plus its process prefix exceeds the 192-byte
+	 * touch timeline. Keep the terminating newline and Metal timing tail. */
+	direct_stats("say %d %s: %s\n", proc_selfpid(), name, text);
 	return 0;
 }
 

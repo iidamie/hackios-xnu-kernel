@@ -9,7 +9,7 @@ MiniIOMobileFramebuffer.cpp) and backboardd's GPU submissions (tl: Q) between th
   bw       ready -> the CPU copy beginning (the legacy `shown` field)
   C        copy beginning -> pixels in the panel's memory (done)
   panel_obs  done -> the observation of its hardware latch, an upper bound when tl: l is present
-  blocked  how long SwapEnd waited for the frame before to be copied (fb_queue=1)
+  blocked  actual queue-full time, estimated from the previous copy for legacy fb_queue=1 logs
 
 tl: l is emitted only after CTL_FLUSH reads clear. Its `at` field is the device-clock microsecond
 observation, which can be later than the latch itself. Its `frame` field is INTF_FRAME_COUNT. A valid
@@ -64,7 +64,8 @@ def gesture_windows(text):
     return [(at, at + (1800000 if y / 65535 < 0.05 else 600000)) for at, y in downs]
 
 
-def frames(swaps, shown, subs, latches, beat):
+def frames(swaps, shown, subs, latches, beat, admissions=None):
+    admissions = admissions or {}
     times = [t for t, _ in subs]
     rows = []
     for n in sorted(shown):
@@ -88,13 +89,16 @@ def frames(swaps, shown, subs, latches, beat):
             slots = round(interval / beat)
         if interval >= PAUSE_US:
             continue
-        returned = max(swaps[n - 1], shown[n - 2][2])
+        returned = admissions[n - 1][0] if n - 1 in admissions else max(swaps[n - 1], shown[n - 2][2])
+        if returned > swaps[n]:
+            continue
+        blocked = admissions[n][1] if n in admissions else max(0, done1 - swaps[n])
         k0, k1 = bisect.bisect_right(times, returned), bisect.bisect_right(times, swaps[n])
         first = times[k0] if k1 > k0 else swaps[n]
         rows.append(dict(t=t, I=interval, observed=observed, P=swaps[n] - returned, G=ready - max(first, ready1),
                          bw=copy_at - ready, C=done - copy_at,
                          panel_obs=latches[n][0] - done if n in latches else 0,
-                         blocked=max(0, done1 - swaps[n]), subs=k1 - k0,
+                         blocked=blocked, subs=k1 - k0,
                          words=sum(w for _, w in subs[k0:k1]), serialized=ready - swaps[n] < 500,
                          slots=slots, source='latch' if hardware else 'copy', counter=counter,
                          has_latch=n in latches))
@@ -119,7 +123,7 @@ def main():
         raise SystemExit(__doc__)
     beat = 1e6 / float(sys.argv[2]) if len(sys.argv) > 2 else 1e6 / 120
     text = summary.merged_log(summary.round_dir(sys.argv[1]) + '/run')
-    rows = frames(*parse(text), beat)
+    rows = frames(*parse(text), beat, summary.swap_admissions(text))
     if not rows:
         raise SystemExit("no animation frames: was touch_lat=1 set?")
     windows = gesture_windows(text)

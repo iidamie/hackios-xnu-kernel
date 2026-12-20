@@ -40,6 +40,25 @@ POST_SWIPE_IDLE_SECONDS = 15
 GPU_SERVICE_EXIT = 'ACE6 RUNTIME EXIT reason='
 
 
+def runtime_capture_plan(boot_args, return_timeout):
+    timer = re.search(r'(?:^|\s)loader_return_after=(\d+)(?:\s|$)', boot_args)
+    timer_seconds = int(timer[1]) if timer else 120
+    deadline_seconds = return_timeout or max(150, timer_seconds + 30)
+    capture_seconds = min(timer_seconds, deadline_seconds) if timer_seconds else deadline_seconds
+    return capture_seconds, deadline_seconds
+
+
+def validate_resident_arguments(manifest):
+    if manifest.get('ufs_mode') == 'root-ro':
+        words = manifest.get('boot_args', '').split()
+        # Ace6Ufs.c and DirectRamLog.inc require the explicit common-driver
+        # disable. Absence does not select the Ace 6 UFS root implementation.
+        for key, value in (('ufs', '0'), ('root_apfs', 'ufs_darwin')):
+            values = [word.split('=', 1)[1] for word in words if word.startswith(key + '=')]
+            if values != [value]:
+                raise ValueError(f'UFS resident root requires exactly one {key}={value}')
+
+
 def desktop_return_event(console, pattern):
     """Separate failures during rendering from clients losing a retired GPU."""
     running, exit_marker, _ = console.partition(GPU_SERVICE_EXIT)
@@ -274,16 +293,11 @@ def main():
     if not 0 < payload_size <= 64 << 20:
         ap.error('XNUP file must fit the 64 MiB staging window')
     manifest_path = args.payload.with_name(args.payload.name + '.json')
-    kernel_return_seconds = 120
     direct = False
     manifest = {}
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
         direct = manifest.get('graphics_backend') == 'direct-metal'
-        timed_return = re.search(r'(?:^|\s)loader_return_after=([1-9]\d*)(?:\s|$)',
-                                 manifest.get('boot_args', ''))
-        if timed_return:
-            kernel_return_seconds = int(timed_return[1])
         expected_root_size = manifest.get('resident_root_bytes')
         if expected_root_size is not None and root_size != expected_root_size:
             ap.error(f'XNUP manifest requires a resident root of {expected_root_size} bytes, got {root_size}')
@@ -298,6 +312,11 @@ def main():
             with args.payload.open('rb') as image:
                 if hashlib.file_digest(image, 'sha256').hexdigest() != expected_payload_hash:
                     ap.error('XNUP file does not match its manifest SHA-256')
+    capture_seconds, deadline_seconds = runtime_capture_plan(manifest.get('boot_args', ''), args.return_timeout)
+    try:
+        validate_resident_arguments(manifest)
+    except ValueError as error:
+        ap.error(str(error))
     if args.scenario_plan:
         expected_tap_hash = manifest.get('tap_script_sha256')
         if expected_tap_hash is None:
@@ -307,8 +326,8 @@ def main():
                 ap.error('tap script does not match the payload manifest')
     if not args.stage1.is_file():
         ap.error('missing stage1 image')
-    if args.active_return_after is not None and not 0 < args.active_return_after < kernel_return_seconds:
-        ap.error('--active-return-after must be between zero and the kernel return deadline')
+    if args.active_return_after is not None and not 0 < args.active_return_after < capture_seconds:
+        ap.error('--active-return-after must be between zero and the capture deadline')
     candidate_stage1 = args.payload.with_name('ace6-stage1-ramboot.json')
     if candidate_stage1.is_file():
         stage1_manifest = json.loads(candidate_stage1.read_text(encoding='utf-8'))
@@ -691,7 +710,7 @@ def main():
                     raise RuntimeError('firmware XNUP readback differs from the host')
         fastboot(RAM_SERIAL, 'oem', 'run')
         run_started = time.monotonic()
-        deadline = run_started + (args.return_timeout or max(150, kernel_return_seconds + 30))
+        deadline = run_started + deadline_seconds
         print('Loader accepted the run command; waiting for USB log return', flush=True)
         runtime_error = None
         if args.runtime_usb:
@@ -708,32 +727,32 @@ def main():
             leave_running = True
             return
         runtime_log_times = sorted({
-            *range(5, 21, 5), *range(30, kernel_return_seconds - 19, 15),
-            kernel_return_seconds - 20, kernel_return_seconds - 15,
-            kernel_return_seconds - 10, kernel_return_seconds - 5,
+            *range(5, 21, 5), *range(30, capture_seconds - 19, 15),
+            capture_seconds - 20, capture_seconds - 15,
+            capture_seconds - 10, capture_seconds - 5,
         })
-        runtime_log_times = [second for second in runtime_log_times if 0 < second < kernel_return_seconds]
-        runtime_frame_times = [30, 45, 60, 75, 85, 90, *range(94, kernel_return_seconds - 2, 2)]
+        runtime_log_times = [second for second in runtime_log_times if 0 < second < capture_seconds]
+        runtime_frame_times = [30, 45, 60, 75, 85, 90, *range(94, capture_seconds - 2, 2)]
         profile_direct = direct and 'touch_lat=1' in manifest.get('boot_args', '').split()
         wifi_run = bool(manifest.get('wifi_firmware'))
         if wifi_run and args.runtime_logs:
             # SpringBoard can fill the 64 KiB console tail between the default samples.
             # Capture the firmware handshake and wifid startup without injecting gestures.
             runtime_log_times = sorted(set(runtime_log_times) | {
-                tick / 2 for tick in range(12, min(80, kernel_return_seconds * 2))
-            } | set(range(40, min(115, kernel_return_seconds))))
+                tick / 2 for tick in range(12, min(80, capture_seconds * 2))
+            } | set(range(40, min(115, capture_seconds))))
         if profile_direct:
             # The device exposes only the most recent 64 KiB. Keep the event
             # timelines around both gestures and deduplicate them by device time.
             # Retain both halves of the busy SpringBoard startup window.
-            runtime_log_times = list(range(2, kernel_return_seconds))
-            runtime_log_times.extend(t + 0.5 for t in range(15, min(90, kernel_return_seconds)))
+            runtime_log_times = list(range(2, capture_seconds))
+            runtime_log_times.extend(t + 0.5 for t in range(15, min(90, capture_seconds)))
             runtime_log_times.sort()
-            if args.scenario_plan:
+            if args.scenario_plan or manifest.get('joint_performance', {}).get('swap_thread_accounting'):
                 # A busy frame timeline can overwrite a touch marker in under half a second.
-                runtime_log_times = list(range(2, min(20, kernel_return_seconds)))
-                runtime_log_times.extend(t / 4 for t in range(80, kernel_return_seconds * 4))
-            runtime_frame_times = list(range(21, kernel_return_seconds - 2, 3))
+                runtime_log_times = list(range(2, min(20, capture_seconds)))
+                runtime_log_times.extend(t / 4 for t in range(80, capture_seconds * 4))
+            runtime_frame_times = list(range(21, capture_seconds - 2, 3))
         runtime_log_saved = False
         next_match_check = 5
         stop_acknowledged = None

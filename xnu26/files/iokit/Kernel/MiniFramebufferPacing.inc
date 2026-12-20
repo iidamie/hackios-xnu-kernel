@@ -67,9 +67,8 @@ panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * 
  * fb_filter=2: nearest neighbour while frames come, and the frame on the panel drawn again bilinear once
  * no other has come for SETTLE_MS, so what stands still on the screen is the filtered picture. During a
  * page swipe every row changes and fb_rows saves nothing: scaling took 5.4 ms a frame bilinear
- * (kernel-12377-cmd38-bo14). The frame's surfaces stay held until it is settled or replaced; the settle
- * is skipped when a swap is already waiting, but one that arrives while it draws can find the surface
- * being drawn into by CoreAnimation again, for the length of that one drawing.
+ * (kernel-12377-cmd38-bo14). Retain the surface references across the idle interval,
+ * then recheck the backing's fence with a fresh read reservation before settling.
  */
 #define SETTLE_MS       40
 #define FAST_FRAMES     2
@@ -77,6 +76,28 @@ panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * 
 static unsigned fFastFrames = 0;
 static bool fFilterFrame = false;
 static uint32_t fStatSettleReused = 0;
+/* Reserve at SwapEnd, before the producer can recycle the surface. No GPU
+ * lock on the caller's path. MiniIOSurfaceDrawn synchronizes with a writer
+ * already publishing when the reservation was made. Layer references keep
+ * each pixel owner alive, including aliases and retained video underlays. */
+static void
+reserveDisplayReads(MiniIOSurface **surfaces)
+{
+	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
+		if (surfaces[i]) {
+			__atomic_add_fetch(&surfaces[i]->pixelOwner()->shownReading, 1u, __ATOMIC_ACQ_REL);
+		}
+	}
+}
+
+static void
+releaseDisplayReads(MiniIOSurface **surfaces)
+{
+	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
+		if (surfaces[i]) MiniIOSurfaceDisplayDone(surfaces[i]->pixelOwner());
+	}
+}
+
 static uint32_t shownDrawn[SWAP_LAYERS] = { 0 };
 static uint64_t lastFrame = 0;
 
@@ -132,15 +153,23 @@ IOMobileFramebuffer::presenter(void)
 			} else if (IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
 			    fSwapsWaiting == 0) {
 				IOLockUnlock(fSwapLock);
+				/* Do not pin the previous frame through the idle interval. Reacquire
+				 * before checking its version, skipping any in-flight replacement. */
+				reserveDisplayReads(surfaces);
 				bool reused = false;
 				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-					reused = reused || (surfaces[layer] != NULL && surfaces[layer]->drawn != shownDrawn[layer]);
+					MiniIOSurface *s = surfaces[layer];
+					if (s && (!MiniIOSurfaceDrawn(s, 0, true) || s->pixelOwner()->drawn != shownDrawn[layer])) {
+						reused = true;
+						break;
+					}
 				}
 				if (reused) {
 					fStatSettleReused++;
 				} else {
 					settle(swap, surfaces);
 				}
+				releaseDisplayReads(surfaces);
 				drop_surfaces(surfaces);
 				unsettled = false;
 				IOLockLock(fSwapLock);
@@ -155,15 +184,12 @@ IOMobileFramebuffer::presenter(void)
 
 			fFastFrames = (lastFrame != 0 && now - lastFrame <= settleTicks) ? fFastFrames + 1 : 0;
 			fFilterFrame = fFastFrames < FAST_FRAMES;
-			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
-			}
 			fDrewNearest = false;
-			show(swap, surfaces);
+			bool completed = show(swap, surfaces);
+			/* A failed swap has no valid set of source stamps for an idle redraw. */
+			unsettled = completed && gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
 			lastFrame = mach_absolute_time();
 		}
-		/* (a frame that drew nothing leaves the rows of the one before, so an unsettled panel stays so) */
-		unsettled = gFilter == 2 && !fFilterFrame && (unsettled || fDrewNearest);
 		if (unsettled) {
 			clock_interval_to_deadline(SETTLE_MS, kMillisecondScale, &deadline);
 		} else {
@@ -194,6 +220,7 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 		return;
 	}
 	fBase = target;
+	if (flip.ready) noteLatch(began);
 	fSettling = true;
 	fRowHashRows = 0;
 	/* A filtered redraw needs the same underlays and alpha composition. */

@@ -28,22 +28,81 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import summary
 
 
-def touch_periods(text):
+def gpu_depth_report(text, scenes, describe):
+    """Count concurrent waits for one EOP. Each segment has its own marker pairs."""
+    waits = {}
+    admissions = set()
+    for index, segment in enumerate(text.split('\n--- snapshot discontinuity ---\n')):
+        starts = {}
+        marker = (r'tl: ([Dd]) (\d+) (\d+) target (\d+) '
+                  r'(?:inflight \d+ depth \d+|(\d+)) at (\d+)')
+        for kind, pid, tid, fence, duration, stamp in re.findall(marker, segment):
+            key = pid, tid, fence
+            if kind == 'D':
+                starts[key] = int(stamp)
+            elif key in starts and duration:
+                start = starts.pop(key)
+                end = int(stamp)
+                if start < end and end - start <= int(duration) + 1:
+                    waits.setdefault((fence, start, end, pid, tid), index)
+        admissions.update(tuple(int(v, 0) for v in m) for m in re.findall(
+            r'tl: admission (\d+) start (\d+) head (\d+) end (\d+) status (0x[0-9a-f]+|0)\b', segment))
+
+    def summarize(events):
+        active, previous = {}, None
+        peaks = []
+        # Snapshots around a USB gap can cover overlapping time ranges.
+        ordered = sorted(events, key=lambda item: (item[1], item[0]))
+        for (fence, start, end, pid, tid), index in ordered:
+            if previous != (index, fence) or start >= max(active.values()):
+                active.clear()
+                previous = index, fence
+                peaks.append(0)
+            for owner in [owner for owner, until in active.items() if until <= start]:
+                del active[owner]
+            active[pid, tid] = end
+            peaks[-1] = max(peaks[-1], len({owner[0] for owner in active}))
+        return dict(waits=len(events), cross_process_groups=sum(n > 1 for n in peaks),
+                    max_processes=max(peaks, default=0))
+
+    for scene in scenes:
+        if scene['status'] == 'complete':
+            scene['gpu']['depth'] = summarize([(row, index) for row, index in waits.items()
+                                               if scene['begin_us'] <= row[1] < row[2] <= scene['end_us']])
+    report = summarize(waits.items())
+    valid = [(head - start, end - start, status) for _, start, head, end, status in admissions
+             if start <= head <= end]
+    report['contended'] = dict(queue=describe([a for a, _, _ in valid]),
+                               total=describe([b for _, b, _ in valid]), failures=sum(s != 0 for _, _, s in valid))
+    return report
+
+
+def touch_contacts(text):
+    # A release after a USB gap may belong to a reused finger slot.
+    contacts = []
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        contacts.extend(segment_contacts(segment))
+    return sorted(contacts, key=lambda p: p[0])
+
+
+def segment_contacts(text):
     touches = sorted({(int(m.group(5)), int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
                       for m in re.finditer(r'tl: p (\d+) (\d+) (\d+) (\d+) at (\d+)', text)})
     periods, down = [], {}
     for at, typ, finger, x, y in touches:
         if typ == 1:
-            down[finger] = (at, (x, y), [])
+            down[finger] = [(at, x, y)]
         elif typ == 2 and finger in down:
-            start, position, moved = down[finger]
-            if position != (x, y):
-                moved.append(at)
-                down[finger] = (start, (x, y), moved)
+            if down[finger][-1][1:] != (x, y):
+                down[finger].append((at, x, y))
         elif typ == 3 and finger in down:
-            start, _, moved = down.pop(finger)
-            periods.append((start, at, moved))
-    return sorted(periods, key=lambda p: p[0])
+            points = down.pop(finger)
+            periods.append((points[0][0], at, points))
+    return periods
+
+
+def touch_periods(text):
+    return [(start, end, [point[0] for point in points[1:]]) for start, end, points in touch_contacts(text)]
 
 
 def source_spans(text, shown):
@@ -54,7 +113,8 @@ def source_spans(text, shown):
         spans[swap].add((begin, end, layers))
         suffix = match[5].strip()
         if suffix:
-            detail = re.match(r'dirty (\d+) draw (\d+) mode (unchanged|inline|helper|dpu) band (\d+)(?:\s|$)', suffix)
+            detail = re.match(r'dirty (\d+) draw (\d+) mode (unchanged|dpu|blend_dpu|rgb_dpu|rgb_hybrid|(?:(?:blend|yuv)_)?(?:inline|helper)) '
+                              r'band (\d+)(?:\s|$)', suffix)
             rows[swap].add(detail.groups() if detail else None)
     result = {}
     split = {}
@@ -65,8 +125,13 @@ def source_spans(text, shown):
         ready, start, done = shown[swap]
         if ready <= start <= begin <= end <= done and layers <= 15:
             result[swap] = (begin - start, end - begin, done - end, layers)
-            if layers == 1 and len(rows[swap]) == 1 and None not in rows[swap]:
+            if layers and len(rows[swap]) == 1 and None not in rows[swap]:
                 dirty, draw, mode, band = next(iter(rows[swap]))
+                if mode.startswith(('blend_', 'rgb_')):
+                    if not layers & (layers - 1):
+                        continue
+                elif layers != 1 and not mode.startswith('yuv_'):
+                    continue
                 dirty, draw, band = int(dirty), int(draw), int(band)
                 other = end - begin - dirty - draw
                 if other >= 0 and (mode != 'unchanged' or draw == band == 0):
@@ -77,6 +142,7 @@ def source_spans(text, shown):
 def analyze(text, moving=True, hz=120):
     beat = 1e6 / hz
     swaps = {int(m.group(1)): int(m.group(2)) for m in re.finditer(r'tl: s (\d+) \d+ \d+ \S+ at (\d+)', text)}
+    admissions = summary.swap_admissions(text)
     begins = collections.defaultdict(set)
     for match in re.finditer(r'tl: b (\d+) \d+ \d+ backboardd at (\d+)(?=\s|$)', text):
         begins[int(match[1])].add(int(match[2]))
@@ -130,7 +196,12 @@ def analyze(text, moving=True, hz=120):
                                                  if s[1] != 'backboardd')
             if n in swaps and n - 1 in swaps and n in shown and n - 1 in shown:
                 ready, copy_at, done = shown[n]
-                returned = max(swaps[n - 1], shown[n - 2][2]) if n - 2 in shown else swaps[n - 1]
+                if n - 1 in admissions:
+                    returned = admissions[n - 1][0]
+                else:
+                    returned = max(swaps[n - 1], shown[n - 2][2]) if n - 2 in shown else swaps[n - 1]
+                if returned > swaps[n]:
+                    continue
                 k0, k1 = bisect.bisect_right(sub_t, returned), bisect.bisect_right(sub_t, swaps[n])
                 mine = [s for s in subs[k0:k1] if s[1] == 'backboardd']
                 first = mine[0][0] if mine else swaps[n]
@@ -207,7 +278,7 @@ def main():
                         selected_rows = [r for r in group if not labels or labels[r['period']] == scene]
                         parts = [r['row_split'] for r in selected_rows if 'row_split' in r]
                         counts = collections.Counter(p[3] for p in parts)
-                        print(f'    {scene}: RGB rows {len(parts)}/{len(selected_rows)}; {dict(counts)}')
+                        print(f'    {scene}: timed draws {len(parts)}/{len(selected_rows)}; {dict(counts)}')
                         for mode in sorted(counts):
                             fields = zip(*(p[:3] + (p[4],) for p in parts if p[3] == mode))
                             dirty, draw, other, band = map(statistics.median, fields)

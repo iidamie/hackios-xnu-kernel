@@ -34,7 +34,7 @@ uint64_t desktopCaptureSequence;
 void
 captureDesktopFrame(const uint8_t *base, uint32_t width, uint32_t height,
     uint32_t stride, uint32_t swap, uint32_t drawn, uint32_t fresh, uint32_t flags,
-    uint32_t underruns, uint32_t lateFlushes, MiniIOSurface **surfaces,
+    bool l10r, uint32_t underruns, uint32_t lateFlushes, MiniIOSurface **surfaces,
     const DesktopSurfaceStamp *stamps)
 {
 	auto *lock = __atomic_load_n(&desktopCaptureLock, __ATOMIC_ACQUIRE);
@@ -56,13 +56,15 @@ captureDesktopFrame(const uint8_t *base, uint32_t width, uint32_t height,
 		frame.layers[layer] = { surfaces[layer] ? surfaces[layer]->sid : 0,
 			stamp.pid, stamp.generation, stamp.token };
 	}
-	// Sample the destination that the presenter wrote, in native panel
-	// coordinates. BGRA words become little-endian RGB565 for transfer.
+	// Sample the actual scanout layout, including the pre-QSEED source.
 	for (unsigned y = 0; y < DesktopCaptureHeight; y++) {
 		const auto *row = reinterpret_cast<const volatile uint32_t *>(
 		    base + (size_t)(y * (uint64_t)height / DesktopCaptureHeight) * stride);
 		for (unsigned x = 0; x < DesktopCaptureWidth; x++) {
-			const uint32_t pixel = row[x * (uint64_t)width / DesktopCaptureWidth];
+			uint32_t sx = x * (uint64_t)width / DesktopCaptureWidth;
+			uint32_t pixel = row[sx];
+			if (dpuMix.active) pixel = dpu_mix_sample(sx, y * (uint64_t)height / DesktopCaptureHeight, pixel);
+			if (l10r) pixel = dpu_scale_l10r_to_bgra(pixel);
 			frame.pixels[y * DesktopCaptureWidth + x] =
 			    ((pixel >> 8) & 0xf800) | ((pixel >> 5) & 0x07e0) | ((pixel >> 3) & 0x001f);
 		}

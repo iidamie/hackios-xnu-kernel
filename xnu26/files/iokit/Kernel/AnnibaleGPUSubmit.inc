@@ -110,6 +110,157 @@ AnnibaleGPUUserClient::submitQueueQuery(struct msm_submitqueue_query * query, ui
 	return query->param == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
+/* K90 BoardGPU uses MSM access flags to distinguish readers. Unannotated
+ * buffers retain legacy write semantics. An explicit track also changes the
+ * fence the presenter will consume, so serialize it with display reads. */
+static bool
+gpuUpdatesDisplay(uint32_t flags)
+{
+	return (flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) || !(flags & MSM_SUBMIT_BO_READ);
+}
+
+void
+MiniIOSurfaceDisplayDone(MiniIOSurface *owner)
+{
+	if (__atomic_sub_fetch(&owner->shownReading, 1u, __ATOMIC_SEQ_CST) != 0 ||
+	    !__atomic_exchange_n(&owner->shownWake, false, __ATOMIC_SEQ_CST)) {
+		return;
+	}
+	/* Only contended releases need the GPU lock. The writer holds it from
+	 * arming shownWake through the atomic unlock-and-sleep. */
+	IOLockLock(gGPULock);
+	IOLockWakeup(gGPULock, &owner->shownReading, false);
+	IOLockUnlock(gGPULock);
+}
+
+/* Re-resolve handles after every unlock. No pointer obtained from a GPU
+ * handle may be dereferenced after sleeping, even on a spurious wakeup. */
+template <typename FindReader>
+static IOReturn
+gpuWaitForDisplay(FindReader findReader, uint64_t began)
+{
+	uint64_t start = 0, deadline = 0;
+	IOReturn status = kIOReturnSuccess;
+	uint32_t sid = 0;
+	while (MiniIOSurface *owner = findReader()) {
+		if (!start) {
+			start = mach_absolute_time();
+			sid = owner->sid;
+			nanoseconds_to_absolutetime((uint64_t)GPU_PATIENCE_MS * NSEC_PER_MSEC, &deadline);
+			deadline += began;
+		}
+		if (mach_absolute_time() >= deadline) {
+			status = kIOReturnTimeout;
+			break;
+		}
+		__atomic_store_n(&owner->shownWake, true, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&owner->shownReading, __ATOMIC_SEQ_CST)) continue;
+		IOLockSleepDeadline(gGPULock, &owner->shownReading, deadline, THREAD_UNINT);
+		if (gGPUStopping || gGPUReported) {
+			status = kIOReturnNotReady;
+			break;
+		}
+	}
+	if (start && gWaitLines) {
+		uint64_t start_ns, end_ns;
+		absolutetime_to_nanoseconds(start, &start_ns);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &end_ns);
+		annibale_tl("tl: reuse tid %llu sid %u from %llu until %llu status %u\n",
+		    (unsigned long long)thread_tid(current_thread()), sid, start_ns / 1000, end_ns / 1000, (unsigned)status);
+	}
+	return status;
+}
+
+struct gpu_submit_waiter {
+	gpu_submit_waiter *next;
+};
+
+static struct {
+	gpu_submit_waiter *head, *tail;
+} gSubmitQueues[ADRENO8_CONTEXT_SLOTS];
+
+/* Held on entry and return: gGPULock. Only the head of each hardware
+ * context waits on EOP. If several clients wait on the same depth target,
+ * the first publication consumes the free entry and the others stall in
+ * context_wait_slot() with the driver lock held. Keep the head while
+ * waiting for display reads too, so nobody can consume the admitted slot.
+ * The successor cannot reacquire gGPULock until this caller publishes or
+ * rejects its request. Its target is fixed once it reaches the head. */
+template <typename FindReader>
+static IOReturn
+gpuSubmitRoom(int32_t slot, FindReader findReader, uint64_t began)
+{
+	if (slot < 0 || (uint32_t)slot >= ADRENO8_CONTEXT_SLOTS || gGPUStopping || gGPUReported) {
+		return kIOReturnNotReady;
+	}
+	auto &queue = gSubmitQueues[slot];
+	const uint32_t depth = adreno8_context_depth();
+	gpu_submit_waiter waiter = {};
+	uint64_t queued = 0, admitted = 0;
+	uint64_t patience = GPU_PATIENCE_MS;
+	if (queue.tail) {
+		queued = mach_absolute_time();
+		queue.tail->next = &waiter;
+		queue.tail = &waiter;
+		while (queue.head != &waiter) {
+			IOLockSleep(gGPULock, &waiter, THREAD_UNINT);
+		}
+		/* The FIFO and EOP share a single timeout. A blocked GPU must
+		 * not cost another five seconds for each queued submitter. */
+		admitted = mach_absolute_time();
+		uint64_t queued_ns;
+		absolutetime_to_nanoseconds(admitted - queued, &queued_ns);
+		uint64_t elapsed = queued_ns / NSEC_PER_MSEC;
+		patience = elapsed < patience ? patience - elapsed : 0;
+	}
+	IOReturn status = kIOReturnSuccess;
+	if (gGPUStopping || gGPUReported || !annibale_gpu_context_healthy(slot)) {
+		status = kIOReturnNotReady;
+	} else if (!patience) {
+		status = kIOReturnTimeout;
+	} else {
+		uint32_t target = annibale_gpu_depth_target(slot, depth);
+		if (target && !annibale_gpu_done(target)) {
+			if (!queue.head) queue.head = queue.tail = &waiter;
+			uint64_t depthBegan = mach_absolute_time();
+			depthWaitEntry(slot, target, depth);
+			bool done = gpuWait(target, patience);
+			depthWaitExit(target, depthBegan);
+			if (gGPUStopping || gGPUReported || !annibale_gpu_context_healthy(slot)) {
+				status = kIOReturnNotReady;
+			} else if (!done) {
+				status = kIOReturnTimeout;
+			}
+		}
+	}
+	if (status == kIOReturnSuccess) {
+		if (!queue.head) queue.head = queue.tail = &waiter;
+		status = gpuWaitForDisplay(findReader, began);
+		if (gGPUStopping || gGPUReported || !annibale_gpu_context_healthy(slot)) {
+			status = kIOReturnNotReady;
+		}
+	}
+	if (gWaitLines && queued) {
+		/* D/d measures the EOP wait alone. Include time behind other
+		 * submitters in the per-context admission measurement. */
+		uint64_t start_ns, head_ns, end_ns;
+		absolutetime_to_nanoseconds(queued, &start_ns);
+		absolutetime_to_nanoseconds(admitted, &head_ns);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &end_ns);
+		annibale_tl("tl: admission %d start %llu head %llu end %llu status %#x\n", slot,
+		    start_ns / 1000, head_ns / 1000, end_ns / 1000, (unsigned)status);
+	}
+	if (queue.head) {
+		queue.head = waiter.next;
+		if (queue.head) {
+			IOLockWakeup(gGPULock, queue.head, true);
+		} else {
+			queue.tail = nullptr;
+		}
+	}
+	return status;
+}
+
 /* Submission validation precedes cache maintenance and backend publication. */
 IOReturn
 AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_stat * io)
@@ -155,49 +306,31 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	}
 	acq = ioLock(io, kMsmGemSubmit);
 	roomed = mach_absolute_time();
-	/*
-	 * The A830's queue holds adreno8_context_depth() submissions ahead of the GPU. With that many
-	 * outstanding, the backend would wait for the oldest with this lock held, and every other
-	 * buffer request and the display's driver with it; gpuWait() lets go of the lock meanwhile.
-	 *
-	 * The fence waited for is fixed once, here: the core retires in order, so `target` retiring
-	 * means at most depth - 1 of the submissions this one was behind are still outstanding --
-	 * the room this one needs. Re-reading annibale_gpu_last() on every round instead (as this
-	 * loop did) made the target advance with every submission another program made while
-	 * gpuWait() slept: with work arriving faster than the core retires it, the wait outlasted
-	 * the flood itself and one ioctl could be held for tens of milliseconds. Submissions made
-	 * meanwhile are throttled by their own waits, and should more of them crowd in anyway, the
-	 * backend's own depth check (adreno8_context_submit) is the backstop.
-	 */
-	slot = submitQueueSlot(request->queueid);
-	{ /* (a scope of its own: the early exits above jump to the end of the function) */
-		uint32_t depth = a830 ? adreno8_context_depth() : 0, target = 0;
-
-		if (depth != 0 && !gGPUReported && annibale_gpu_context_healthy(slot)) {
-			target = annibale_gpu_depth_target(slot, depth);
-		}
-		uint64_t depthBegan = mach_absolute_time();
-		bool depthWaited = target != 0 && !annibale_gpu_done(target);
-
-		if (depthWaited) {
-			depthWaitEntry(target, depth);
-		}
-		while (target != 0 && !gGPUReported && annibale_gpu_context_healthy(slot) && !annibale_gpu_done(target)) {
-			if (!gpuWait(target, GPU_PATIENCE_MS)) {
-				break;                          /* (the backend's own wait says what is wrong) */
+	{
+		int32_t assigned = submitQueueSlot(request->queueid);
+		slot = a830 && assigned < 0 ? (int32_t)annibale_gpu_caller_slot() : assigned;
+		auto findReader = [&]() -> MiniIOSurface * {
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				if (!gpuUpdatesDisplay(bos[i].flags)) continue;
+				struct gpu_buffer *b = buffer(bos[i].handle);
+				if (!b || !b->surface) continue;
+				MiniIOSurface *owner = b->surface->pixelOwner();
+				if (__atomic_load_n(&owner->shownReading, __ATOMIC_ACQUIRE)) return owner;
 			}
-		}
-		if (depthWaited) {
-			depthWaitExit(target, depthBegan);
+			return nullptr;
+		};
+		IOReturn room = a830 ? gpuSubmitRoom(slot, findReader, roomed) : gpuWaitForDisplay(findReader, roomed);
+		/* Queue close and GPU shutdown can run during either sleep. Keep the
+		 * lock from this validation through publication and fence updates. */
+		if (room != kIOReturnSuccess || gGPUStopping || gGPUReported || !annibale_gpu_context_healthy(slot) ||
+		    (assigned >= 0 && submitQueueSlot(request->queueid) != assigned)) {
+			ioUnlock(io, acq);
+			ret = room != kIOReturnSuccess ? room : kIOReturnNotReady;
+			goto out;
 		}
 	}
 	gGPUStat.rooming += mach_absolute_time() - roomed;
 	seg_room = mach_absolute_time();
-	if (gGPUReported || !annibale_gpu_context_healthy(slot)) {
-		ioUnlock(io, acq);
-		ret = kIOReturnNotReady;
-		goto out;
-	}
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
 
@@ -317,18 +450,19 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		request->fence_fd = -1;
 	}
 	/*
-	 * The surfaces named are being drawn into, or read, until this submission is done: the
-	 * display's driver waits for that before it puts one on the panel (MiniIOSurfaceDrawn()).
-	 * (freedreno names every buffer for reading and writing alike, so which it is cannot be
-	 * told; the last submission of a frame names the surface the frame is drawn into.)
+	 * All buffer uses matter for retirement and CPU_PREP. A read-only
+	 * submission must not move the display's wait target forward.
 	 */
 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
+		uint32_t flags = bos[i].flags;
 
 		if (b != NULL) {
 			b->fence = request->fence;
 			if (b->surface != NULL) {
-				b->surface->drawn = request->fence;
+				MiniIOSurface *owner = b->surface->pixelOwner();
+				owner->lastAccess = request->fence;
+				if (gpuUpdatesDisplay(flags)) owner->drawn = request->fence;
 			}
 		}
 	}

@@ -534,12 +534,17 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	/* the writes, without the lock */
 	error = l != NULL ? apfs_w_io_write(&rm->rm_dev, rm->rm_w.bs, l) : 0;
 	rw_lock_at(rm, "rw_commit (after the writes)");
-	apfs_w_io_done(&rm->rm_w, l, error);
+	int completion_error = apfs_w_io_done(&rm->rm_w, l, error);
 	if (error != 0) {
 		rm->rm_broken = true;
 		rm->rm_broken_why = "a commit's writes";
 		printf("apfs-rw: a commit's writes failed (%d): nothing more is written to this volume; it stays as the last "
 		    "commit whose writes went out\n", error);
+	} else if (completion_error != 0) {
+		error = completion_error;
+		rm->rm_broken = true;
+		rm->rm_broken_why = "reclaiming committed blocks";
+		printf("apfs-rw: reclaim after commit failed (%d), further writes stopped\n", error);
 	} else {
 		apfs_w_trim(&rm->rm_w, APFS_RW_KEEP_BLOCKS);
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);

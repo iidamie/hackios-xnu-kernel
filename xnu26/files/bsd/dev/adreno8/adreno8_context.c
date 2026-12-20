@@ -569,6 +569,7 @@ adreno8_context_drained(const char *what, uint32_t limit_us)
 		if (context_failed || waited >= limit_us) return false;
 		adreno8_sleep_us(100);
 	}
+	if (!limit_us) return adreno8_gpu_idle_now();
 	return adreno8_gpu_wait_idle(what) || context_fail("external buffer idle");
 }
 

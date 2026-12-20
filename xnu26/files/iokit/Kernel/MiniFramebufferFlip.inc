@@ -5,8 +5,10 @@
  * application opening) can show torn. With fb_flip=2 the boot framebuffer (A) and a buffer of the
  * same layout placed after it in the continuous-splash region (B) take turns: a frame is drawn into
  * the one not on screen, the source pipes are pointed at it, and the controller takes the new
- * address at the start of a refresh. The loader's screenshots read A, so while B is on screen they
- * show the frame before it, or one being drawn.
+ * address at the start of a refresh. fb_flip=3 adds a native scratch slot on PLQ110 so that
+ * full-frame drawing can overlap the previous flip. fb_flip=4 pairs each native buffer with
+ * a separate NV12 underlay on PLQ110. Full RGB frames can borrow the idle
+ * underlay pair as slot C. Only one CTL update may be pending.
  *
  * fb_flip=1 only looks: the register clocks turned on where they are off, then what the loader left
  * running (CTL paths, source pipes, layer mixers, interfaces) and how far the interfaces' frame
@@ -70,6 +72,9 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_SPLASH_PHYS        0xfc800000UL    /* DT splash_region, 43 MiB */
 #define FLIP_SPLASH_SIZE        0x2b00000UL
 #define FLIP_PIPES              10u
+#define FLIP_ACE6_ROW_BYTES     (1272u * 4u)
+#define FLIP_ACE6_PITCH         5120u    /* backboardd's native BGRA imports */
+#define FLIP_ACE6_ROWS          2800u
 
 static const struct {
 	const char *    name;
@@ -86,10 +91,14 @@ static struct {
 	vm_offset_t     dispcc;
 	uint32_t        ctl, pipes, flush, intf;
 	uint32_t        offset[FLIP_PIPES];     /* where each pipe reads, from the start of a buffer */
-	uint64_t        pa[2];                  /* A, the boot framebuffer, and B */
-	uint8_t *       va[2];
+	uint64_t        pa[3];                  /* A, the boot framebuffer, B and optional C */
+	uint8_t *       va[3];
 	uint32_t        bytes, slot_bytes, rows;
+	bool            padded;                 /* B/C use the IOSurface pitch, A keeps the boot layout */
 	int             shown;                  /* the buffer the pipes were last pointed at */
+	int             previous;               /* still fetched until the pending flush retires */
+	bool            was_mixed;              /* previous scanout also owns the auxiliary plane */
+	bool            rgb_triple;             /* current draw uses the RGB rotation */
 	bool            ready, needStart, pending, drew;
 	int32_t         band0, band1;           /* the panel rows this frame changed */
 	int32_t         stale0, stale1;         /* the rows the buffer off screen lacks: what the last flip changed */
@@ -256,22 +265,24 @@ static bool
 flip_taken(uint32_t limit_us, bool may_sleep)
 {
 	flip.taken_valid = false;
-	for (uint32_t waited = 0; waited < limit_us; waited += may_sleep && waited >= 200 ? 1000 : 50) {
+	/* IOSleep can resume late under load. Charge the actual elapsed time,
+	 * including preemption. The zero-budget probe remains a single read. */
+	uint64_t started = limit_us ? mach_absolute_time() : 0;
+	for (;;) {
 		if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0) {
 			flip_note_taken();
 			return true;
 		}
+		if (!limit_us) return false;
+		uint64_t waited = micros(mach_absolute_time() - started);
+		if (waited >= limit_us) return false;
 		if (may_sleep && waited >= 200) {
 			IOSleep(1);
 		} else {
-			delay(50);
+			uint32_t left = limit_us - (uint32_t)waited;
+			delay(left < 50 ? left : 50);
 		}
 	}
-	if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0) {
-		flip_note_taken();
-		return true;
-	}
-	return false;
 }
 
 /* The latch observed by flip_target, consumed once by the presenter. A timeout has no reading. */
@@ -287,6 +298,30 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
 	flip.pending_swap = 0;
 	flip.taken_valid = false;
 	return true;
+}
+
+/* The presenter owns the pending update. A successful poll retires the
+ * watchdog for this swap, even when the queue never goes idle. */
+static bool
+flip_retire(uint32_t limit_us)
+{
+	if (!flip.pending) return true;
+	if (!flip_taken(limit_us, limit_us != 0)) return false;
+	flip.pending = false;
+	flip.watch_began = 0;
+	/* CTL_FLUSH has retired. The loader can now sample this slot with
+	 * its matching geometry, before the next frame changes either. */
+	dpu_scale_report_scanout(flip.pa[flip.shown]);
+	return true;
+}
+
+/* The last two consecutive slots can still be fetched by the DPU. With
+ * two slots the caller must retire the previous update before writing. */
+static unsigned
+flip_next_slot(void)
+{
+	if (!flip.ready) return 0;
+	return flip.rgb_triple ? (flip.shown + 1) % 3 : (flip.shown ^ 1);
 }
 
 /*
@@ -307,13 +342,28 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
 #define FLIP_WATCH_KICK_MS      1000        /* a stuck flip is pointed again this often */
 #define FLIP_WATCH_CEASE_MS     8000        /* after this much pointing again, stop writing the ctl */
 
+static uint32_t
+flip_native_stride(unsigned which, uint32_t boot_stride)
+{
+	return flip.padded && which != 0 ? FLIP_ACE6_PITCH : boot_stride;
+}
+
+static bool dpu_mix_addresses(unsigned which);
+
 /* The pipes onto buffer WHICH, taken at the next refresh. */
 static void
 flip_program(int which)
 {
 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
-	for (unsigned p = 0; p < FLIP_PIPES; p++) {
-		if (flip.pipes & (1u << p)) {
+	if (!dpu_mix_addresses(which)) {
+		for (unsigned p = 0; p < FLIP_PIPES; p++) {
+			if (!(flip.pipes & (1u << p))) continue;
+			/* Change pitch and address in the same shadow update, after
+			 * retirement. A watchdog retry replays the same pair. */
+			if (flip.padded) {
+				flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_YSTRIDE0,
+				    flip_native_stride(which, FLIP_ACE6_ROW_BYTES));
+			}
 			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (flip.pa[which] + flip.offset[p]));
 		}
 	}
@@ -328,7 +378,6 @@ flip_point(int which)
 {
 	flip_program(which);
 	flip.shown = which;
-	dpu_scale_report_scanout(flip.pa[which]);
 }
 
 static bool flip_resume_probe_locked(const char * reason, bool retry_brightness);
@@ -337,6 +386,7 @@ static bool flip_resume_probe(const char * reason);
 #include "MiniFramebufferDim.inc"
 #include "MiniFramebufferDCS.inc"
 #include "MiniFramebufferDpuScale.inc"
+#include "MiniFramebufferDpuMix.inc"
 
 /*
  * A stuck flip pointed again, in two writes: the flip itself first (a SRC write that never
@@ -359,8 +409,53 @@ flip_kick(void)
 	}
 }
 
+/* PLQ110 has 43 MiB of continuous splash. Both pitches fit 14 MiB slots.
+ * A horizontal split may be encoded in SRC_XY or the base address. */
 static void
-flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
+flip_map_third(void)
+{
+	uint64_t c = (flip.pa[1] + flip.slot_bytes + 0xfffffULL) & ~0xfffffULL;
+	if (flip.pa[0] != FLIP_SPLASH_PHYS || flip.rows != FLIP_ACE6_ROWS ||
+	    flip.bytes != FLIP_ACE6_ROW_BYTES * flip.rows || c + flip.slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) return;
+	bool padded = flip.slot_bytes == FLIP_ACE6_PITCH * flip.rows && flip.pipes == 3u;
+	const uint32_t left = FLIP_MDP + flipPipe[0].base;
+	const uint32_t half = FLIP_ACE6_ROW_BYTES / 8u;
+	for (unsigned p = 0; p < FLIP_PIPES; ++p) {
+		uint32_t b = FLIP_MDP + flipPipe[p].base;
+		if (flip.pipes & (1u << p)) {
+			uint32_t size = flip_rd(b + FLIP_SSPP_SRC_SIZE);
+			uint32_t xy = flip_rd(b + FLIP_SSPP_SRC_XY);
+			uint32_t pixels = (size & 0xffffu) + (xy & 0xffffu);
+			uint32_t lines = (size >> 16) + (xy >> 16);
+			if ((flip.offset[p] & 3u) || flip_rd(b + FLIP_SSPP_YSTRIDE0) != FLIP_ACE6_ROW_BYTES ||
+			    !(size & 0xffffu) || !(size >> 16) || pixels > 1272 || lines > flip.rows ||
+			    flip.offset[p] + (lines - 1) * FLIP_ACE6_ROW_BYTES + pixels * 4u > flip.bytes) return;
+			if (padded && (size != (flip.rows << 16 | half) || xy + flip.offset[p] / 4u != p * half ||
+			    flip_rd(b + FLIP_SSPP_OUT_SIZE) != size || flip_rd(b + FLIP_SSPP_OUT_XY) != p * half ||
+			    flip_rd(b + FLIP_SSPP_SRC_FORMAT) != flip_rd(left + FLIP_SSPP_SRC_FORMAT) ||
+			    flip_rd(b + FLIP_SSPP_SRC_UNPACK_PATTERN) != flip_rd(left + FLIP_SSPP_SRC_UNPACK_PATTERN) ||
+			    flip_rd(b + FLIP_SSPP_OP_MODE) != flip_rd(left + FLIP_SSPP_OP_MODE) ||
+			    (flip_rd(b + FLIP_QSEED3_OFFSET + FLIP_QSEED3_OP_MODE) & FLIP_QSEED3_OP_ENABLE))) {
+				padded = false;
+			}
+		} else {
+			uint32_t addr = flip_rd(b + FLIP_SSPP_SRC0_ADDR);
+			if (addr >= c && addr < c + flip.slot_bytes) return;
+		}
+	}
+	for (uint64_t at = c; at < c + flip.slot_bytes; at += PAGE_SIZE) {
+		if (pmap_valid_address(at)) return;
+	}
+	flip.va[2] = (uint8_t *)ml_io_map_wcomb((vm_offset_t)c, flip.slot_bytes);
+	if (flip.va[2]) {
+		flip.pa[2] = c;
+		flip.padded = padded;
+		flip.rgb_triple = true;
+	}
+}
+
+static void
+flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows, bool full_frames)
 {
 	uint64_t b;
 
@@ -377,6 +472,10 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	}
 	flip_look(fb);
 	uint32_t slot_bytes = (gDpuScale != 0 && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;
+	if (gFlip == 3 && full_frames && !gDpuScale && fb == FLIP_SPLASH_PHYS &&
+	    rows == FLIP_ACE6_ROWS && bytes == FLIP_ACE6_ROW_BYTES * rows) {
+		slot_bytes = FLIP_ACE6_PITCH * rows;
+	}
 
 	b = (fb + slot_bytes + 0xfffff) & ~0xfffffULL;
 	if (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
@@ -404,7 +503,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	if (gFBIdleProbe != 0) {
 		__atomic_store_n(&gFBIdleProbeIntf, flip.intf, __ATOMIC_RELEASE);
 	}
-	for (uint64_t at = fb + ((bytes + 0xfffffULL) & ~0xfffffULL); at < b + slot_bytes; at += 0x100000) {
+	for (uint64_t at = fb + ((bytes + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)); at < b + slot_bytes; at += PAGE_SIZE) {
 		if (pmap_valid_address(at)) {
 			IOLog("MiniIOMobileFramebuffer: flip: %#llx is the kernel's memory: no second buffer\n", at);
 			return;
@@ -418,7 +517,15 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 		flip.va[0] = fbBase;
 		slot_bytes = bytes;
 	}
-	flip.va[1] = (uint8_t *) ml_io_map_wcomb((vm_offset_t) b, slot_bytes);
+	/* B must hold both NV12 halves if we enter video while C is on screen.
+	 * The boot mapping of A covers only its visible bytes. */
+	uint8_t *second = NULL;
+	if (gFlip == 4 && full_frames && !gDim && !gDpuScale && fb == FLIP_SPLASH_PHYS &&
+	    rows == FLIP_ACE6_ROWS && bytes == FLIP_ACE6_ROW_BYTES * rows && mix_second_available(b, bytes)) {
+		second = (uint8_t *)ml_io_map_wcomb((vm_offset_t)b, 2 * MIX_VIDEO_BYTES);
+		if (second) slot_bytes = 2 * MIX_VIDEO_BYTES;
+	}
+	flip.va[1] = second ? second : (uint8_t *)ml_io_map_wcomb((vm_offset_t)b, slot_bytes);
 	flip.bytes = bytes;
 	flip.slot_bytes = slot_bytes;
 	flip.rows = rows;
@@ -441,14 +548,26 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.stale1 = (int32_t) rows;
 	flip.band0 = INT32_MAX;
 	flip.band1 = INT32_MIN;
+	if (gFlip == 3 && full_frames && !gDpuScale) flip_map_third();
+	if (gFlip == 4) {
+		bool available = full_frames && !gDim ? dpu_mix_init() : mix_reject("profile");
+		annibale_tl("fb dpu: mix=%u fetch=%#x active=%#x mixers=%#x\n", (unsigned)available,
+		    flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE), flip_rd(FLIP_CTL(flip.ctl) + MIX_PIPE_ACTIVE),
+		    flip_rd(FLIP_CTL(flip.ctl) + DIM_CTL_LAYER_ACTIVE));
+	}
 	flip.ready = true;
+	if (gFlip == 3 || gFlip == 4 || gDpuScale) {
+		annibale_tl("fb dpu: slots=%u ctl=%u pipes=%#x intf=%u qseed=%u stride=%u rows=%u offscreen=%u\n",
+		    flip.va[2] ? 3u : 2u, flip.ctl, flip.pipes, flip.intf, (unsigned)dpuScale.capable, bytes / rows, rows,
+		    flip_native_stride(1, bytes / rows));
+	}
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
 	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
 }
 
-/* Where the next frame is drawn: the buffer off screen, once the last flip has been taken. */
+/* Prepare early only when the target is free of both live and pending fetches. */
 static uint8_t *
-flip_target(uint8_t * base)
+flip_target(uint8_t * base, bool rgb = false, uint32_t *buffer_seq = NULL)
 {
 	if (!flip.ready) {
 		return base;
@@ -456,12 +575,22 @@ flip_target(uint8_t * base)
 	if (!flip_resume_probe("swap")) {
 		return NULL;
 	}
-	if (flip.pending && !flip_taken(40000, true)) {
+	if (dpuMix.capable && flip.va[2]) {
+		/* The first single-layer flip after mixing can still have a live auxiliary reader.
+		 * After A/B alternation the cyclic next slot may also be on screen. */
+		bool triple = rgb && !dpuMix.active;
+		bool overlap = triple && !flip.was_mixed && (flip.shown + 1) % 3 != flip.previous;
+		if (!overlap && !flip_retire(40000)) {
+			flip.late++;
+			return NULL;
+		}
+		if (!triple && flip.shown == 2) mix_exchange_offscreen(buffer_seq);
+		flip.rgb_triple = triple;
+	} else if (!flip.va[2] && !flip_retire(40000)) {
 		flip.late++;
 		return NULL;
 	}
-	flip.pending = false;
-	return flip.va[flip.shown ^ 1];
+	return flip.va[flip_next_slot()];
 }
 
 /* A band of rows drawn into the buffer off screen: widened by the rows that buffer missed. */
@@ -492,14 +621,29 @@ flip_whole(void)
 	flip_band(&y0, &y1, y0, y1);
 }
 
+/* Keep both in-use slots and the original pending swap on timeout. */
+static bool
+flip_finish_prepare(void)
+{
+	if (flip_retire(40000)) return true;
+	flip.late++;
+	flip.drew = false;
+	flip.band0 = INT32_MAX;
+	flip.band1 = INT32_MIN;
+	return false;
+}
+
 /* The frame drawn: the pipes onto it. A frame that drew nothing leaves the screen as it is. */
 static void
 flip_present(uint32_t swap)
 {
-	if (!flip.ready || !flip.drew) {
+	if (!flip.ready || !flip.drew || flip.pending) {
 		return;
 	}
-	flip_point(flip.shown ^ 1);
+	flip.previous = flip.shown;
+	flip.was_mixed = dpuMix.active;
+	dpu_mix_commit();
+	flip_point(flip_next_slot());
 	flip.pending = true;
 	flip.pending_swap = swap;
 	flip.stale0 = flip.band0;
@@ -700,11 +844,20 @@ MiniIOMobileFramebufferQuiesce(void)
 		annibale_tl("fb return: previous flush still pending\n");
 		return false;
 	}
-	bool scaled = flip_dpu_scale_restore(false);
-	if (!scaled && flip.shown == 1) {
-		memcpy(flip.va[0], flip.va[1], flip.bytes);
+	if (!dpu_mix_handback()) {
+		annibale_tl("fb return: mixer restore unconfirmed\n");
+		return false;
 	}
-	if (scaled || flip.shown == 1) {
+	bool scaled = flip_dpu_scale_restore(false);
+	if (!scaled && flip.shown != 0) {
+		if (flip.padded) {
+			dpu_scale_copy_rows(flip.va[0], flip.va[flip.shown], FLIP_ACE6_PITCH, FLIP_ACE6_ROW_BYTES,
+			    0, 0, 0, flip.rows, false);
+		} else {
+			memcpy(flip.va[0], flip.va[flip.shown], flip.bytes);
+		}
+	}
+	if (scaled || flip.shown != 0) {
 		flip_program(0);
 		if (!flip_taken(40000, false)) {
 			annibale_tl("fb return: boot framebuffer flush still pending\n");
@@ -712,6 +865,11 @@ MiniIOMobileFramebufferQuiesce(void)
 		}
 	}
 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+		if (flip.padded && (flip.pipes & (1u << p)) &&
+		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_YSTRIDE0) != FLIP_ACE6_ROW_BYTES) {
+			annibale_tl("fb return: boot framebuffer pitch did not latch\n");
+			return false;
+		}
 		if ((flip.pipes & (1u << p)) &&
 		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR) != (uint32_t)(flip.pa[0] + flip.offset[p])) {
 			annibale_tl("fb return: boot framebuffer address did not latch\n");
@@ -741,13 +899,21 @@ MiniIOMobileFramebufferPowerOff(void)
 	flip_restore_autorefresh();
 	dim_poweroff();
 	if (flip.ready) {
-		flip_taken(40000, false);
+		if (!flip_taken(40000, false) && dpuMix.capable) return;
+		dpuMix.prepared = false;
+		dpu_mix_commit();
 		if (!flip_dpu_scale_restore(true)) {
 			direct_panel_clear(flip.va[0], flip.bytes);
-			direct_panel_clear(flip.va[1], flip.bytes);
+			direct_panel_clear(flip.va[1], flip.slot_bytes);
+			/* Mixed mode clears the shared NV12/RGB storage after handback. */
+			if (flip.va[2] && !dpuMix.capable) direct_panel_clear(flip.va[2], flip.slot_bytes);
 		}
 		flip_point(0);
-		flip_taken(40000, false);
+		bool taken = flip_taken(40000, false);
+		if (dpuMix.capable) {
+			if (!taken || !dpu_mix_handback()) return;
+			direct_panel_clear(dpuMix.video, 2 * MIX_VIDEO_BYTES);
+		}
 		flip.ready = false;
 	} else {
 		if (flip.va[0] != NULL && flip.bytes != 0) {
@@ -773,11 +939,12 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
 	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
 	uint8_t * base = flip.ready ? flip.va[flip.shown] : (uint8_t *) vinfo.v_baseaddr;
+	uint32_t stride = flip_native_stride(flip.shown, (uint32_t)vinfo.v_rowbytes);
 
 	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
 		return;
 	}
 	for (uint32_t y = 0; y < rows; y++) {
-		memcpy(base + (size_t) y * vinfo.v_rowbytes, pixels + (size_t) y * rowBytes, (size_t) columns * 4);
+		direct_panel_copy((uint32_t *)(base + (size_t)y * stride), pixels + (size_t)y * rowBytes, columns);
 	}
 }

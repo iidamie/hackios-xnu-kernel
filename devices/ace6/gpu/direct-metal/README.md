@@ -23,13 +23,14 @@ bash tools/build-direct-metal.sh out/desktop-expanded-direct-metal
 - Data-16 接入 K90 的可拼接函数反射。启动时 Metal 从 AIR 的 `air.stitching_info` 填充 Core Image 需要的参数和返回类型。用户态提交固定 Metal 和 AIR 的源码，打包时核对两份反射头文件一致，并检查驱动导入及 AIR 库导出。离线验证覆盖 23G90 的三份 Core Image 可拼接着色器库，其中 1,019 个函数能构造反射，4 项涉及 imageblock 参数，仍需扩展解析。参见 [K90 的 Metal 实现](https://github.com/iola1999/hackios-xnu-kernel/commit/7a5f113838d48cbfb7b39284238eff1dfbd7651c) 和 [AIR 实现](https://github.com/iola1999/hackios-xnu-userland/commit/3b33f37545ece83102a58a774d26643a8dde10ba)。
 - 同机型的进程注册范围为 SpringBoard、backboardd、iconservicesagent 和 MercuryPosterExtension。23G90 构建版本检查保留。库路径使用 `/hakios/lib`，输入和键盘继续使用 common 的 RAM 初始化。`fw/` 下的四个固件按来源摘要核对且不压缩。保留现有 8 核、38 位 VA、8.75 GiB 连续 RAM 窗口、2 GiB 压缩池和 S3910。GPU 与触控共享 common 的 RSC 锁。Direct Metal 构建由一个 CPU 工作线程独占 SCMI 调频通道。
 - 第七轮按 PLQ110 的 `os_ios15_package.py` 使用 1272×2800 和 455 ppi，面板几何取自 GOP。`fb_flip=2` 请求双缓冲，K90 会检查实际流水线和 DT 的 43 MiB splash 范围。`fb_dcs=0` 避免发送未验证的面板命令。120 Hz 是配置目标。
-- 沿用 K90 的四笔在途上限。GPU 服务就绪后按 `annibale_cpufreq.c` 每 50 ms 调用一次非阻塞空闲检查，实际调频由 `adreno8_hfi.c` 根据负载、温度和触控决定。每 20 次检查通过 USB 日志记录一次频率、GPU 温度、交换数与 common 内存计数。
+- 基础载荷允许四笔在途提交，联合性能配置允许八笔。GPU 服务就绪后，`DirectPlatform.c` 的工作线程每 50 ms 尝试检查 GPU 状态。触摸间隔达到 300 ms 后，下一次触摸同时唤醒 CPU 和 GPU 调频线程。GPU 的常规变频等待 EOP 和 CX 都空闲时执行，收到 HFI 应答后更新档位。启用 `touch_lat` 时，每 20 个定时周期记录一次请求频率、GPU 温度、交换数与内存计数。
+- A830 每个硬件上下文独立排队。在途提交达到上限后，队首等待最早一笔提交完成，后继按到达顺序接替。排队和等待完成共用 5 秒预算。`test-gpu-submit.py` 覆盖多进程争用、超时交接和关停。
 
 ## CPU 调频和多核调度
 
 默认启动参数为 `cpus=8 cpufreq=1 cpufreq_mhz=3100 ace6_sched=1`。先核对 PLQ110 的 6+2 MPIDR 表、两簇固件档位和设置权限。每簇上限取 3100 MHz、固件持续频率和用户指定上限中的较低者，向下取已有档位。`cpufreq=2` 只读，`ace6_sched=0` 关闭选核偏好。调频器每 50 ms 按簇内最忙核心估算需求，触控提供 300 ms 加速窗口，负载下降持续 200 ms 后降档。K90 的工作间隔补丁 14、58、59 接入帧开始、更新、结束，以及 XNU 的完成通知和高优先级线程时间片用尽事件。[K90 调频器](https://github.com/iola1999/hackios-xnu-kernel/blob/80ace494a74bba8ea6f76c5cafd75cf1da564b60/xnu/files/bsd/dev/annibale/annibale_cpufreq.c) · [PLQ110 频率与温度限制](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/devices/ace6/xnu26/k90-gpu/bsd/dev/annibale/annibale_cpufreq.c)
 
-簇温达到 70°C 逐档限频，达到 75°C 或整簇读数失效时降至最低档。单传感器缓存最多 200 ms，低于 65°C 后每累计四个冷却周期恢复一档。电池温度可用时，42°C 和 45°C 分别限制至加速档和最低档。正常退出时由原工作线程尝试恢复启动档并核实，温控限制优先。恢复失败或线程未退出时走复位路径。
+簇温达到 70°C 后，每簇每 50 ms 最多降一档，达到 75°C 或整簇读数失效时立即降至最低档。单传感器缓存最多 200 ms，持续低于 65°C 后每 200 ms 恢复一档。电池温度可用时，42°C 和 45°C 分别限制至加速档和最低档。正常退出时由原工作线程尝试恢复启动档并核实，温控限制优先。恢复失败或线程未退出时走复位路径。
 
 `DirectSchedule.inc` 在 XNU 的空闲核选择和上次执行核提示两处生效。普通分时线程基础优先级 32–47 优先选空闲的 CPU6–7，20 及以下优先 CPU0–5。候选受推荐核与迁移避让掩码约束。绑定线程、实时线程、平台已有偏好、目标簇忙或热限制生效时沿用原调度路径。八核均可参与负载分配。
 
@@ -96,10 +97,38 @@ UFS 根配合 `--profile` 时，`joint-windows.csv` 和 `performance.json` 的 `
 
 `package.py --profile` 开启 K90 的 `gpu_log=1 touch_lat=1`，`--trace-init` 另开 USB 初始化阶段诊断。`test-resident-ramboot.py` 采集后自动写入 `performance.json`，也可执行 `python -B performance.py 运行记录目录` 回放。`test-performance.py` 的主机用例覆盖无帧、日志重叠、采样缺口、长停顿和稀疏采样。
 
+`--fast-touch` 显式选择 S3910 GPIO 报告时序校验，要求载荷已启用 `ace6_perf` 自适应轮询。启动身份读取及报告使能保持 10 µs 半周期，读报告前通过只读应答核对更快时序。配合 `--profile` 查看 `profile_counters.touch_spi` 与 `touch-spi.csv` 中的当前半周期、成功读包及解码累计耗时、最大耗时与拒收数。累计耗时覆盖启动后的全部成功报告，切换时序时继续累计。该路径已通过宿主回归并取得本轮真机样本。[实现依据与验证范围](PERFORMANCE.md#plq110-interactive-08-on-23g90-system-03)
+
+`gpu_depth` 和完整场景下的 `gpu.depth` 统计等待同一栅栏的跨进程重叠组数及同时等待的进程峰值。`gpu_depth.contended` 从 `tl: admission` 提取排到队首的耗时、含 EOP 等待的总耗时和准入失败次数。旧日志缺少该记录，耗时字段为 null。`dpu.timed_out` 和 `dpu.refresh_failures` 分别统计等待锁存超时和恢复刷新失败造成的丢帧。
+
 `first_frame` 记录内核时钟读数，含进入 XNU 前已经走过的时间。`gestures` 使用 K90 的手势窗口，只有前后两个时间点都在窗口内才纳入统计。`gpu-submissions.csv` 记录实际收到的 Q 事件，包括进程、时间、栅栏和命令字数。`missing_overlap_before` 列出日志断点。提交记录只代表发起工作，不能判定最后显示的像素由谁写入。
 
 统计沿用 K90 的 90 ms 动画间隔阈值。`software_copy` 记录显示驱动开始复制的间隔。`latch_observation` 只使用连续 swap 且面板计数增量有效时的硬件锁存观察时间，可能晚于物理锁存。每组同时输出含停顿与排除长停顿后的帧率，缺数据时为 null。`frame-timing.csv`、`frame-windows.csv`、`gpu-windows.csv` 与 `draw-samples.csv` 仅在有相应记录时写出。`gpu_log=0` 时逐笔 Q 记录可能缺失，不能从日志条数推断总提交量。
 
-USB 的 `gpu-batch-stage` 显示 Adreno8 当前阶段，23 只表示已进入该阶段。验证时要分别查看 `AnnibaleGPU registered with A830 BOs`、`sbmetal26: backboardd` 的设备注册结果、GPU 提交及实际帧变化。`AC6F` 标志位 2（掩码 4）代表 Direct Metal 路径，`direct_surface_fence` 同时覆盖读写，不能据此认定某帧由 GPU 绘制。显示端只采集未启用 DPU 缩放的 BGRA 目标。`test-resident-ramboot.py` 的 Direct 分支不按旧版完成令牌判断 GPU 活跃。
+USB 的 `gpu-batch-stage` 显示 Adreno8 当前阶段，23 只表示已进入该阶段。验证时要分别查看 `AnnibaleGPU registered with A830 BOs`、`sbmetal26: backboardd` 的设备注册结果、GPU 提交及实际帧变化。`AC6F` 标志位 2（掩码 4）代表 Direct Metal 路径，`direct_surface_fence` 同时覆盖读写，不能据此认定某帧由 GPU 绘制。AC6F 根据实际扫出源的行距和尺寸取样，l10r 先转为 BGRA，再打包为 RGB565。启用 QSEED 时取样点在硬件缩放之前。`test-resident-ramboot.py` 的 Direct 分支不按旧版完成令牌判断 GPU 活跃。
+
+### 显示性能与 DPU 合成
+
+按 [Hardware-First Performance](PERFORMANCE.md#hardware-first-performance) 评估有效吞吐、搬运量和同步开销。PLQ110 的提交队列默认使用 `fb_queue=2`。可在 `performance.json` 的 `dpu.queue_depth_samples` 核对运行时深度，在 `frame-windows.csv` 查看队列满、替换及显示失败次数。日常载荷使用原生双缓冲，以下三项 DPU 试验通过 `package.py --dpu` 互斥选择。[扫描输出与缩放](PERFORMANCE.md#plq110-dpu-scanout-and-scaling)
+
+- `--dpu triple` 选择 `fb_flip=3 fb_rows=0`。显示线程可以在前一帧等待锁存期间准备下一帧。核对 `fb dpu: slots=3` 确认第三槽已映射。无法满足几何、管线或保留区要求时使用两个槽。双 VIG 左右各取 636 列且布局匹配时，`offscreen=5120` 表示 B、C 槽采用原生 IOSurface 行距，A 槽始终按 5088 字节取行。
+- `--dpu scale` 选择 `fb_flip=2 fb_dpu_scale=1` 和内核默认的逐行检测。启动行的 `qseed=1` 表示双 VIG 布局符合要求。逐帧 `mode dpu` 记录缩放路径，原生尺寸 BGRA 直接走普通翻转。视频与控件继续由合成器处理。
+- `--dpu mix` 选择 `fb_flip=4 fb_rows=0`。按 SwapEnd 合并后的独立图层、格式和几何选择合成路径。横向铺满且位于面板内的 420v/420f 视频与全屏 BGRA 界面由 VIG、QSEED、DMA 和 LM 合成，记录为 `blend_dpu`。[视频合成](PERFORMANCE.md#plq110-two-layer-hardware-composition)
+
+`interactive-18` 还支持原尺寸全屏底层和独立 RGB 前景。双 VIG 读取底图，双 DMA 读取预乘前景，LM0/1 完成混合。两层前景矩形能完整装入辅助缓冲区时记录为 `rgb_dpu`。中间层和超出容量的部分由 CPU 分块合成，记录为 `rgb_hybrid`。单层画面沿用单层扫描输出。新增路径已通过宿主验证，真机待验。[范围和验收方法](PERFORMANCE.md#plq110-interactive-18)
+
+配合 `--profile` 核对启动行 `fb dpu: mix=1`、逐帧 `mode` 和 `dpu.by_mode` 下各模式的 `observed_latches`。`display-staging.csv` 按五秒窗口和路径记录逻辑写入字节、部分更新、行距匹配、硬件与软件混合面积。USB 缩略图和内核录屏按两层重建，验收色彩和分屏接缝需查看面板。
+
+`mix` 模式允许单层 RGB 整帧借用空闲的视频缓冲区。启动时 `slots=3` 表示映射成功，`dpu.prepared_while_pending` 统计上一帧等待锁存时已开始准备下一帧的次数。双层路径的 BGRA、Y、UV 暂存复制复用已有显示辅助线程，每个平面独立按行划分，全部完成后由显示线程发布。宿主回归覆盖 1 至 8 份并行、裁剪、奇数高度、源末行边界和 CSC10=0x2。
+
+`interactive-17` 在 PLQ110、23G90 System03 上记录到 2,528 次提前准备和 1,006 帧 DPU 双层合成。`gpu-display-reuse.csv` 按同一采集片段内的表面编号和读写时序配对，`producer-blocks.csv` 记录同线程复用等待覆盖的最长睡眠。五指返回后已确认 Android A 槽，最终退出握手缺失。[验收数据与剩余长帧](PERFORMANCE.md#plq110-interactive-17-on-23g90-system-03)
+
+`interactive-08` 已记录 726 帧硬件混合，其中 721 帧有锁存记录。触摸成功读包与解码平均 1.708 ms，累计 2,432 份有效报告、拒收 0。`scheduler-samples.csv` 以 SwapBegin 为采样点，保留发起线程的累计运行、可运行时间和最近派发状态。用户已确认本轮由五指手势返回，目测所测场景均正常。该轮采样窗口在 119.2 秒结束，完整同步与控制器交还日志仍缺失。详情见[本轮结果与采集限制](PERFORMANCE.md#plq110-interactive-08-on-23g90-system-03)。
+
+`interactive-10` 已完成本轮输入桥实机运行和日志采集，记录 1,129 帧 DPU 双层合成及对应锁存，2,688 份有效触摸报告、拒收 0。五指返回、Data 同步及 UFS 恢复已有现场记录，完整 RAM/UEFI 退出包仍缺失。新增 `input-service-phases.csv`、`input-batches.csv` 和带时间及线程 ID 的稀疏线程栈供后续定位使用。[本轮验证范围与数据](PERFORMANCE.md#plq110-interactive-10-on-23g90-system-03)
 
 主动停止之前先收取运行日志，USB 回复完成后才请求结束。180 秒定时器和主机命令共用退出流程。GPU 初始化未结束、仍占用内存、需要冷复位或屏幕恢复不确定时，禁止 UEFI 重用内存。K90 在正常启用 A830 后也会设置需要复位的标记，因此要预期直接重启，可能没有 UEFI 最终日志或截图。主机只把确认停止后重回 Android 记作仅有运行日志，无法据此证明复位原因或完整退场。镜像、identity 和设备固件留在本机。
+
+显示绘制工作已统一接入按至多 64 行领取的任务分配，覆盖全脏 BGRA、l10r、缩放复制、软件视频合成及 DPU 三平面暂存。宿主并发回归入口为 test-rows.py，实际像素与 DPU 生命周期回归入口为 test-dpu.py。display-workers.csv 保留工作线程耗时、完成时的 CPU 及完成分段数。本轮完成宿主验证和完整内核构建，真机性能收益待综合验证。[实现依据与验证范围](PERFORMANCE.md#display-worker-batching-after-interactive-10)
+
+软件视频合成已补齐裁剪边缘和不同行距下的对齐向量处理，并在四个界面像素均不透明时跳过被遮挡视频的采样与转换。两种编译器各通过 2,688 个新增像素回归用例，性能解析器的 44 项测试及旧记录回放通过。输入投递与 Begin 的关联结果和待验证范围见[专题记录](PERFORMANCE.md#software-video-alignment-and-input-delivery-analysis)。

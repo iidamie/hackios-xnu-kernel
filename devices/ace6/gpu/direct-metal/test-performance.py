@@ -1,5 +1,6 @@
 """Host-only synthetic samples for the K90 USB timeline adapter."""
 import json
+import csv
 from pathlib import Path
 import runpy
 import tempfile
@@ -9,6 +10,506 @@ P = runpy.run_path(str(Path(__file__).with_name('performance.py')))
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_producer_wait_correlates_only_same_segment_deliveries(self):
+        report = P['PLATFORM_REPORTS']['motion_scheduler_counters']
+        def sample(swap, at, user, runnable):
+            return (f'tl: sched {swap} tid 3 at {at} user {user} system 0 runnable {runnable} '
+                    f'made {at-2} dispatch {at-1} cpu 6 pri 47 base 31\n')
+        def delivery(posted, read, sent):
+            return f'tl: i 2 posted {posted} read {read} sent {sent}\n'
+        log = sample(1, 100, 10, 20) + sample(2, 1000, 20, 40)
+        log += 'tl: v 1 ready 120 shown 130 done 200\ntl: l 1 at 300 frame 1 source ctl_flush\n'
+        log += delivery(190, 200, 299) + delivery(290, 295, 300)
+        log += delivery(700, 710, 720) * 2 + delivery(990, 995, 1001)
+        log += delivery(800, 799, 801) + delivery(805, 810, 809)
+        targets = [dict(swap=2, longest='before_begin', before_begin_us=700, start_us=200, end_us=1200)]
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = report(folder, log, targets, P['describe'], P['write_csv'])
+            self.assertEqual(result['frames_with_observed_move_delivery_after_latch'], 1)
+            self.assertEqual(result['after_first_observed_move_delivery']['max_ms'], .7)
+            self.assertEqual(result['after_last_observed_move_delivery']['max_ms'], .28)
+            rows = list(csv.DictReader((folder/'motion-scheduler.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['observed_moves_after_previous_latch'], '2')
+            self.assertEqual(rows[0]['last_observed_move_sent_us'], '720')
+            cutoff = log[:log.index('tl: i')] + '\n--- snapshot discontinuity ---\n' + log[log.index('tl: i'):]
+            result = report(folder, cutoff, targets, P['describe'], P['write_csv'])
+            self.assertEqual(result['frames_with_observed_move_delivery_after_latch'], 0)
+            self.assertIsNone(result['after_last_observed_move_delivery'])
+            absent = log.replace('tl: l 1 at 300 frame 1 source ctl_flush', 'unobserved latch')
+            report(folder, absent, targets, P['describe'], P['write_csv'])
+            rows = list(csv.DictReader((folder/'motion-scheduler.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['observed_moves_after_previous_latch'], '')
+            self.assertEqual(rows[0]['first_observed_move_sent_us'], '')
+
+    def test_staging_windows_by_mode(self):
+        native = 'tl: stage at 11 mode native frames 3 partial 0 matched 2 bytes 42739200 dpu 0 cpu 0 end\n'
+        hybrid = 'tl: stage at 11 mode rgb_hybrid frames 1 partial 1 matched 0 bytes 15000000 dpu 7 cpu 9 end\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            log = (native + hybrid) * 2 + native.replace('at 11', 'at 12')
+            report = P['profile_counters'](folder, log)['display_staging']
+            self.assertEqual(report['samples'], 3)
+            self.assertEqual(report['by_mode']['native']['matched_pitch_frames'], 4)
+            self.assertEqual(report['by_mode']['native']['staged_bytes'], 85478400)
+            self.assertEqual(report['by_mode']['rgb_hybrid']['cpu_layer_pixels'], 9)
+            self.assertEqual(len((folder/'display-staging.csv').read_text().splitlines()), 4)
+            bad = native + native.replace('matched 2', 'matched 1') + hybrid[:-5]
+            bad += '\n' + hybrid.replace('partial 1', 'partial 2')
+            self.assertIsNone(P['profile_counters'](folder, bad))
+
+    def test_display_worker_times_and_piece_counts(self):
+        report = P['PLATFORM_REPORTS']['display_worker_counters']
+        old = ('tl: src 1 begin 10 end 1010 layers 1 dirty 0 draw 900 mode helper band 2800 '
+               'surf 5 fmt 0x42475241 p 800@2 h 400@6 top 0/0 clk 0\n')
+        new = old.replace('src 1', 'src 2').replace('begin 10', 'begin 2010').replace('end 1010', 'end 3010')
+        new = new.replace('p 800@2 h 400@6', 'p 700@3 h 680@4').replace('clk 0', 'clk 0 pieces 15/29/44')
+        multi = new.replace('src 2', 'src 3').replace('mode helper', 'mode blend_dpu')
+        multi = multi.replace('pieces 15/29/44', 'pieces 5/9/44')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = report(folder, (old + new + multi) * 2, P['describe'], P['write_csv'])
+            self.assertEqual(result['samples'], 3)
+            self.assertEqual(result['by_mode']['helper']['different']['imbalance_at_least_30_percent'], 1)
+            self.assertEqual(result['by_mode']['helper']['same']['piece_samples'], 1)
+            self.assertEqual(result['by_mode']['helper']['same']['first_two_piece_counts_differ'], 1)
+            rows = list(csv.DictReader((folder/'display-workers.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['presenter_pieces'], '')
+            self.assertEqual(rows[1]['helper_pieces'], '29')
+            conflict = old.replace('p 800@2', 'p 700@2')
+            self.assertIsNone(report(folder, old + conflict, P['describe'], P['write_csv']))
+            for line in (new.replace('15/29/44', '15/30/44'), new.replace('15/29/44', '0/0/0'),
+                         new.replace('@4', '@8'), new.replace('draw 900', 'draw 600')):
+                self.assertIsNone(report(folder, line, P['describe'], P['write_csv']))
+            self.assertIn('display_workers', P['profile_counters'](folder, new))
+
+    def test_input_service_timeline_and_sparse_batches(self):
+        log = ('tl: input phase thread-start at 100\n'
+               'tl: input phase device-open at 200\n'
+               'tl: input phase server-delay-end at 3000200\n'
+               'tl: input batch at 3010000 read 3009000 count 64 skipped 60 batches 1 samples 64\n'
+               'tl: input batch at 3020000 read 3019000 count 1 skipped 0 batches 128 samples 191\n')
+        log += '\n--- snapshot discontinuity ---\ntl: input phase reader-ready at 4000000\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = P['profile_counters'](folder, log + '\n--- snapshot discontinuity ---\n' + log)['input_service']
+            self.assertEqual(result['phase_markers'], 4)
+            self.assertEqual(result['observed_phases'][2]['elapsed_us'], 3000000)
+            self.assertIsNone(result['observed_phases'][3]['elapsed_us'])
+            self.assertEqual(result['largest_observed_batch'], 64)
+            self.assertEqual(result['observed_skipped_moves'], 60)
+            self.assertEqual(result['batch_markers'], 2)
+            self.assertEqual(result['batch_processing']['max_ms'], 1)
+            self.assertTrue((folder/'input-service-phases.csv').is_file())
+            self.assertTrue((folder/'input-batches.csv').is_file())
+            invalid = ('tl: input batch at 100 read 200 count 1 skipped 0 batches 1 samples 1\n'
+                       'tl: input batch at 300 read 200 count 65 skipped 0 batches 1 samples 65\n'
+                       'tl: input batch at 300 read 200 count 1 skipped 2 batches 1 samples 1\n')
+            self.assertIsNone(P['profile_counters'](folder, invalid))
+
+    def test_motion_scheduler_predecessor_and_gaps(self):
+        def sample(swap, at, user, system, runnable, tid=31):
+            return (f'tl: sched {swap} tid {tid} at {at} user {user} system {system} runnable {runnable} '
+                    f'made {at-40} dispatch {at-20} cpu 6 pri 47 base 31\n')
+
+        log = sample(1, 100, 10, 10, 30) + sample(8, 800, 0, 0, 0, tid=99)
+        log += sample(2, 1000, 110, 110, 330)
+        log += 'tl: v 1 ready 120 shown 130 done 200\ntl: l 1 at 300 frame 1 source ctl_flush\n'
+        log += '\n--- snapshot discontinuity ---\n' + sample(3, 3000, 200, 200, 600)
+        log += sample(4, 4000, 220, 230, 700)
+        targets = [dict(swap=n, longest='before_begin', before_begin_us=700, start_us=start, end_us=end)
+                   for n, start, end in ((2, 200, 1200), (3, 2000, 3200), (4, 3200, 4200))]
+        report = P['PLATFORM_REPORTS']['motion_scheduler_counters']
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = report(folder, log + '\n--- snapshot discontinuity ---\n' + log,
+                            targets, P['describe'], P['write_csv'])
+            self.assertEqual(result['matched_pre_begin_frames'], 2)
+            self.assertEqual(result['runnable_wait']['max_ms'], .1)
+            self.assertEqual(result['after_previous_copy_end']['n'], 1)
+            self.assertEqual(result['after_previous_copy_end']['max_ms'], .8)
+            self.assertEqual(result['after_previous_latch_observed']['max_ms'], .7)
+            rows = list(csv.DictReader((folder/'motion-scheduler.csv').read_text(encoding='utf8').splitlines()))
+            self.assertEqual([row['previous_swap'] for row in rows], ['1', '3'])
+            self.assertEqual(rows[1]['after_previous_copy_end_us'], '')
+            self.assertEqual(rows[0]['blocked_us'], '600')
+            # Conflicting markers and observations outside the measured
+            # interval cannot establish a preceding completion time.
+            conflicting = 'tl: v 1 ready 120 shown 130 done 220\n' + log
+            report(folder, conflicting, targets, P['describe'], P['write_csv'])
+            rows = list(csv.DictReader((folder/'motion-scheduler.csv').read_text(encoding='utf8').splitlines()))
+            self.assertEqual(rows[0]['previous_copy_end_us'], '')
+            future = log.replace('done 200', 'done 1300').replace('at 300 frame', 'at 1300 frame')
+            result = report(folder, future, targets, P['describe'], P['write_csv'])
+            self.assertIsNone(result['after_previous_copy_end'])
+            self.assertIsNone(result['after_previous_latch_observed'])
+
+    def test_repeated_scheduler_sample_preserves_observed_interval(self):
+        first = 'tl: sched 1 tid 3 at 100 user 10 system 10 runnable 30 made 60 dispatch 80 cpu 6 pri 47 base 31\n'
+        second = 'tl: sched 2 tid 3 at 1000 user 110 system 110 runnable 330 made 960 dispatch 980 cpu 6 pri 47 base 31\n'
+        samples = P['PLATFORM_REPORTS']['scheduler_samples']
+        rows = samples(first + second + '\n--- snapshot discontinuity ---\n' + second)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]['interval_us'], 900)
+        self.assertEqual(rows[1]['previous_swap'], 1)
+        self.assertIsNone(samples(first + '\n--- snapshot discontinuity ---\n' + second)[1]['interval_us'])
+
+    def test_scheduler_accounting_and_capture_gaps(self):
+        def sample(swap, at, user, system, runnable, tid=31):
+            return (f'tl: sched {swap} tid {tid} at {at} user {user} system {system} runnable {runnable} '
+                    f'made {at-40} dispatch {at-20} cpu 6 pri 47 base 31\n')
+
+        first = sample(1, 100, 20, 10, 50)
+        second = sample(2, 1100, 220, 110, 650)
+        log = first + second + second + sample(3, 1200, 250, 120, 1200)
+        log += '\n--- snapshot discontinuity ---\n' + sample(4, 2000, 300, 150, 1500)
+        log += sample(5, 2100, 310, 160, 1580) + sample(6, 2200, 0, 0, 0, tid=32)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = P['profile_counters'](folder, log)['scheduler']
+            self.assertEqual(result['samples'], 6)
+            self.assertEqual(result['threads'], 2)
+            self.assertEqual(result['valid_intervals'], 2)
+            self.assertEqual(result['runnable_wait']['max_ms'], .3)
+            self.assertEqual(result['running']['max_ms'], .3)
+            self.assertEqual(result['blocked']['max_ms'], .4)
+            self.assertEqual(len((folder/'scheduler-samples.csv').read_text().splitlines()), 7)
+
+    def test_touch_spi_cumulative_counters(self):
+        log = ('tl: spi at 100 frames 1 bad 0 half 0 total 1600 max 1600\n'
+               'tl: spi at 200000 frames 128 bad 3 half 1 total 230400 max 2500\n'
+               '--- snapshot discontinuity ---\n'
+               'tl: spi at 300000 frames 256 bad 6 half 10 total 1484800 max 12000\n')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            report = P['profile_counters'](folder, log + log)['touch_spi']
+            self.assertEqual(report['samples'], 3)
+            self.assertEqual(report['half_us_seen'], [0, 1, 10])
+            self.assertEqual(report['last']['bad'], 6)
+            self.assertEqual(report['last']['half_us'], 10)
+            self.assertEqual(report['successful_read_and_decode_mean_ms'], 5.8)
+            self.assertEqual(report['successful_read_and_decode_max_ms'], 12)
+            self.assertEqual(len((folder/'touch-spi.csv').read_text().splitlines()), 4)
+            self.assertIsNone(P['profile_counters'](folder, 'tl: spi at 1 frames 0 bad 0 half 0 total 0 max 0\n'))
+            old = P['profile_counters'](folder, 'tl: wi at 1 wakes 0 ceiling 0 escalated 0\n')
+            self.assertNotIn('touch_spi', old)
+
+    def test_producer_blocking_wait_attribution_and_deduplication(self):
+        ipc = ('tl: stall b 54 tid 42 prev s 53 from 1000 at 40000 count 2 wait 1200 wake 32000 '
+               'hint 2 result 0 by 23 msg 1/-33\n')
+        timeout = ('tl: stall s 55 tid 42 prev b 54 from 2000 at 40000 count 1 wait 10000 wake 38000 '
+                   'hint 3 result 1 by 0 msg 0/0\n')
+        invalid = ('tl: stall b 56 tid 42 prev s 55 from 3000 at 40000 count 1 wait 41000 wake 42000 '
+                   'hint 2 result 0 by 23 msg 1/10\n')
+        slot = 'tl: slot 54 from 1100 until 4100 timeout 0\n'
+        reversed_slot = 'tl: slot 56 from 5000 until 4000 timeout 1\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = P['profile_counters'](folder, ipc + timeout + ipc + invalid + slot + slot + reversed_slot)
+            self.assertEqual(result['producer_blocking']['samples'], 2)
+            self.assertEqual(result['producer_blocking']['longest_sleep']['max_ms'], 30.8)
+            self.assertEqual(result['producer_blocking']['after_wake']['max_ms'], 8)
+            self.assertEqual(result['producer_blocking']['by_block_hint']['2']['events'], 1)
+            self.assertEqual(result['producer_blocking']['received_messages']['-33']['events'], 1)
+            self.assertEqual(result['framebuffer_queue_waits']['samples'], 1)
+            self.assertEqual(result['framebuffer_queue_waits']['duration']['max_ms'], 3)
+            rows = list(csv.DictReader((folder/'producer-blocks.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['phase'], 'b')
+            self.assertEqual(rows[0]['longest_sleep_us'], '30800')
+            self.assertEqual(rows[0]['message_id'], '-33')
+            queue = list(csv.DictReader((folder/'framebuffer-queue-waits.csv').read_text().splitlines()))
+            self.assertEqual(queue[0]['swap'], '54')
+            self.assertEqual(queue[0]['wait_us'], '3000')
+
+    def test_queue_sleep_overlap_and_reuse(self):
+        stall = ('tl: stall s 145 tid 516 prev s 144 from 1000 at 40000 count 3 wait 1100 wake 35000 '
+                 'hint 0 result 0 by 170 msg 0/0\n')
+        slot = 'tl: slot 144 from 1050 until 35200 timeout 0\n'
+        reuse = ('tl: reuse tid 80 sid 99 from 1200 until 5400 status 0\n'
+                 'tl: reuse tid 81 from 4000 until 6000 status 1\n'
+                 'tl: reuse tid 82 from 4000 until 1000 status 0\n')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            report = P['profile_counters'](folder, (slot + stall + reuse) * 2)
+            self.assertEqual(report['producer_blocking']['queue_overlaps'], 1)
+            self.assertEqual(report['producer_blocking']['queue_overlap_duration']['max_ms'], 33.9)
+            self.assertEqual(report['gpu_display_reuse']['samples'], 2)
+            self.assertEqual(report['gpu_display_reuse']['duration']['max_ms'], 4.2)
+            self.assertEqual(report['gpu_display_reuse']['failures'], 1)
+            rows = list(csv.DictReader((folder/'gpu-display-reuse.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['sid'], '99')
+            for other in (stall.replace('prev s', 'prev b'), stall.replace('144', '143'),
+                          '\n--- snapshot discontinuity ---\n' + stall):
+                result = P['profile_counters'](folder, slot + other)
+                self.assertEqual(result['producer_blocking']['queue_overlaps'], 0)
+
+    def test_reuse_sleep_requires_same_thread_segment_and_complete_interval(self):
+        stall = ('tl: stall s 14 tid 521 prev s 13 from 1000 at 18000 count 2 wait 4020 wake 15900 '
+                 'hint 0 result 0 by 97 msg 0/0\n')
+        reuse = 'tl: reuse tid 521 sid 2 from 4000 until 16000 status 0\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = P['profile_counters'](folder, (reuse + stall) * 2)['producer_blocking']
+            self.assertEqual(result['reuse_sleeps'], 1)
+            self.assertEqual(result['reuse_sleep_duration']['max_ms'], 11.88)
+            for other in (reuse.replace('521', '522'), reuse.replace('16000', '15800'),
+                          reuse + '\n--- snapshot discontinuity ---\n'):
+                result = P['profile_counters'](folder, other + stall)
+                self.assertEqual(result['producer_blocking']['reuse_sleeps'], 0)
+
+    def test_reuse_source_needs_one_read_and_prior_latch_before_copy(self):
+        wait = 'tl: reuse tid 521 sid 2 from 1500 until 2600 status 0\n'
+        read = ('tl: v 7 ready 1000 shown 1000 done 2700 queued 850 wait 0 depth 2\n'
+                'tl: src 7 begin 2100 end 2500 layers 1 dirty 0 draw 380 mode helper band 2800 surf 2 fmt 0x1\n')
+        prior = 'tl: l 6 at 2000 frame 20 source ctl_flush\n'
+        with tempfile.TemporaryDirectory() as temp:
+            def report(text):
+                return P['profile_counters'](Path(temp), text)['gpu_display_reuse']
+            result = report((read + prior + wait) * 2)
+            self.assertEqual(result['after_read']['p50_ms'], .1)
+            self.assertEqual(result['prior_latch_overlap_total_us'], 500)
+            self.assertIsNone(report(read + wait + prior.replace('2000', '2550'))['prior_latch_overlap'])
+            for other in (read.replace('surf 2', 'surf 1'), read + '\n--- snapshot discontinuity ---\n',
+                          read + read.replace('2500', '2400'), read.replace('layers 1', 'layers 3')):
+                self.assertIsNone(report(other + prior + wait)['after_read'])
+
+    def test_presenter_fence_wait_breakdown(self):
+        line = ('tl: display-fence swap 144 sid 71 fence 333 lock 40 gpu 32000 cache 8 status 1 at 100000\n')
+        repeated = line * 2 + 'tl: display-fence swap 145 sid 72 fence 334 lock 1200 gpu 2 cache 0 status 1 at 102000\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            result = P['profile_counters'](folder, repeated)
+            self.assertEqual(result['display_fence_waits']['samples'], 2)
+            self.assertEqual(result['display_fence_waits']['gpu']['max_ms'], 32)
+            self.assertEqual(result['display_fence_waits']['lock']['max_ms'], 1.2)
+            rows = list(csv.DictReader((folder/'display-fence-waits.csv').read_text().splitlines()))
+            self.assertEqual(rows[0]['swap'], '144')
+            self.assertEqual(rows[0]['start_us'], '67952')
+
+    def test_presenter_fence_details_separate_pause_and_lock(self):
+        line = ('tl: fence-detail swap 144 sid 71 checks 3 pauses 3 first 101000 last 102000 finish 103000 '
+                'pause 4600 lock 1200\n')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            report = P['profile_counters'](folder, line * 2)
+            self.assertEqual(report['display_fence_details']['samples'], 1)
+            self.assertEqual(report['display_fence_details']['pause']['max_ms'], 4.6)
+            self.assertEqual(report['display_fence_details']['lock']['max_ms'], 1.2)
+
+    def test_two_slot_handoff_precedes_previous_copy(self):
+        log = ('tl: s 1 34 516 backboardd at 100\ntl: s 2 34 516 backboardd at 200\n'
+               'tl: s 3 34 516 backboardd at 300\n'
+               'tl: v 1 ready 400 shown 400 done 500 queued 120 wait 0 depth 2\n'
+               'tl: v 2 ready 600 shown 600 done 700 queued 210 wait 0 depth 2\n'
+               'tl: v 3 ready 800 shown 800 done 900 queued 510 wait 190 depth 2\n')
+        split = P['K90']
+        admissions = split['summary'].swap_admissions(log)
+        self.assertEqual(admissions[2], (210, 0, 2))
+        row, = split['frames'](*split['parse'](log), 8333, admissions)
+        self.assertEqual(row['P'], 90)
+        self.assertEqual(row['blocked'], 190)
+        self.assertNotIn(3, split['summary'].swap_admissions(log.replace('wait 190', 'wait 310')))
+        cut = log.replace('tl: v 1', '\n--- snapshot discontinuity ---\ntl: v 1')
+        self.assertEqual(split['summary'].swap_admissions(cut), {})
+
+    def test_framebuffer_queue_summary_reads_new_and_legacy_counters(self):
+        summary = P['K90']['summary']
+        head = ('MiniIOMobileFramebuffer: 100 frames in 5000 ms (20 a second), 100 us each in the driver, '
+                'after 200 us waiting for the GPU and, 10 of them, 3 us for the next refresh; ')
+        current = (head + '8 swaps arrived to a full queue, 5 queued frames were replaced before display, '
+                   '2 frames were lost; 1 swaps came a refresh late themselves\n')
+        legacy = (head + '7 swaps waited for the frame before, 3 gave up; '
+                  '2 swaps came a refresh late themselves\n')
+        self.assertEqual(summary.window_list(current)[0]['beat'], ('10', '3', '8', '5', '2', '1'))
+        self.assertEqual(summary.window_list(legacy)[0]['beat'], ('10', '3', '7', '0', '3', '2'))
+
+    def test_profile_windows_and_inactive_vsync(self):
+        log = ('tl: wi at 110 wakes 5 ceiling 3 escalated 1\n'
+               'tl: display at 120 ticks 0 sent 0 missed 0 late 2 lost 1 mix 0\n'
+               'tl: display at 140 ticks 0 sent 0 missed 0 late 2 lost 0 mix 0\n')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            self.assertIsNone(P['profile_counters'](folder, ''))
+            report = P['profile_counters'](folder, log + log)
+            self.assertEqual(report['work_interval']['escalated'], 1)
+            self.assertEqual(report['observed_window_losses'], 1)
+            self.assertEqual(report['display']['late'], 2)
+            self.assertNotIn('vsync_events', report)
+            self.assertEqual(len((folder/'display-counters.csv').read_text().splitlines()), 3)
+            event = 'tl: vsync due 100 fired 12100 missed 1 result e00002be\n'
+            report = P['profile_counters'](folder, event + event)
+            self.assertEqual(report['vsync_events']['send_errors'], 1)
+            self.assertEqual(report['vsync_events']['lateness']['max_ms'], 12)
+            move = 'tl: p 2 0 10 20 at 200\n'
+            delivery = 'tl: i 2 posted 200 read 210 sent 260\n'
+            self.assertIsNone(P['profile_counters'](folder, move + '--- snapshot discontinuity ---\n' + delivery))
+            report = P['profile_counters'](folder, move + delivery + delivery)
+            self.assertEqual(report['movement_delivery']['n'], 1)
+            self.assertEqual(report['movement_delivery']['max_ms'], .06)
+
+    def test_depth_competition_and_fifo_handoff(self):
+        def wait(pid, start, end, fence=300):
+            return (f'tl: D {pid} 2 target {fence} inflight 8 depth 8 at {start}\n'
+                    f'tl: d {pid} 2 target {fence} {end-start} at {end}\n')
+
+        scene = dict(status='complete', gpu={}, begin_us=50, end_us=400)
+        log = (wait(1, 100, 200) + wait(2, 120, 260) + wait(3, 140, 180) + wait(4, 160, 220, 301)
+               + wait(5, 260, 400) + wait(1, 500, 600) + wait(3, 560, 590)
+               + '--- snapshot discontinuity ---\n'
+               + wait(2, 540, 570) + 'tl: admission 0 start 101 head 160 end 200 status 0\n'
+               + 'tl: admission 1 start 201 head 205 end 222 status 0x1\n')
+        result = P['K90_HITCH']['gpu_depth_report'](log, [scene], P['describe'])
+        self.assertEqual(result['waits'], 8)
+        self.assertEqual(scene['gpu']['depth']['waits'], 5)
+        self.assertEqual(result['cross_process_groups'], 2)
+        self.assertEqual(scene['gpu']['depth']['cross_process_groups'], 1)
+        self.assertEqual(result['max_processes'], 3)
+        self.assertEqual(result['contended']['total']['max_ms'], .099)
+        self.assertEqual(result['contended']['failures'], 1)
+
+    def test_latch_before_read_requires_contiguous_source_and_latch(self):
+        frame = ('tl: v 2 ready 100 shown 100 done 900 queued 75 wait 0 depth 2\n'
+                 'tl: src 2 begin 350 end 550 layers 1 dirty 0 draw 170 mode helper band 2800\n')
+        latch = 'tl: l 1 at 320 frame 10 source ctl_flush\n'
+        def group(log):
+            return P['dpu_report'](log, [dict(swap=2, source_mode='helper', ready_us=100)], {})['by_mode']['helper']
+        match = group((latch + frame) * 2)
+        self.assertEqual(match['continuous_pairs'], 1)
+        self.assertEqual(match['ready_to_source']['p95_ms'], .25)
+        self.assertEqual(match['prior_latch_before_read_200us']['p50_ms'], .22)
+        self.assertIsNone(group(latch.replace('320', '700') + frame)['prior_latch_before_read_200us'])
+        self.assertEqual(group(latch + '\n--- snapshot discontinuity ---\n' + frame)['continuous_pairs'], 0)
+
+    def test_dpu_prior_latch_and_overlap(self):
+        log = ('fb dpu: slots=3 ctl=0 pipes=0x3 intf=1 qseed=0 stride=5088 rows=2800\n'
+               'tl: dpu 11 begin 120 end 250 retired 300\n'
+               'tl: dpu 12 begin 400 end 800 retired 700\n'
+               'fb dpu: swap 13 lost waiting for 12\n'
+               'fb dpu: swap 14 lost resuming refresh\n')
+        frames = [dict(swap=n, source_mode='helper', ready_us=100) for n in (10, 11, 12)]
+        frames[0].update(submit_us=30, queued_us=44, queue_depth=2, queue_wait_us=0)
+        report = P['dpu_report'](log + log, frames, {10: (300, 1), 11: (98, 2)})
+        self.assertEqual(report['queue_depth_samples'], {'1': 0, '2': 1})
+        self.assertEqual(report['submit_to_queued']['max_ms'], .014)
+        self.assertEqual(report['config']['slots'], 3)
+        self.assertIsNone(report['config']['mix_capable'])
+        rejected = P['dpu_report'](log + 'fb dpu: mix rejected reason=ctl-owner index=2\n', [], {})
+        self.assertEqual(rejected['config']['mix_rejection'], {'reason': 'ctl-owner', 'index': 2})
+        for enabled in (0, 1):
+            profile = P['dpu_report'](log + f'fb dpu: mix={enabled} fetch=0x30000', [], {})
+            self.assertIs(profile['config']['mix_capable'], bool(enabled))
+        self.assertIsNone(report['config']['offscreen_stride'])
+        padded = P['dpu_report'](log.replace('rows=2800', 'rows=2800 offscreen=5120'), [], {})
+        self.assertEqual(padded['config']['offscreen_stride'], 5120)
+        self.assertEqual(report['prepared_while_pending'], 1)
+        self.assertEqual(report['after_draw_to_prior_latch']['max_ms'], .05)
+        self.assertEqual(report['timed_out'], 1)
+        self.assertEqual(report['refresh_failures'], 1)
+        self.assertEqual(report['by_mode']['helper']['paired'], 2)
+        self.assertEqual(report['by_mode']['helper']['observed_latches'], 1)
+        self.assertEqual(report['by_mode']['helper']['prior_latch_at_least_200us_after_ready']['n'], 1)
+        self.assertIsNone(P['dpu_report']('', [], {})['config'])
+
+    def test_mixed_motion_counts_a_frame_once_and_requires_movement(self):
+        log = ('tl: p 1 0 0 30000 at 100\ntl: p 2 0 40000 30000 at 10000\ntl: p 3 0 40000 30000 at 50000\n'
+               'tl: b 10 34 501 backboardd at 20100\n')
+        frame = dict(swap=10, latch_observed_us=25100, latch_interval_us=25000, latch_panel_ticks=3,
+                     submit_us=21100, ready_us=22000, copy_begin_us=22001, copy_end_us=23000)
+        with tempfile.TemporaryDirectory() as temp:
+            report = P['mixed_motion'](log, [frame, dict(frame, latch_observed_us=50000)], Path(temp))
+            detail = (Path(temp)/'motion-long-frames.csv').read_text().splitlines()
+            self.assertEqual(len(detail), 2)
+            self.assertIn('horizontal,100,25100,3,,before_begin,20000,', detail[1])
+        self.assertEqual(report['contacts'], {'horizontal': 1})
+        self.assertEqual(report['movement']['horizontal']['three_or_more_beats'], 1)
+        self.assertEqual(report['longest_stage_for_three_or_more_beats'], {'before_begin': 1})
+        second = log.replace(' 0 ', ' 1 ')
+        both = P['mixed_motion'](log + second, [frame])
+        self.assertEqual(list(both['movement']), ['multi'])
+        self.assertEqual(both['movement']['multi']['valid_panel_intervals'], 1)
+        partial = second.replace('at 100\n', 'at 5000\n').replace('at 50000', 'at 20000')
+        mixed = P['mixed_motion'](log + partial, [frame])['movement']
+        self.assertNotIn('horizontal', mixed)
+        self.assertEqual(mixed['multi']['longest_stage_for_three_or_more_beats'], {'before_begin': 1})
+        broken = log.replace('tl: p 3', '--- snapshot discontinuity ---\ntl: p 3')
+        self.assertIsNone(P['mixed_motion'](broken, [frame]))
+
+    def test_latch_observed_during_following_frame(self):
+        log = ('tl: p 1 0 0 30000 at 100\ntl: p 2 0 40000 30000 at 10000\ntl: p 3 0 40000 30000 at 50000\n'
+               'tl: b 10 34 501 backboardd at 1200\n')
+        frame = dict(swap=10, latch_observed_us=25100, latch_interval_us=25000, latch_panel_ticks=3,
+                     submit_us=2100, ready_us=2200, copy_begin_us=2201, copy_end_us=3000)
+        following = dict(swap=11, ready_us=25097, latch_interval_us=None)
+        motion = P['mixed_motion'](log, [frame, following])['movement']['horizontal']
+        self.assertEqual(motion['longest_stage_for_three_or_more_beats'], {'copy_to_latch': 1})
+        self.assertEqual(motion['copy_to_latch_after_next_ready']['max_ms'], .003)
+
+    def test_cleanup_failure_survives_successful_mount(self):
+        mount = 'ace6-ufs: Data mounted reused=1 marker=1\n'
+        line = 'ace6-ufs: retired temp batches=68 removed=3073 error=30\n'
+        data = P['data_report'](line + mount)
+        self.assertTrue(data['mounted'])
+        self.assertEqual(data['retired_temp'], dict(batches=68, removed=3073, error=30))
+        self.assertEqual(data['failure'], line.strip())
+        self.assertIsNone(P['data_report'](mount)['retired_temp'])
+        self.assertIsNone(P['data_report'](line.replace('error=30', 'error=0'))['failure'])
+        self.assertIsNotNone(P['data_report']('ace6-ufs: retired temp open error=5')['failure'])
+
+    def test_gpu_vote_ack_uses_distinct_valid_events(self):
+        line = 'tl: gx 4 to 14 start 10000 ack 10564 early 1 touch 1 age 6411\n'
+        log = line * 2 + line.replace('10564', '9999') + line.replace('early 1', 'early 0').replace('10564', '10400')
+        report = P['gpu_vote_report'](log)
+        self.assertEqual(report['vote_to_ack']['n'], 2)
+        self.assertEqual(report['early_touch_vote_to_ack']['mean_ms'], .564)
+        self.assertEqual(report['last_touch_age_at_vote']['mean_ms'], 6.411)
+
+    def test_touch_bursts_require_prior_history_and_one_vote(self):
+        before = 'tl: p 3 2 120 160 at 100\n'
+        burst = ('tl: p 1 2 110 120 at 300100\ntl: p 1 3 140 100 at 301100\n'
+                 'tl: gx 4 to 9 start 305100 ack 305600 early 0 touch 1 age 4000\n'
+                 'tl: gx 9 to 14 start 308100 ack 308600 early 1 touch 1 age 7000\n')
+        report = P['gpu_vote_report'](before + burst)
+        self.assertEqual(report['first_touch_to_upvote']['n'], 1)
+        self.assertEqual(report['first_touch_to_upvote']['mean_ms'], 5)
+        gap = P['gpu_vote_report'](before + '\n--- snapshot discontinuity ---\n' + burst)
+        self.assertIsNone(gap['first_touch_to_upvote'])
+
+    def test_pipeline_overlap_requires_one_gesture_and_segment(self):
+        first = ('tl: s 8 34 22 backboardd at 1000\n'
+                 'tl: v 8 ready 6000 shown 6000 done 7000\n')
+        second = ('tl: s 9 34 22 backboardd at 5000\n'
+                  'tl: l 8 at 15001 frame 44 source ctl_flush\n'
+                  'tl: v 9 ready 15000 shown 15000 done 16000\n')
+        scene = dict(status='complete', actions=[dict(begin_us=1000, end_us=16000)], display={})
+        P['scene_pipeline'](first + second, [scene])
+        sample = scene['display']['pipeline']
+        self.assertEqual(sample['submit_to_ready']['mean_ms'], 10)
+        self.assertEqual(sample['prior_frame_overlap']['mean_ms'], 2)
+        self.assertEqual(sample['remaining_to_ready']['mean_ms'], 8)
+        self.assertEqual(sample['presentation']['mean_ms'], 1)
+        P['scene_pipeline'](first + '\n--- snapshot discontinuity ---\n' + second, [scene])
+        self.assertIsNone(scene['display']['pipeline']['prior_frame_overlap'])
+        scene['actions'][0]['begin_us'] += 1
+        P['scene_pipeline'](first + second, [scene])
+        self.assertIsNone(scene['display']['pipeline']['prior_frame_overlap'])
+
+    def test_video_draw_breakdown_needs_matching_layers_and_span(self):
+        line = 'tl: src 1 begin 10 end 90 layers 6 dirty 0 draw 73 mode blend_helper band 720\n'
+        spans = P['K90_HITCH']['source_spans']
+        shown = {1: (0, 5, 95)}
+        self.assertEqual(spans(line * 2, shown)[1], {1: (0, 73, 7, 'blend_helper', 720)})
+        hardware = line.replace('blend_helper', 'blend_dpu')
+        self.assertEqual(spans(hardware, shown)[1][1][3], 'blend_dpu')
+        for mode in ('rgb_dpu', 'rgb_hybrid'):
+            rgb = hardware.replace('blend_dpu', mode).replace('layers 6', 'layers 9')
+            self.assertEqual(spans(rgb, shown)[1][1][3], mode)
+            self.assertFalse(spans(rgb.replace('layers 9', 'layers 1'), shown)[1])
+        self.assertFalse(spans(line.replace('layers 6', 'layers 2'), shown)[1])
+        self.assertFalse(spans(line.replace('73', '81'), shown)[1])
+        self.assertFalse(spans(line + line.replace('73', '71'), shown)[1])
+        yuv = line.replace('layers 6', 'layers 2').replace('blend_helper', 'yuv_inline')
+        self.assertEqual(spans(yuv, shown)[1][1][3], 'yuv_inline')
+
     def test_pipeline_replay_summary_deduplicates_usb_snapshots(self):
         line = ('say 29 backboardd: ace6-prewarm: backboardd replayed=7 reused=1 pending=2 '
                 'refused=0 corrupt=0 total=10 ms=51\n')
@@ -137,8 +638,10 @@ class PerformanceTests(unittest.TestCase):
             folder = Path(tmp)
             (folder/'host.txt').write_text('')
             (folder/'runtime-log-004.txt').write_text(
-                'ACE6-RAMLOG 42\ntl: v 1 ready 100 shown 100 done 105\n')
+                'ACE6-RAMLOG 42\ntl: v 1 ready 100 shown 100 done 105\n'
+                'tl: D 1 2 target 300 inflight 8 depth 8 at 110\n')
             packet = ('ACE6-RAMLOG 42\nACE6-XNU-EXIT\n\n--- live tail ---\n'
+                      'tl: d 1 2 target 300 180 at 290\n'
                       'tl: v 3 ready 300 shown 300 done 310\n'
                       'adreno8: 23: gpu SMMU fault 0x8 at 0x1:0xc196020\n== PANIC: test\n')
             (folder/'usb-exit.txt').write_text(packet.replace('42', '43'))
@@ -150,6 +653,7 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(report['gpu_faults'], ['adreno8: 23: gpu SMMU fault 0x8 at 0x1:0xc196020'])
             self.assertEqual(report['last_swap'], 3)
             self.assertEqual(report['missing_overlap_before'], ['usb-exit.txt'])
+            self.assertEqual(report['gpu_depth']['waits'], 0)
             self.assertIsNone(report['software_copy']['active_fps'])
 
     def test_usb_panic_before_first_tag(self):
@@ -204,6 +708,9 @@ class PerformanceTests(unittest.TestCase):
             cluster = cpu['clusters'][1]
             self.assertEqual(cluster['samples'], 2)
             self.assertEqual(cluster['valid_reads'], 1)
+            self.assertEqual(cluster['failed_reads'], 1)
+            self.assertEqual(cluster['cl5_skipped'], 0)
+            self.assertEqual(cluster['mismatched_reads'], 1)
             self.assertEqual(cluster['max_read_khz'], 2841600)
             self.assertEqual(cluster['accepted_changes'], 1)
             self.assertEqual(cluster['limited_samples'], 1)
@@ -213,6 +720,35 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(cpu['cores'][6]['mean_pct'], 50)
             for name in ('samples', 'changes', 'cores'):
                 self.assertTrue((folder/f'cpu-{name}.csv').is_file())
+
+    def test_sleeping_cluster_does_not_count_as_firmware_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/'host.txt').write_text('')
+            (folder/'usb-123.log').write_text(
+                'direct: cpu 1 at 100 busy 0 request 1017600 read 0 limit 3283200 '
+                'ceiling 3283200 temp 531 boosts 0 battery -273 refused 0 cl5 1\n')
+            cluster = P['analyze'](folder)['cpu']['clusters'][1]
+            self.assertEqual(cluster['valid_reads'], 0)
+            self.assertEqual(cluster['cl5_skipped'], 1)
+            self.assertEqual(cluster['failed_reads'], 0)
+
+    def test_cpu_registration_from_live_usb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/'host.txt').write_text('')
+            partial = 'GenericARMPE: 7 of 8 processors are running (RRRRRRRu: R running, u not yet): '
+            (folder/'runtime-log-initial.txt').write_text(partial + 'looked at again each second\n')
+            tail = folder/'usb-123.log'
+            tail.write_text(partial + 'given up, the system does not sleep\n')
+            result = P['analyze'](folder)
+            self.assertEqual(result['snapshots'], 2)
+            registration = result['cpu']['registration']
+            self.assertEqual(registration['running'], 7)
+            self.assertTrue(registration['timed_out'])
+            self.assertFalse(registration['scheduler_ready'])
+            tail.write_text('GenericARMPE: all 8 processors are running (RRRRRRRR): the scheduler is told\n')
+            self.assertTrue(P['analyze'](folder)['cpu']['registration']['scheduler_ready'])
 
     def test_cpu_shutdown_only(self):
         detail = 'cpufreq: restore domain 1 deferred boot=3072000 before=1017600'
@@ -285,6 +821,13 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(row['total_sum_us'], 1769)
         self.assertEqual(row['completed'], 1)
         self.assertEqual(row['errors'], 0)
+        partial = line.split('queue')[0] + 'quetl: f 1 2 fence 7777 at 4444\n'
+        recovered, = P['metal_windows'](partial)
+        self.assertEqual(recovered['commits'], 1)
+        self.assertIsNone(recovered['fence_sum_us'])
+        self.assertIsNone(recovered['total_sum_us'])
+        self.assertEqual(P['metal_windows'](line + partial), [row])
+        self.assertEqual(P['metal_windows'](partial + line), [row])
 
     def test_sparse_samples(self):
         with tempfile.TemporaryDirectory() as tmp:

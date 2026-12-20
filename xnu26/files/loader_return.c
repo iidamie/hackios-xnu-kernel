@@ -16,6 +16,7 @@
 #include <kern/cpu_number.h>
 #include <kern/debug.h>
 #include <kern/startup.h>
+#include <kern/task.h>
 #include <kern/thread_call.h>
 #include <kern/processor.h>
 #include <kern/clock.h>
@@ -852,6 +853,11 @@ loader_return_orderly(enum loader_exit_reason reason)
 		hk_stack_snapshot();
 	}
 	if (!as_panic) {
+		/* A terminal handoff leaves only kernel workers to finish I/O.
+		 * Otherwise userspace can still fault in mapped files during
+		 * the USB acknowledgement window after the UFS list is gone. */
+		extern boolean_t tasks_suspend_state;
+		if (!tasks_suspend_state) tasks_system_suspend(TRUE);
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_ace6_buttons_stop();
 		direct_cpu_stop();
@@ -1134,7 +1140,6 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
  * frame chain here, with the shared cache's slide, so they can be named offline (ipsw dyld a2s); Darwin's
  * own crash reports need daemons that are not running yet. Called on the dying thread, from postsig.
  */
-#include <kern/task.h>
 #include <arm/thread.h>
 #include <libkern/copyio.h>
 

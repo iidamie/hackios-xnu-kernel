@@ -53,6 +53,7 @@ extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
 extern "C" void direct_stats(const char * format, ...) __printflike(1, 2);
 
 extern "C" {
+#include <dev/adreno8/adreno8_context_private.h>
 /* bsd/dev/annibale_adreno.c ("the GPU kept on"; declared in bsd/sys/annibale_input.h, which is not seen from here) */
 bool annibale_platform_is_annibale(void);
 bool annibale_gpu_ready(void);
@@ -90,7 +91,7 @@ void annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
 uint32_t annibale_gpu_last(void);
 uint32_t annibale_gpu_last_for(int32_t slot);
 uint32_t annibale_gpu_depth_target(int32_t slot, uint32_t depth);
-uint32_t adreno8_context_depth(void);
+uint32_t annibale_gpu_caller_slot(void);
 void annibale_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
 void annibale_gpu_speed_idle(void);
@@ -243,6 +244,8 @@ struct annibale_worked {
 #define MSM_PIPE_3D0            0x10
 #define MSM_SUBMIT_NO_IMPLICIT  0x80000000u
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
+#define MSM_SUBMIT_BO_READ      0x0001          /* a submission reads this buffer */
+#define MSM_SUBMIT_BO_WRITE     0x0002          /* a submission writes this buffer */
 
 #define GPU_BUFFERS             8192            /* a client's, at most */
 #define GPU_CLIENT_QUEUES       16              /* active submitqueues per client */
@@ -251,6 +254,7 @@ struct annibale_worked {
 #define GPU_A830_SUBMIT_CMDS    82
 #define GPU_ADDRESS_END         0x400000000ull  /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
 #define GPU_SUBMIT_BOS          8192
+#define GPU_SUBMIT_BO_TRACK     0x8000u         /* Darwin transport explicitly advances the surface fence */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_STALL_MS            30000           /* no submission retired for this long with one waited for: the core has stopped */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
@@ -351,6 +355,12 @@ annibale_gpu_focal_active(uint64_t now)
 	return now < __atomic_load_n(&gGPUFocalActiveUntil, __ATOMIC_RELAXED);
 }
 
+/*
+ * Boot-arg touch_lat=1: lines for GPU waits that took a millisecond or more, to tell apart what
+ * holds a frame up (tools/frames.py).
+ */
+static TUNABLE(uint32_t, gWaitLines, "touch_lat", 0);
+
 /* What the last seconds' submissions were and cost here, for the log. */
 static struct {
 	uint64_t since, flushing, waiting, taking;      /* times of the processor's clock */
@@ -372,15 +382,23 @@ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the la
 #include "AnnibaleGPUWait.inc"
 
 bool
-MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayRead, uint32_t swapId)
 {
-	uint32_t fence = surface->drawn;
+	surface = surface->pixelOwner();
 	bool done = true;
 	bool syncCache = false;
+	bool measure = displayRead && gWaitLines;
+	uint64_t began = measure ? mach_absolute_time() : 0, locked = 0, waited = 0, finished = 0;
+	uint32_t fence = 0;
 
 	if (gGPULock != NULL) {
 		IOLockLock(gGPULock);
+		if (measure) locked = mach_absolute_time();
+		/* A submit that passed its reader check before SwapEnd reserved the pixels
+		 * publishes its fence under this lock. Sample it only after that handoff. */
+		fence = displayRead ? surface->drawn : surface->lastAccess;
 		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() && gpuWait(fence, milliseconds)));
+		if (measure) waited = mach_absolute_time();
 		if (done && fence != 0 && surface->cpuSyncedFence != fence) {
 			surface->cpuSyncedFence = fence;
 			syncCache = !gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
@@ -391,11 +409,29 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 			/* Clean/invalidate stale CPU cache lines before CPU reads GPU-rendered DRAM pixels. */
 			annibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
 		}
+	} else if (measure) {
+		locked = waited = mach_absolute_time();
+	}
+	if (measure) {
+		finished = mach_absolute_time();
+		uint64_t total_ns;
+		absolutetime_to_nanoseconds(finished - began, &total_ns);
+		if (!done || total_ns >= 8 * NSEC_PER_MSEC) {
+			uint64_t lock_ns, fence_ns, cache_ns, at_ns;
+			absolutetime_to_nanoseconds(locked - began, &lock_ns);
+			absolutetime_to_nanoseconds(waited - locked, &fence_ns);
+			absolutetime_to_nanoseconds(finished - waited, &cache_ns);
+			absolutetime_to_nanoseconds(finished, &at_ns);
+			annibale_tl("tl: display-fence swap %u sid %u fence %u lock %llu gpu %llu cache %llu status %u at %llu\n",
+			    swapId, surface->sid, fence, (unsigned long long)(lock_ns / 1000),
+			    (unsigned long long)(fence_ns / 1000), (unsigned long long)(cache_ns / 1000),
+			    done ? 1u : 0u, (unsigned long long)(at_ns / 1000));
+		}
 	}
 	return done;
 }
 
-/* The processor governor's tick (annibale_cpufreq.c): lower an idle GPU's speed vote, never waiting for the lock. */
+/* The board worker handles first touch and idle ticks without queuing behind a submit. */
 extern "C" void
 AnnibaleGPUIdleSpeed(void)
 {
@@ -420,12 +456,6 @@ MiniIOSurfaceGPUStopped(void)
 	}
 	return stopped;
 }
-
-/*
- * Boot-arg touch_lat=1: a line for every wait of a program's for the GPU that took a millisecond or
- * more ("tl: f KIND US at US"), for telling apart what holds a frame up (tools/frames.py).
- */
-static TUNABLE(uint32_t, gWaitLines, "touch_lat", 0);
 
 static void
 slowWait(const char * kind, uint64_t began)
@@ -507,7 +537,7 @@ fenceWaitFailed(const char * kind, uint32_t fence)
 #define GPU_IMPORT_NOTICE_US    2000
 
 static void
-depthWaitEntry(uint32_t target, uint32_t depth)
+depthWaitEntry(int32_t slot, uint32_t target, uint32_t depth)
 {
 	uint64_t at;
 
@@ -517,7 +547,8 @@ depthWaitEntry(uint32_t target, uint32_t depth)
 	absolutetime_to_nanoseconds(mach_absolute_time(), &at);
 	annibale_tl("tl: D %d %llu target %u inflight %u depth %u at %llu\n", proc_pid(current_proc()),
 	    (unsigned long long)thread_tid(current_thread()), target,
-	    (annibale_gpu_last() - annibale_gpu_retired_for(target)) & 0x7fffffffu, depth, at / 1000);
+	    (annibale_gpu_last_for(slot) - annibale_gpu_retired_for(target)) & ADRENO8_CONTEXT_FENCE_TS_MASK,
+	    depth, at / 1000);
 }
 
 static void

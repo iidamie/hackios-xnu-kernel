@@ -1314,13 +1314,26 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	return err;
 }
 
-void
+/* A deferred writer may already have queued frees from the next transaction.
+ * Only reclaim through the checkpoint whose final flush actually succeeded.
+ * Waiting until after the next checkpoint is built would serialize two
+ * generations of bitmap frees into a queue sized for one. */
+static int
+checkpoint_durable(struct apfs_w *w, apfs_xid_t xid)
+{
+	w->durable = xid;
+	int err = fq_flush(w, APFS_SFQ_IP);
+	return err ? err : fq_flush(w, APFS_SFQ_MAIN);
+}
+
+int
 apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err)
 {
 	if (l != NULL && err == 0 && l->xid > w->durable) {
-		w->durable = l->xid;
+		err = checkpoint_durable(w, l->xid);
 	}
 	io_free(l, w->bs);
+	return err;
 }
 
 int
@@ -1547,22 +1560,15 @@ apfs_w_commit(struct apfs_w *w)
 		}
 	}
 	/* the next transaction */
-	if (w->defer) {
-		if (w->pending != NULL) {
-			w->pending->xid = w->xid;
-		}
-	} else {
-		w->durable = w->xid;
+	if (w->defer && w->pending != NULL) {
+		w->pending->xid = w->xid;
 	}
 	w->xid++;
 	for (struct apfs_wblk *b = w->blocks; b != NULL; b = b->lru_next) {
 		b->fresh = false;
 	}
 	w->allocated = w->freed = 0;
-	err = 0;
-	if (fq_flush(w, APFS_SFQ_IP) != 0 || fq_flush(w, APFS_SFQ_MAIN) != 0) {
-		err = EIO;
-	}
+	err = w->defer ? 0 : checkpoint_durable(w, w->xid - 1);
 out:
 	for (uint32_t e = 0; e < el.n; e++) {
 		if (el.e[e].subtype == APFS_OBJECT_TYPE_SPACEMAN_FREE_QUEUE) {

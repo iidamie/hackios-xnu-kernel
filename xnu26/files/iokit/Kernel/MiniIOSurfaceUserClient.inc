@@ -543,7 +543,8 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 	if (!unlock) {
 		IOLockLock(gSurfaceLock);
 		ref = findRef(sid, false);
-		if (ref != NULL && ref->surface->drawn != 0 && ref->surface->cpuSyncedFence != ref->surface->drawn) {
+		MiniIOSurface *owner = ref ? ref->surface->pixelOwner() : NULL;
+		if (owner && owner->lastAccess != 0 && owner->cpuSyncedFence != owner->lastAccess) {
 			waitSurface = ref->surface;
 			surfaceHold(waitSurface);
 		}

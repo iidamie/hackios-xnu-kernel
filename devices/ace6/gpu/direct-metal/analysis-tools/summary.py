@@ -42,21 +42,34 @@ FRAME_PAUSE = 90                        # ms; the driver's FRAME_PAUSE, from her
 
 WINDOW_HEAD = re.compile(r'MiniIOMobileFramebuffer: (\d+) frames in (\d+) ms \((\d+) a second\)')
 WINDOW_LINE = re.compile(r'^MiniIOMobileFramebuffer: \d+ frames in .*$', re.M)
-# The second half of the driver's window line, which the distribution regex above skips over on its way
-# to "from one frame to the next:". It is read separately so the group indices that half already has
-# stay where they are. "us for the next refresh" is the driver's own count of the beat wait, the
-# clock_delay_until() in MiniIOMobileFramebuffer.cpp show(); it is the largest single piece of a frame
-# at 60 Hz and until now it had to be recovered by subtracting two other readings. The three counts
-# after it are how often a swap had to wait for the one before, gave up, or was itself late: all three
-# read 0 in round C, which is what makes "the driver never made CoreAnimation wait" a reading rather
-# than an inference.
+# Read the counters after the frame distribution separately from the interval histogram. The current
+# format reports queue-full arrivals, coalesced frames, losses and late arrivals. The legacy pattern
+# below retains compatibility with captures made before queue coalescing was added.
 WINDOW_BEAT = re.compile(
+    r'MiniIOMobileFramebuffer: \d+ frames in \d+ ms \(\d+ a second\), \d+ us each in the driver, '
+    r'after \d+ us waiting for the GPU and, (\d+) of them, (\d+) us for the next refresh; '
+    r'(\d+) swaps arrived to a full queue, (\d+) queued frames were replaced before display, '
+    r'(\d+) frames were lost; (\d+) swaps came a refresh late themselves')
+WINDOW_BEAT_OLD = re.compile(
     r'MiniIOMobileFramebuffer: \d+ frames in \d+ ms \(\d+ a second\), \d+ us each in the driver, '
     r'after \d+ us waiting for the GPU and, (\d+) of them, (\d+) us for the next refresh; '
     r'(\d+) swaps waited for the frame before, (\d+) gave up; '
     r'(\d+) swaps came a refresh late themselves')
 FRAME = re.compile(r'tl: v \d+ ready (\d+) shown')
 FRAME_LINE = re.compile(r'^tl: v \d+ ready .*$', re.M)
+
+
+def swap_admissions(text):
+    """Read actual enqueue and queue-full time, preserving legacy single-slot logs."""
+    pattern = (r'tl: v (\d+) ready (\d+) shown \d+ done \d+ queued (\d+) wait (\d+) depth ([12])\b')
+    admissions = {}
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        submits = {int(n): int(t) for n, t in re.findall(r'tl: s (\d+) \d+ \d+ \S+ at (\d+)', segment)}
+        for fields in re.findall(pattern, segment):
+            swap, ready, queued, wait, depth = map(int, fields)
+            if swap in submits and submits[swap] + wait <= queued <= ready:
+                admissions[swap] = queued, wait, depth
+    return admissions
 
 
 def overlap(text, chunk, probes=(262144, 65536, 16384, 4096, 1024, 256, 64)):
@@ -168,6 +181,9 @@ def window_list(text):
         r'after (\d+) us waiting(?:(?!MiniIOMobileFramebuffer: \d+ frames in).)*?from one frame to the next: '
         r'(\d+) times under 10 ms, (\d+) under 18, (\d+) under 26, (\d+) under 35, (\d+) longer', text, re.S)}
     beat = {m.start(): m.groups() for m in WINDOW_BEAT.finditer(text)}
+    for m in WINDOW_BEAT_OLD.finditer(text):
+        old = m.groups()
+        beat[m.start()] = old[:3] + ('0',) + old[3:]
     out, frames = [], []
     for m in re.finditer(r'tl: v \d+ ready (\d+) shown|MiniIOMobileFramebuffer: (\d+) frames in (\d+) ms \((\d+) a second\)', text):
         if m.group(1):
@@ -487,16 +503,13 @@ def main():
                 # 能发现整段缺失的是「相邻 tl: 时间戳之间最大的空档」，正常不会超过快照间隔太多。
                 print(f'  coverage: tl: {c["first"]} to {c["last"]} us, span {c["span"] / 1e6:.0f} s, '
                       f'largest gap between tl: lines {c["gap"] / 1e6:.1f} s, {c["frames"]} frames')
-            # The driver's own count of how often a swap had to wait, over the windows that reported it.
-            # All three at 0 is the reading behind "the driver never held CoreAnimation up": present()
-            # only blocks its caller while the swap queue is full, so a nonzero first count is the only
-            # way this driver can cost a frame its place in the beat.
+            # Queue pressure and missed frames, over the windows that reported them.
             beat = [w['beat'] for w in window_list(merged_log(os.path.join(base, 'run'))) if w['beat']]
             waited = sum(int(b[0]) for b in beat)
             if beat:
-                print(f'  swap queue: over {len(beat)} window(s), {sum(int(b[2]) for b in beat)} swaps waited '
-                      f'for the frame before, {sum(int(b[3]) for b in beat)} gave up, '
-                      f'{sum(int(b[4]) for b in beat)} came a refresh late themselves; '
+                print(f'  swap queue: over {len(beat)} window(s), {sum(int(b[2]) for b in beat)} arrivals to a full queue, '
+                      f'{sum(int(b[3]) for b in beat)} queued frames replaced before display, '
+                      f'{sum(int(b[4]) for b in beat)} frames lost, {sum(int(b[5]) for b in beat)} came a refresh late; '
                       f'{waited} frames waited for the next refresh'
                       + (f', {sum(int(b[0]) * int(b[1]) for b in beat) / waited:.0f} us each' if waited else ''))
             else:

@@ -21,6 +21,25 @@ KEYBOARD = runpy.run_path(str(Path(__file__).with_name('seed-keyboard-ios26.py')
 
 
 class ReturnTests(unittest.TestCase):
+    def test_resident_root_requires_explicit_common_ufs_disable(self):
+        validate = MODULE['validate_resident_arguments']
+        validate({'ufs_mode': 'root-ro', 'boot_args': 'ufs=0 root_apfs=ufs_darwin buttons'})
+        validate({})
+        for args in ('root_apfs=ufs_darwin', 'ufs=1 root_apfs=ufs_darwin',
+                     'ufs=0 ufs=1 root_apfs=ufs_darwin', 'ufs=0',
+                     'ufs=0 root_apfs=other', 'ufs=0 root_apfs=ufs_darwin root_apfs=other'):
+            with self.assertRaises(ValueError):
+                validate({'ufs_mode': 'root-ro', 'boot_args': args})
+
+    def test_disabled_timer_uses_the_full_capture_deadline(self):
+        plan = MODULE['runtime_capture_plan']
+        self.assertEqual(plan('loader_return_after=0 touch_lat=1', 1800), (1800, 1800))
+        self.assertEqual(plan('loader_return_after=0', None), (150, 150))
+        self.assertEqual(plan('loader_return_after=180', None), (180, 210))
+        self.assertEqual(plan('loader_return_after=180', 300), (180, 300))
+        self.assertEqual(plan('loader_return_after=180', 90), (90, 90))
+        self.assertEqual(plan('', None), (120, 150))
+
     def test_direct_fence_is_not_a_writer(self):
         import struct
         header = struct.pack('<4sIII', b'AC6F', 64, 140, 1)

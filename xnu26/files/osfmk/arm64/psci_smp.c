@@ -88,6 +88,9 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
 extern void loader_return(void);
+extern bool hakios_cpus_ready;
+extern bool ace6_cpu_pll_suspend(unsigned cluster, unsigned cpu);
+extern void ace6_cpu_pll_resumed(unsigned cluster);
 extern void loader_log_putc(char c);
 extern unsigned long gVirtBase, gPhysBase;
 
@@ -313,8 +316,13 @@ psci_c1_expected_mask(unsigned cluster)
 void
 psci_smp_cpu_idle(void)
 {
+	/* GenericARMPE registers processors serially. CPU 6 can already idle
+	 * while CPU 7 has no cpu_data yet, making the incomplete cluster look
+	 * entirely idle. Negotiate OSI early, but leave CPU_ON undisturbed
+	 * until ml_cpu_init_completed() has seen the entire topology. */
 	if (os_atomic_load(&psci_smp_stopping, acquire) ||
 	    !os_atomic_load(&psci_idle_enabled, acquire) ||
+	    !os_atomic_load(&hakios_cpus_ready, acquire) ||
 	    os_atomic_load(&psci_idle_disabled, acquire)) {
 		__builtin_arm_wfi();
 		return;
@@ -355,7 +363,8 @@ psci_smp_cpu_idle(void)
 						earliest = psci_c1_pop[cluster][b];
 					}
 				}
-				if (earliest > now && (earliest - now) >= psci_cl5_min_ticks) {
+				if (earliest > now && (earliest - now) >= psci_cl5_min_ticks &&
+				    ace6_cpu_pll_suspend(cluster, (unsigned)cpu)) {
 					state_id = PSCI_CL5_STATE_ID;
 					try_cl5 = true;
 				}
@@ -366,6 +375,9 @@ psci_smp_cpu_idle(void)
 
 	uint64_t start = try_cl5 ? 0 : mach_absolute_time();
 	int64_t status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state_id, 0, 0);
+	if (try_cl5) {
+		ace6_cpu_pll_resumed(cluster);
+	}
 	if (try_cl5 && status != 0) {
 		if (status == PSCI_RET_DENIED) {
 			if (cpu >= 0 && cpu < MAX_CPUS) {
