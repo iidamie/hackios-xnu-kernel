@@ -460,14 +460,15 @@ static int ati_gpio_init(struct ace6_touch_clock_io *io) {
   return ati_cfg(io,48,0x80)&&ati_cfg(io,49,0x240)&&ati_cfg(io,50,0x280)&&
     ati_cfg(io,51,0x240)&&ati_cfg(io,161,0x2c0)&&ati_cfg(io,162,0xc0);
 }
-static int ati_wire(struct ace6_touch_clock_io *io,const uint8_t *tx,uint8_t *rx,size_t n) {
+static int ati_wire(struct ace6_touch_clock_io *io,const uint8_t *tx,uint8_t *rx,size_t n,
+    uint32_t half_period_us) {
   if(!tx||!rx||!n||n>515)return 0;
   ati_output(io,51,0);io->delay(io->ctx,10);
   for(size_t i=0;i<n;i++) {
     uint8_t value=0;
     for(int bit=7;bit>=0;bit--) {
-      ati_output(io,49,(tx[i]>>bit)&1);io->delay(io->ctx,10);
-      ati_output(io,50,1);io->delay(io->ctx,10);
+      ati_output(io,49,(tx[i]>>bit)&1);io->delay(io->ctx,half_period_us);
+      ati_output(io,50,1);io->delay(io->ctx,half_period_us);
       uint32_t in=atp_rd(io,ati_pin(48)+4);
       if(in==UINT32_MAX){ati_output(io,50,0);ati_output(io,51,1);return 0;}
       value=(uint8_t)((value<<1)|(in&1));ati_output(io,50,0);
@@ -482,7 +483,7 @@ static int ati_transfer(void *ctx,const uint8_t *tx,uint8_t *rx,size_t n) {
   struct ace6_touch_identify *r=b->result;
   if(!tx||!rx||n>39||!n||b->transfers>=2)return 0;
   for(size_t i=0;i<n;i++)if(tx[i]!=0xff)return 0;
-  if(!ati_wire(io,tx,rx,n))return 0;
+  if(!ati_wire(io,tx,rx,n,10))return 0;
   if(!b->transfers&&n==4)for(unsigned i=0;i<4;i++)r->header[i]=rx[i];
   else {for(size_t i=0;i<n;i++)r->body[i]=rx[i];r->body_bytes=(unsigned)n;}
   b->transfers++;r->spi_bytes+=(uint32_t)n;return 1;
@@ -745,9 +746,16 @@ static void ace6_delay(void *ctx, uint32_t us)
 }
 static struct ace6_touch_clock_io ace6_io={NULL,ace6_read,ace6_write,ace6_delay};
 static int ace6_transfer(void *ctx,const uint8_t *tx,uint8_t *rx,size_t n) {
-  (void)ctx;return ace6_io_allowed()&&ati_wire(&ace6_io,tx,rx,n);
+  (void)ctx;return ace6_io_allowed()&&ati_wire(&ace6_io,tx,rx,n,10);
 }
 static struct ace6_tcm_bus ace6_bus={NULL,ace6_transfer,ace6_delay};
+
+/* A ten-slot report clocks 4 + 50 + 3 bytes. At 10 us per half cycle
+ * the wire delays alone cost 9.12 ms. Only poll reports at up to 250 kHz.
+ * Keep identification, commands, CS timing and inter-transfer gaps intact. */
+static int ace6_report_transfer(void *ctx,const uint8_t *tx,uint8_t *rx,size_t n) {
+  (void)ctx;return ace6_io_allowed()&&ati_wire(&ace6_io,tx,rx,n,2);
+}
 static void ace6_release_points(void) {
   for(unsigned i=0;i<10;i++)if(ace6_points[i].active) {
     hakios_touch_post(HAKIOS_TOUCH_UP,i,ace6_points[i].x*65535u/ace6_info.x,
@@ -829,10 +837,10 @@ static bool ace6_setup(void) {
     ace6_id.identity.part,ace6_info.x,ace6_info.y,ace6_info.slots);
   return true;
 }
-static void ace6_poll(void) {
+static void ace6_poll(struct ace6_tcm_bus *bus) {
   if(ace6_read(NULL,ati_pin(162)+4)&1)return;
   struct ace6_tcm_wire wire;
-  unsigned reason=ace6_tcm_read_detailed(&ace6_bus,&ace6_packet,&wire),index=0xff;
+  unsigned reason=ace6_tcm_read_detailed(bus,&ace6_packet,&wire),index=0xff;
   if(reason){
     ace6_bad++;ace6_diag.read_bad++;ace6_diag.last_read=reason;
     ace6_diag.index=0xff;ace6_diag.code=ace6_packet.code;ace6_diag.bytes=wire.bytes;ace6_diag.wire=wire;
@@ -926,16 +934,20 @@ static void ace6_thread(__unused void *parameter,__unused wait_result_t result) 
   bool good=ace6_setup();
   if(!good){hakios_say("ace6-touch: setup failed code=%x bytes=%u\n",ace6_packet.code,ace6_packet.n);ace6_cleanup();}
   lck_mtx_unlock(&ace6_touch_lock);
-  uint32_t adaptive = 0;
+  uint32_t adaptive = 1;
   PE_parse_boot_argn("ace6_perf", &adaptive, sizeof(adaptive));
-  if (adaptive) hakios_say("ace6-touch: adaptive 2/8 ms polling enabled\n");
+  struct ace6_tcm_bus reports = ace6_bus;
+  if (adaptive) {
+    reports.transfer = ace6_report_transfer;
+    hakios_say("ace6-touch: adaptive 2/8 ms polling enabled, report half-cycle 2 us\n");
+  }
   uint64_t last_active = 0, next_deadline = 0;
   bool active = false;
   while (good && !__atomic_load_n(&ace6_stop_requested, __ATOMIC_ACQUIRE)) {
     uint64_t looked = adaptive ? ace6_poll_clock_us() : 0;
     lck_mtx_lock(&ace6_touch_lock);
     unsigned before = ace6_frames;
-    if (!__atomic_load_n(&ace6_stop_requested, __ATOMIC_ACQUIRE)) ace6_poll();
+    if (!__atomic_load_n(&ace6_stop_requested, __ATOMIC_ACQUIRE)) ace6_poll(&reports);
     bool event = adaptive && ace6_frames != before;
     bool down = adaptive && ace6_any_down();
     lck_mtx_unlock(&ace6_touch_lock);
