@@ -798,4 +798,34 @@ From the kernel root in WSL, `python3 devices/ace6/gpu/direct-metal/build-kernel
 
 GCC and Clang passed DPU, scheduling, GPU admission and 576 row cases with ASan and UBSan. The DPU tests exercise both auxiliary banks, immediate source overwrite, live and submitted buffer isolation, timeout and retry, register replay, sampling, handback, queue rejection and wake counts. Layer retention, 2,688 compositor cases, 11,616 scaling cases, CPU, VSync, GPU speed and 55 parser tests passed. Replaying the archived 18 data reproduced the prior fields for 3,498 producer samples, 319 reuse waits and 27 staging windows.
 
-Device testing is paused. Verify bank selection and visible output during video playback, controls, transitions and capture. Measure release timing, GPU reuse, submitter wake chains, power and motion intervals on the same workloads. Independent RGB multi-layer routing still needs a workload supplying separate surfaces.
+#### Device verification on 23G90 System03
+
+The PLQ110 ran top-level `f543b8c9`, kernel `e8215885` and userland `b56e414c`. Only the kernel entry changed from 18. The resident XNUP SHA-256 was `cd73080f1655bc65be0be1952cde57fc95dfb129c28490260f59841491153d9f`. Boot transfer verified 42,057,728 bytes and USB verified 65,536 bytes each way. There were 459 snapshots with 11 discontinuities, five during startup and six around 69–71 s. Compare adjacent events within uninterrupted segments. Reproduce the standard reports locally with `python -B devices/ace6/gpu/direct-metal/performance.py ios26-work/ace6-23g90-resident/interactive-19-device-test`.
+
+The trace has 7,849 frame records and 7,846 matched admissions at depth two. In 23 completed counter windows covering 7,891 frames, 16 full arrivals replaced 16 queued frames and zero losses were reported. Window counters and recovered frame records have different capture boundaries. There were zero CTL timeouts and zero refresh-resume errors. The submit-to-queue median was 5 µs and p95 was 13 µs, versus 6 and 13 µs in 18. The trace does not count wakeups avoided.
+
+| Mixed video measurement | 18 | 19 |
+| --- | ---: | ---: |
+| Observed latches / hardware pairs | 947 / 947 | 1,539 / 1,539 |
+| Prior CTL observed ≥200 µs after ready and before first read | 587 | 0 |
+| Ready to first source read p95 | 7.149 ms | 0.007 ms |
+| Drawing p95 | 1.977 ms | 1.815 ms |
+| Ready to presenter done p95 | 8.748 ms | 7.863 ms |
+| Ready to observed latch p95 | 16.039 ms | 15.244 ms |
+| Observed latch interval p95 | 32.363 ms | 35.683 ms |
+
+**Video reader lifetime passed the trace checks.** All 614 early staging records fit the following order within a single capture segment. Readiness preceded the NV12 copy, release preceded the prior CTL observation, UI preparation followed that observation, and presenter completion preceded the new latch observation. Of these, 600 had a prior CTL observation at least 200 µs after readiness. The NV12 copy took 67 µs median and 135 µs p95. Release led UI work by 2.540 ms median and 7.125 ms p95. This measures the earlier end of a read reservation. Actual producer savings depend on contention. The first read now covers just the video plane in these frames. The UI still waits for a safe slot.
+
+The DPU switched between 0x30000 and 0x30003 three times in each direction. VIG pitch read back as 0x05000500 for NV12 and DMA alternated between 5,088 and 5,120 bytes. There were 814 partial hardware video updates and 77 software video pairs. All 77 software pairs had observed latches. Native helper observations covered 6,229 of 6,233 frames. Native draw p95 rose from 1.605 to 1.699 ms. Independent RGB layers, the idle redraw stride change, panel quality, exact bank addresses and power still need separate evidence. Content and gestures differed between runs.
+
+#### Remaining producer stalls
+
+Of 749 single-contact movement intervals, 55 spanned at least three refreshes. The longest stages were before Begin in 25, Begin to submission in 15, copy to observed latch in 14 and submission to readiness in one. In ten of the 14 late observations, the presenter sampled CTL within 10 µs after the next frame became ready. Of the 15 Begin-to-submission cases, eight used DPU video, five software video and two native helper frames.
+
+Horizontal motion had 17/228 long intervals versus 14/327 in 18. In 15 of the 17, the longest stage preceded Begin on a native frame. Each Begin thread slept once and the submitter woke it 18–61 µs before Begin. The submitter's longest sleep ended earlier, with the same kernel thread-call worker as waker in all 15. Durations fell within 60 µs of one, two, three or four periods at 120 Hz (11, 1, 2 and 1 samples respectively). Ten final submitter wakes came from a thread-call worker and five from a user task. All five user-task wakes occurred after the Begin thread had already been woken. No recorded submitter reuse wait overlapped the interval from previous latch to Begin wake. The worker class does not identify the callback. Trace its scheduling and deadline relative to the producer before changing frame pacing.
+
+All 3,322 slow producer records included both wake classes. The 337 GPU writer waits completed without failure. Of 316 unique single-layer read matches, 284 overlapped slow display fences for 2,148,444 µs in total. The longest sleep fell inside a same-thread reuse wait in 139 intervals, totaling 1,390,620 µs. The 414 slow display fences had p95 of 18.743 ms including 18.736 ms p95 in GPU waits. The 106 contended GPU admissions had p95 of 14.640 ms and zero failures. Execution and notification delay remain combined. All eight CPUs participated, GPU samples covered 160–1,100 MHz with a 67.9 °C sampled maximum and IFPC confirmed. The final touch counter reported 3,072 successful reports and zero rejected.
+
+#### Return and evidence limits
+
+The five-finger 1,500 ms marker, both CPU frequency restores, station and ath12k stop, Data push/commit/flush success and UFS restoration were captured. All 194,323 asynchronous UFS requests completed with zero failures. Two amplifier power-off messages were captured. Speaker exit still reported phase 15, code 15 and safe=0. Android completed boot on slot A before the runner recovered the final RAM boot log. The runner exited with status 1 and the reserved console remained unavailable on retry. Final GPU retirement and complete teardown remain unverified. Captured windows contained no panic, GPU fault or crash marker.
