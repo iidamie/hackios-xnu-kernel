@@ -196,7 +196,7 @@ class PerformanceTests(unittest.TestCase):
 
     def test_producer_blocking_wait_attribution_and_deduplication(self):
         ipc = ('tl: stall b 54 tid 42 prev s 53 from 1000 at 40000 count 2 wait 1200 wake 32000 '
-               'hint 2 result 0 by 23 msg 1/-33\n')
+               'hint 2 result 0 by 23 msg 1/-33 src u/c/77/39971\n')
         timeout = ('tl: stall s 55 tid 42 prev b 54 from 2000 at 40000 count 1 wait 10000 wake 38000 '
                    'hint 3 result 1 by 0 msg 0/0\n')
         invalid = ('tl: stall b 56 tid 42 prev s 55 from 3000 at 40000 count 1 wait 41000 wake 42000 '
@@ -217,6 +217,12 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(rows[0]['phase'], 'b')
             self.assertEqual(rows[0]['longest_sleep_us'], '30800')
             self.assertEqual(rows[0]['message_id'], '-33')
+            self.assertEqual(rows[0]['waker_source'], 'user_task')
+            self.assertEqual(rows[0]['last_source'], 'thread_call')
+            self.assertEqual(rows[0]['last_waker_tid'], '77')
+            self.assertEqual(rows[0]['after_last_wake_us'], '29')
+            self.assertEqual(rows[1]['last_wake_us'], '')
+            self.assertEqual(result['producer_blocking']['after_last_wake']['n'], 1)
             queue = list(csv.DictReader((folder/'framebuffer-queue-waits.csv').read_text().splitlines()))
             self.assertEqual(queue[0]['swap'], '54')
             self.assertEqual(queue[0]['wait_us'], '3000')
@@ -379,6 +385,18 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(match['prior_latch_before_read_200us']['p50_ms'], .22)
         self.assertIsNone(group(latch.replace('320', '700') + frame)['prior_latch_before_read_200us'])
         self.assertEqual(group(latch + '\n--- snapshot discontinuity ---\n' + frame)['continuous_pairs'], 0)
+
+    def test_early_video_boundaries(self):
+        pair = 'tl: nv12 19 begin 100 end 300 released 321 ui 5000\n'
+        log = pair * 2 + pair.replace('begin 100', 'begin 360') + pair.replace('ui 5000', 'ui 305')
+        log += pair.replace('released 321', 'released 299') + pair[:-6]
+        report = P['dpu_report'](log, [], {})
+        self.assertEqual(report['prepared_while_pending'], 0)
+        early = report['early_video']
+        self.assertEqual(early['samples'], 1)
+        self.assertEqual(early['copy']['max_ms'], .2)
+        self.assertEqual(early['release']['max_ms'], .021)
+        self.assertEqual(early['release_to_ui']['max_ms'], 4.679)
 
     def test_dpu_prior_latch_and_overlap(self):
         log = ('fb dpu: slots=3 ctl=0 pipes=0x3 intf=1 qseed=0 stride=5088 rows=2800\n'

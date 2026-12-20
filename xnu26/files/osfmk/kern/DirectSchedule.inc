@@ -27,22 +27,29 @@ direct_schedule_sample(uint32_t swap, bool submit, uint32_t hz)
     uint64_t tid = thread_tid(self);
     uint64_t now = mach_absolute_time();
     struct producer_slot previous = producer_take(tid, swap, submit, now);
-    uint64_t runnable = timer_grab(&self->runnable_timer);
-    uint64_t started = self->runnable_timer.tstamp;
-    if (started && now >= started) runnable += now - started;
-    uint64_t made = self->last_made_runnable_time;
-    uint64_t dispatch = current_processor()->last_dispatch;
-    unsigned cpu = current_processor()->cpu_id;
-    int priority = self->sched_pri, base = self->base_pri;
+    uint64_t runnable = 0, made = 0, dispatch = 0;
+    unsigned cpu = 0;
+    int priority = 0, base = 0;
+    if (!submit) {
+        runnable = timer_grab(&self->runnable_timer);
+        uint64_t started = self->runnable_timer.tstamp;
+        if (started && now >= started) runnable += now - started;
+        made = self->last_made_runnable_time;
+        dispatch = current_processor()->last_dispatch;
+        cpu = current_processor()->cpu_id;
+        priority = self->sched_pri;
+        base = self->base_pri;
+    }
     ml_set_interrupts_enabled(interrupts);
 
     const struct producer_wait *wait = &previous.longest;
     if (wait->count && now > previous.since && direct_schedule_us(now - previous.since) >= 1500000u / hz) {
-        hakios_tl("tl: stall %s %u tid %llu prev %s %u from %llu at %llu count %u wait %llu wake %llu hint %u result %d by %llu msg %u/%d\n",
+        hakios_tl("tl: stall %s %u tid %llu prev %s %u from %llu at %llu count %u wait %llu wake %llu hint %u result %d by %llu msg %u/%d src %c/%c/%llu/%llu\n",
             submit ? "s" : "b", swap, tid, previous.submit ? "s" : "b", previous.swap,
             direct_schedule_us(previous.since), direct_schedule_us(now), wait->count,
             direct_schedule_us(wait->start), direct_schedule_us(wait->wake), wait->hint, wait->result,
-            wait->waker, (unsigned)wait->received, wait->message);
+            wait->waker, (unsigned)wait->received, wait->message, wait->source, wait->last_source,
+            wait->last_waker, direct_schedule_us(wait->last_wake));
     }
     if (submit) return;
     hakios_tl("tl: sched %u tid %llu at %llu user %llu system %llu runnable %llu made %llu dispatch %llu cpu %u pri %d base %d\n",

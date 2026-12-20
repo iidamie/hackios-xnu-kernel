@@ -54,7 +54,9 @@ REUSE_WAIT = re.compile(r'tl: reuse tid (\d+)(?: sid (\d+))? from (\d+) until (\
 def producer_blocking_counters(folder, text, describe, write_csv):
     """Attribute long producer intervals to their longest scheduler sleep."""
     pattern = (r'tl: stall ([bs]) (\d+) tid (\d+) prev ([bs]) (\d+) from (\d+) at (\d+) '
-               r'count (\d+) wait (\d+) wake (\d+) hint (\d+) result (-?\d+) by (\d+) msg ([01])/(-?\d+)\b')
+               r'count (\d+) wait (\d+) wake (\d+) hint (\d+) result (-?\d+) by (\d+) msg ([01])/(-?\d+)\b'
+               r'(?: src ([iuck])/([iuck])/(\d+)/(\d+)\b)?')
+    sources = {'i': 'interrupt', 'u': 'user_task', 'c': 'thread_call', 'k': 'kernel_thread'}
     # The longest sleep after SwapEnd N appears at the next checkpoint of
     # that thread. An overlapping SwapBegin on another thread is not evidence.
     values = {}
@@ -78,12 +80,13 @@ def producer_blocking_counters(folder, text, describe, write_csv):
     rows = []
     for entry, (candidates, writers) in values.items():
         (phase, swap, tid, previous_phase, previous_swap, start, end, count,
-         wait, wake, hint, result, waker, received, message) = entry
+         wait, wake, hint, result, waker, received, message, source, last_source, last_tid, last) = entry
         start, end, wait, wake = map(int, (start, end, wait, wake))
         sleep = wake - wait
         after_wake = end - wake
         if end < start or wait < start or wake < wait or wake > end:
             continue
+        final = int(last) if last and wake <= int(last) <= end else None
         overlap = [min(wake, b) - max(wait, a) for a, b in candidates
                    if start <= a <= b <= end and max(wait, a) < min(wake, b)]
         rows.append(dict(phase=phase, swap=int(swap), tid=int(tid), previous_phase=previous_phase,
@@ -91,6 +94,9 @@ def producer_blocking_counters(folder, text, describe, write_csv):
                          interval_us=end-start, wake_count=int(count), wait_us=int(wait), wake_us=int(wake),
                          longest_sleep_us=sleep, after_wake_us=after_wake, block_hint=int(hint),
                          wait_result=int(result), waker_tid=int(waker), received_message=int(received),
+                         waker_source=sources.get(source), last_source=sources.get(last_source) if final is not None else None,
+                         last_waker_tid=int(last_tid) if final is not None else None, last_wake_us=final,
+                         after_last_wake_us=end-final if final is not None else None,
                          message_id=int(message), queue_overlap_us=overlap[0] if len(overlap) == 1 else None,
                          reuse_sleep_us=sleep if len(writers) == 1 else None))
     if not rows:
@@ -122,6 +128,7 @@ def producer_blocking_counters(folder, text, describe, write_csv):
                 queue_overlaps=len(overlaps), queue_overlap_duration=describe(overlaps),
                 longest_sleep=describe([row['longest_sleep_us'] for row in rows]),
                 after_wake=describe([row['after_wake_us'] for row in rows]),
+                after_last_wake=describe([r['after_last_wake_us'] for r in rows if r['last_wake_us'] is not None]),
                 by_block_hint=by_hint, received_messages=messages)
 
 
@@ -520,6 +527,12 @@ def dpu_report(text, frames, latches, describe):
     prepared = {tuple(map(int, match)) for match in re.findall(
         r'tl: dpu (\d+) begin (\d+) end (\d+) retired (\d+)\b', text)}
     waits = [retired - end for _, begin, end, retired in prepared if begin <= end <= retired]
+    # Each record is self-contained. A reader release can precede the UI
+    # copy even when the CTL observation is absent from this snapshot.
+    early = {tuple(map(int, match)) for match in re.findall(
+        r'tl: nv12 (\d+) begin (\d+) end (\d+) released (\d+) ui (\d+)\b', text)}
+    video = [(end - begin, released - end, ui - released) for _, begin, end, released, ui in early
+             if begin <= end <= released <= ui]
     admissions = [row for row in frames if row.get('queue_depth') and row.get('submit_us') is not None
                   and row.get('queued_us') is not None and row['queued_us'] >= row['submit_us']]
     depth = {str(n): sum(row['queue_depth'] == n for row in admissions) for n in (1, 2)}
@@ -541,6 +554,9 @@ def dpu_report(text, frames, latches, describe):
     for group in by_mode.values():
         group['prior_latch_at_least_200us_after_ready'] = describe(group.pop('prior_latch_us'))
     return dict(config=config, by_mode=by_mode, prepared_while_pending=len(waits),
+                early_video=dict(samples=len(video), copy=describe([v[0] for v in video]),
+                                 release=describe([v[1] for v in video]),
+                                 release_to_ui=describe([v[2] for v in video])),
                 queue_depth_samples=depth,
                 submit_to_queued=describe([row['queued_us'] - row['submit_us'] for row in admissions]),
                 after_draw_to_prior_latch=describe(waits), timed_out=len(lost),

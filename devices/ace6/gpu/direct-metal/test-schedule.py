@@ -32,6 +32,7 @@ struct message { int msgh_id; };
 static struct message *ikm_header(struct message *msg) { return msg; }
 typedef struct thread {
     uint64_t tid, last_run_time;
+    void *task, *thc_state;
     unsigned block_hint, ith_state;
     struct message *ith_kmsg;
     struct { uint64_t all_bits, tstamp; } runnable_timer;
@@ -40,6 +41,8 @@ typedef struct thread {
 } *thread_t;
 static struct thread thread = {.tid=23}, submitter = {.tid=42}, other = {.tid=77};
 static thread_t running = &thread;
+static void *kernel_task = &other;
+#define get_threadtask(t) ((t)->task)
 static uint64_t now = 1000;
 static struct { uint64_t last_dispatch; unsigned cpu_id; } processor;
 struct recount_times_mach { uint64_t rtm_user, rtm_system; };
@@ -98,6 +101,9 @@ int main(void) {
     thread.last_run_time = 1100;
     producer_unblock(&thread, 18000, THREAD_AWAKENED, false);
     msg.msgh_id = 98;
+    running = &other;
+    other.task = kernel_task;
+    other.thc_state = &msg;
     thread.last_run_time = 18100;
     producer_unblock(&thread, 18500, THREAD_AWAKENED, false);
     producer_unblock(&other, 19900, THREAD_AWAKENED, false);
@@ -110,10 +116,10 @@ int main(void) {
     now = 20000;
     running = &thread;
     direct_schedule_sample(54, false, 120);
-    assert(!strcmp(stall, "tl: stall b 54 tid 23 prev b 53 from 1000 at 20000 count 2 wait 1100 wake 18000 hint 2 result 0 by 42 msg 1/-33\n"));
+    assert(!strcmp(stall, "tl: stall b 54 tid 23 prev b 53 from 1000 at 20000 count 2 wait 1100 wake 18000 hint 2 result 0 by 42 msg 1/-33 src u/c/77/18500\n"));
     running = &submitter;
     direct_schedule_sample(54, true, 120);
-    assert(!strcmp(stall, "tl: stall s 54 tid 42 prev s 53 from 1200 at 20000 count 1 wait 1300 wake 19000 hint 2 result 1 by 0 msg 0/0\n"));
+    assert(!strcmp(stall, "tl: stall s 54 tid 42 prev s 53 from 1200 at 20000 count 1 wait 1300 wake 19000 hint 2 result 1 by 0 msg 0/0 src i/i/0/19000\n"));
     stall[0] = 0;
     interrupts = false;
     submitter.last_run_time = 21000;

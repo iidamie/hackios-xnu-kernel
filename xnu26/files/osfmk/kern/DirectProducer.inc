@@ -6,8 +6,10 @@
  * No object references, message bodies or wait addresses are retained. */
 struct producer_wait {
     uint64_t start, wake, waker;
+    uint64_t last_wake, last_waker;
     uint32_t hint, count;
     int result, message;
+    char source, last_source;
     bool received;
 };
 
@@ -58,10 +60,22 @@ producer_unblock(thread_t thread, uint64_t now, wait_result_t result, boolean_t 
     if (!slot || start < slot->since || start >= now) return;
     struct producer_wait *wait = &slot->longest;
     wait->count++;
+    /* The longest sleep and the final handoff often have different wakers.
+     * Only kernel threads use the thc_state arm of the exception union. */
+    wait->last_wake = now;
+    if (interrupt) {
+        wait->last_waker = 0;
+        wait->last_source = 'i';
+    } else {
+        thread_t self = current_thread();
+        wait->last_waker = thread_tid(self);
+        wait->last_source = get_threadtask(self) != kernel_task ? 'u' : self->thc_state ? 'c' : 'k';
+    }
     if (now - start < wait->wake - wait->start) return;
     wait->start = start;
     wait->wake = now;
-    wait->waker = interrupt ? 0 : thread_tid(current_thread());
+    wait->waker = wait->last_waker;
+    wait->source = wait->last_source;
     wait->hint = thread->block_hint;
     wait->result = result;
     /* ipc_mqueue_post installs the successful receive before the identified

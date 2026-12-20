@@ -773,3 +773,29 @@ All eight CPUs were active. GPU samples ranged from 160 to 1,100 MHz. All 319 wr
 Of 1,127 moving single-contact intervals, 42 spanned at least three refreshes. The longest stage was before Begin in 20, copy end to CTL observation in 15, Begin to submission in six and submission to readiness in one. For all 20 pre-Begin cases, a move arrived after the previous latch and the submitter woke the Begin thread 27–67 µs before Begin. No submitter reuse wait overlapped that interval. Its own longest sleep ended with the same unidentified waker across these samples, with 3–12 wakes per interval. In 14 of the 15 late CTL observations, the next frame became ready just 2–6 µs earlier. The presenter polls on either side of fences, so this timestamp can include time spent away from the CTL register.
 
 Five-finger return, both CPU frequency restores, WLAN shutdown, Data flush and UFS restoration were captured. All 216,294 asynchronous UFS operations completed with zero failures. The speaker exit still reported phase 15, code 15 and safe=0. Android A restarted before the final boot log arrived, the runner exited with status 1 and pstore was unavailable. No panic, GPU fault or crash marker appeared in the captured windows. The final loader handshake and complete hardware teardown remain unverified.
+
+### PLQ110 interactive-19
+
+#### Video reader lifetime
+
+In 18 the presenter waited for both primary buffers to become safe to alternate before staging any part of a mixed pair. The live UI and the submitted UI occupy A and B. Their two NV12 sources use separate halves of the 14 MiB auxiliary mapping. For a 1,280-byte pitch and 716 fetch rows, Y and UV together need 1,374,720 bytes per frame. Each half can hold two such images.
+
+After all source fences pass, the presenter checks for two consecutive video pairs and a compatible incoming pair. If CTL is still pending, it stages Y and UV in the unused 3.5 MiB bank of the live half and releases that layer's read reservation. UI copying still waits for retirement. The UI reader protects its owner even if layers alias. A retained layer is read afresh. No extra scanout allocation or additional CTL submission is needed. Full-width equal-pitch copies can span intermediate row padding. Crops, differing pitches and final pixels retain row bounds. Odd luma and short chroma tails come from the original source.
+
+The programmed pair carries its auxiliary offset through watchdog replay, capture and loader handback. Failed retirement leaves both active fetches intact and releases outstanding readers exactly once. The next attempt revalidates and stages fresh content. RGB transitions, larger planes, missing explicit rectangles and incompatible geometry use the existing retirement path. Normal presentation and filtered idle redraw now select buffer address, history and pitch together. This corrects the stale 5,088/5,120-byte stride when idle redraw changes slots.
+
+#### Producer and measurements
+
+In 1,995 of 8,794 consecutive timed admissions within continuous segments of 18, the new queue timestamp preceded the previous frame's done timestamp. The presenter was already working. SwapEnd now wakes the presenter on the empty-to-nonempty transition under the queue lock. Empty slots receive one private 1,132-byte request copy. Replacing an unstarted frame still requires a separate snapshot until every layer reference has been acquired. The ring depth remains two.
+
+The source timing span now includes the gap between the early NV12 read and the UI read. Draw time sums the two drawing passes. The worker breakdown describes the UI pass for these pairs. Read `dpu.early_video` for the number of complete records and the copy, reader release and release-to-UI timings. The last interval includes scheduling and CTL observation. Compare final frame intervals and submission stalls as well as source start times. The 587 prior delays provide an opportunity count only.
+
+Under full profiling, `producer-blocks.csv` now distinguishes the longest sleep's waker from the final wake before each slow producer checkpoint. The suffix records both classes, the final waker ID and its wake timestamp. Classes identify interrupt context, a thread in a user task, a kernel thread-call worker or another kernel thread. Wake-to-checkpoint time includes scheduling and execution. Earlier captures leave the extra columns empty. Begin-only CPU accounting is skipped at submission.
+
+#### Offline verification for 23G90
+
+From the kernel root in WSL, `python3 devices/ace6/gpu/direct-metal/build-kernel.py out/interactive-19 --full-performance --wifi-source .` compiled 81/81 units and linked the kernel. The link manifest includes the framebuffer, scheduler and the existing PLQ110 ath12k object (SHA-256 `42110ff8d99182db4f786dfed161ea0583f71786dafd088a70b862156b240651`).
+
+GCC and Clang passed DPU, scheduling, GPU admission and 576 row cases with ASan and UBSan. The DPU tests exercise both auxiliary banks, immediate source overwrite, live and submitted buffer isolation, timeout and retry, register replay, sampling, handback, queue rejection and wake counts. Layer retention, 2,688 compositor cases, 11,616 scaling cases, CPU, VSync, GPU speed and 55 parser tests passed. Replaying the archived 18 data reproduced the prior fields for 3,498 producer samples, 319 reuse waits and 27 staging windows.
+
+Device testing is paused. Verify bank selection and visible output during video playback, controls, transitions and capture. Measure release timing, GPU reuse, submitter wake chains, power and motion intervals on the same workloads. Independent RGB multi-layer routing still needs a workload supplying separate surfaces.

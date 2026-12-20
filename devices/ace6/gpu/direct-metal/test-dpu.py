@@ -127,7 +127,7 @@ struct MiniIOSurface {
 };
 static MiniIOSurface pool[4];
 static MiniIOSurface *MiniIOSurfaceCopy(unsigned sid) {
-    assert(sid && sid < 4);
+    if (!sid || sid >= 4) return nullptr;
     pool[sid].refs++;
     return pool + sid;
 }
@@ -208,9 +208,10 @@ struct IOMobileFramebuffer {
     void islandPanel() { assert(!fIsland.h); }
     void drawLayer(MiniIOSurface *, const int32_t *, const int32_t *, RowTiming *) { flip_whole(); }
     bool drawYuvLayer(MiniIOSurface *, const int32_t *, const int32_t *, bool, MiniIOSurface *, RowTiming *, bool);
+    void drawYuvJob(YuvJob &, bool, RowTiming *);
     void compositeLayerOver(MiniIOSurface *, const int32_t *, const int32_t *);
     bool drawRgbLayers(const uint8_t *, MiniIOSurface **, uint32_t, RowTiming *);
-    void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *, bool);
+    void showLayers(const uint8_t *, MiniIOSurface **, uint32_t, bool, uint32_t *, MiniIOSurface **, bool *, RowTiming *, bool, YuvJob * = nullptr);
     uint32_t *fRowChanged = nullptr, *fRecRow = nullptr, *fColumn = nullptr;
     uint16_t *fColumnWeight = nullptr;
     uint32_t fDiffPixels = 0, fDiffLeft = 0, fDiffRight = 0, fDiffTop = 0, fDiffBottom = 0;
@@ -255,6 +256,7 @@ static void check_producer() {
     for (unsigned limit : {2u, 1u}) {
         gQueue = limit;
         queueSleeps = 0;
+        wakeups = 0;
         IOMobileFramebuffer fb = {};
         MiniFramebufferLayer layers[SWAP_LAYERS] = {};
         uint8_t swap[SWAP_SIZE] = {};
@@ -284,6 +286,11 @@ static void check_producer() {
         assert(send(3, limit == 1 ? 1 : 0) == kIOReturnSuccess && queueSleeps == 0 && fb.fStatLost == 0);
         assert(fb.fSwapsWaiting == limit && pool[3].refs == 2 && pool[3].shownReading == 1);
         assert(fb.fSwapPendingValid == (limit == 1));
+        auto *newest = limit == 1 ? fb.fSwapPending : fb.fSwap[1];
+        uint8_t saved[SWAP_SIZE];
+        memcpy(saved, newest, sizeof(saved));
+        assert(send(4, 2) == kIOReturnBadArgument && !memcmp(newest, saved, sizeof(saved)));
+        assert(pool[3].refs == 2 && pool[3].shownReading == 1 && wakeups == 1);
         if (limit == 2) {
             assert(fb.fSwapSurfaces[(fb.fSwapFirst + 1) % SWAP_QUEUE][0] == pool + 3);
             assert(fb.fSwapSurfaces[(fb.fSwapFirst + 1) % SWAP_QUEUE][1] == pool + 2);
@@ -306,6 +313,8 @@ static void check_producer() {
         assert(fb.fStatCoalesced == 1);
         assert(swapWord(fb.fSwap[(fb.fSwapFirst + fb.fSwapsWaiting - 1) % SWAP_QUEUE], SWAP_ID) == nextSwap);
         while (fb.fSwapsWaiting) finish();
+        assert(wakeups == 1 && send(2) == kIOReturnSuccess && wakeups == 2);
+        finish();
         for (auto &layer : layers) MiniIOSurfaceDrop(layer.surface);
         for (auto &s : pool) assert(!s.refs && !s.shownReading);
     }
@@ -407,8 +416,9 @@ static void check_pitch() {
     auto right = FLIP_MDP + flipPipe[1].base;
     for (unsigned i = 1; i <= 5; i++) {
         unsigned pitch = i % 3 ? 5120 : 5088;
-        auto *target = flip_target(nullptr);
-        assert(flip_native_stride(flip_next_slot(), 5088) == pitch);
+        uint32_t selected = 0;
+        auto *target = flip_target(nullptr, false, nullptr, &selected);
+        assert(selected == pitch && flip_native_stride(flip_next_slot(), 5088) == pitch);
         for (unsigned y = 0; y < height; y++) {
             memset(target + y * pitch, y % 251, 5088);
             if (pitch > 5088) memset(target + y * pitch + 5088, 0xff, pitch - 5088);
@@ -1113,7 +1123,7 @@ static void check_short_video() {
 }
 
 #include "test-dpu-rgb.inc"
-
+#include "test-dpu-video.inc"
 int main() {
     for (auto &slot : slots) slot.resize(FLIP_DPU_SCALE_SLOT_BYTES);
     check_slots();
@@ -1124,6 +1134,7 @@ int main() {
     check_scaled_copy_shares();
     check_mix_shares();
     check_mix();
+    check_pending_video();
     check_rgb_mix();
     check_short_video();
     check_partial_video(357);

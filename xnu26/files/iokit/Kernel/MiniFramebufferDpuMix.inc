@@ -21,7 +21,7 @@
 struct mix_geometry {
 	uint32_t width, height, pitch, top, rows, matrix;
 	bool full, rgb;
-	uint32_t left;
+	uint32_t left, offset;  /* byte offset inside this primary slot's auxiliary half */
 	/* VIG needs an even NV12 fetch height. QSEED uses the visible height. */
 	uint32_t fetch_rows() const { return (height + 1u) & ~1u; }
 };
@@ -40,7 +40,7 @@ static struct {
 	bool capable, active, prepared;
 	uint8_t *video;
 	uint32_t video_pa, normal_flush;
-	mix_geometry current, next;
+	mix_geometry previous, current, next;
 	struct {
 		dpu_pipe_saved vig;
 		uint32_t uv, csc[18], dma[sizeof(mix_dma_regs) / sizeof(uint32_t)];
@@ -324,6 +324,7 @@ dpu_mix_commit(void)
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, pipes);
 		flip_wr(FLIP_CTL(flip.ctl) + MIX_PIPE_ACTIVE, pipes);
 	}
+	dpuMix.previous = a;
 	dpuMix.current = b;
 	dpuMix.active = dpuMix.prepared;
 	dpuMix.prepared = false;
@@ -333,7 +334,7 @@ static bool
 dpu_mix_addresses(unsigned which)
 {
 	if (!dpuMix.active) return false;
-	uint32_t auxiliary = dpuMix.video_pa + which * MIX_VIDEO_BYTES;
+	uint32_t auxiliary = dpuMix.video_pa + which * MIX_VIDEO_BYTES + dpuMix.current.offset;
 	uint32_t primary = (uint32_t)flip.pa[which];
 	uint32_t stride = flip_native_stride(which, FLIP_ACE6_ROW_BYTES);
 	for (unsigned p = 0; p < 2; p++) {

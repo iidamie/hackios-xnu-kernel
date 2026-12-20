@@ -255,6 +255,7 @@ surfacePixelsZero(MiniIOSurface * s)
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 struct RowJob;
+struct YuvJob;
 struct RowTiming {
 	enum Path { Unmeasured, Native, Video, Rgb, Hybrid, PathCount } path;
 	uint32_t stagedBytes, dpuPixels, cpuPixels;
@@ -414,11 +415,12 @@ public:
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
 	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst,
 	    bool clearBg, MiniIOSurface *overlay, RowTiming *timing, bool canMix);
+	void drawYuvJob(YuvJob &video, bool mixed, RowTiming *timing);
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	bool drawRgbLayers(const uint8_t *swap, MiniIOSurface **surfaces, uint32_t layers, RowTiming *timing);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing,
-	    bool canMix = false);
+	    bool canMix = false, YuvJob *staged = nullptr);
 	bool drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming * timing);
 	void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
 	void runHelperRows(struct RowJob * job, uint32_t * blendRow);
@@ -691,7 +693,17 @@ IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayer *layers)
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
 	bool full = fSwapsWaiting >= swapQueue();
-	uint8_t incoming[SWAP_SIZE];
+	/* Only the newest unstarted frame is replaceable. At depth one keep
+	 * a mailbox because the presenter may already own the ring head. */
+	bool mailbox = full && fSwapsWaiting == 1;
+	unsigned slot = (fSwapFirst + fSwapsWaiting - (full ? 1 : 0)) % SWAP_QUEUE;
+	uint8_t *destination = mailbox ? fSwapPending : fSwap[slot];
+	MiniIOSurface **owners = mailbox ? fSwapPendingSurfaces : fSwapSurfaces[slot];
+	/* Resolve directly in an empty slot. Preserve a queued request until
+	 * the replacement has acquired every layer from its private snapshot. */
+	bool releaseReplaced = full && (!mailbox || fSwapPendingValid);
+	uint8_t replacement[SWAP_SIZE];
+	uint8_t *incoming = releaseReplaced ? replacement : destination;
 	MiniIOSurface *incomingSurfaces[SWAP_LAYERS] = {};
 	memcpy(incoming, swap, SWAP_SIZE);
 	if (!resolveSwapLayers(layers, incoming, incomingSurfaces)) {
@@ -700,36 +712,22 @@ IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayer *layers)
 	}
 	fStatQueueFull += full;
 	reserveDisplayReads(incomingSurfaces);
-	SwapTiming incomingTiming = { mach_absolute_time(), 0 };
 	MiniIOSurface *replacedSurfaces[SWAP_LAYERS] = {};
-	bool releaseReplaced = false;
-	if (!full) {
-		unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
-		memcpy(fSwap[slot], incoming, SWAP_SIZE);
-		memcpy(fSwapSurfaces[slot], incomingSurfaces, sizeof(incomingSurfaces));
-		if (gTouchLat) fSwapTiming[slot] = incomingTiming;
-		fSwapsWaiting++;
-		IOLockWakeup(fSwapLock, fSwap, true);
-	} else if (fSwapsWaiting > 1) {
-		/* The head is already in progress. Replace the newest frame that the
-		 * presenter has not started, preserving queue depth and the current read. */
-		unsigned slot = (fSwapFirst + fSwapsWaiting - 1) % SWAP_QUEUE;
-		memcpy(replacedSurfaces, fSwapSurfaces[slot], sizeof(replacedSurfaces));
-		memcpy(fSwap[slot], incoming, SWAP_SIZE);
-		memcpy(fSwapSurfaces[slot], incomingSurfaces, sizeof(incomingSurfaces));
-		if (gTouchLat) fSwapTiming[slot] = incomingTiming;
+	if (releaseReplaced) {
+		memcpy(destination, incoming, SWAP_SIZE);
+		memcpy(replacedSurfaces, owners, sizeof(replacedSurfaces));
 		fStatCoalesced++;
-		releaseReplaced = true;
-	} else {
-		/* At depth one the only ring entry may already be in the presenter.
-		 * Keep a replaceable latest-frame mailbox without blocking SwapEnd. */
-		memcpy(replacedSurfaces, fSwapPendingSurfaces, sizeof(replacedSurfaces));
-		releaseReplaced = fSwapPendingValid;
-		memcpy(fSwapPending, incoming, sizeof(incoming));
-		memcpy(fSwapPendingSurfaces, incomingSurfaces, sizeof(incomingSurfaces));
-		if (gTouchLat) fSwapPendingTiming = incomingTiming;
-		fSwapPendingValid = true;
-		if (releaseReplaced) fStatCoalesced++;
+	}
+	memcpy(owners, incomingSurfaces, sizeof(incomingSurfaces));
+	if (gTouchLat) {
+		SwapTiming &timing = mailbox ? fSwapPendingTiming : fSwapTiming[slot];
+		timing = { mach_absolute_time(), 0 };
+	}
+	if (mailbox) fSwapPendingValid = true;
+	if (!full) {
+		fSwapsWaiting++;
+		/* The presenter sleeps under this lock only while the ring is empty. */
+		if (fSwapsWaiting == 1) IOLockWakeup(fSwapLock, fSwap, true);
 	}
 	IOLockUnlock(fSwapLock);
 	if (releaseReplaced) {
@@ -930,14 +928,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	bool rgb = fSingleLayer && surfaces[0] && surfaces[0]->info.planeCount == 0 &&
 	    surfaces[0]->info.bytesPerElement == 4;
-	uint8_t * target = flip_target(fBase, rgb, fBufferSeq);
+	bool canMix = dpuMix.capable && fIsland.h == 0 && fWidth == fPanelWidth && fHeight == fPanelHeight;
+	EarlyVideo early;
+	unsigned released = SWAP_LAYERS;
+	if (canMix && !fSingleLayer && fGraphics && flip.pending) {
+		released = fbStagePendingVideo(early, swap, surfaces, source_tl);
+	}
+	bool staged = released != SWAP_LAYERS;
+	if (staged) fBufferSeq[2] = 0;
+	uint8_t * target = flip_target(fBase, rgb, fBufferSeq, &fRowBytes);
 	if (target == NULL) {
-		releaseDisplayReads(surfaces);
+		releaseDisplayReads(surfaces, released);
 		failDisplaySwap(swap_id);
 		return false;
 	}
 	fBase = target;
-	if (flip.padded) fRowBytes = flip_native_stride(flip_next_slot(), (uint32_t)vinfo.v_rowbytes);
 	report = fSwapsShown < 8;
 	if (!fSingleLayer) {
 		fRowHashRows = 0;       /* the panel is drawn some other way: the next single frame draws whole */
@@ -953,10 +958,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (!flip.pending || flip_retire(0)) noteLatch(copy_began);
 	uint64_t prior_latch = 0;
 	RowTiming row_timing = {};
-	source_begin = source_tl ? mach_absolute_time() : 0;
+	uint64_t ui_begin = source_tl ? mach_absolute_time() : 0;
+	source_begin = source_tl && staged ? early.begin : ui_begin;
 	showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL,
-	    dpuMix.capable && fIsland.h == 0 && fWidth == fPanelWidth && fHeight == fPanelHeight);
+	    canMix, staged ? &early.job : nullptr);
 	source_end = source_tl ? mach_absolute_time() : 0;
+	if (source_tl && staged) row_timing.draw += early.end - early.begin;
 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
 	/*
 	 * What a black window is made of, for the batch 8 evidence gap: a surface is on the panel
@@ -986,12 +993,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * CTL retirement, capture or statistics. Only raw recording reads again. */
 	bool record_source = fGraphics && recorded && fRecBase && !fRecDone && fRecDurationNs &&
 	    !fRecScanout && fSingleLayer;
-	if (!record_source) releaseDisplayReads(surfaces);
+	if (!record_source) releaseDisplayReads(surfaces, released);
 	if (flip.pending) {
 		/* Slot C allows preparation alongside scanout. Do not overwrite
 		 * the CTL shadow registers until the previous flip has latched. */
 		if (!flip_finish_prepare()) {
-			if (record_source) releaseDisplayReads(surfaces);
+			if (record_source) releaseDisplayReads(surfaces, released);
 			failDisplaySwap(swap_id);
 			return false;
 		}
@@ -1017,7 +1024,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
     if (gDirectDelivery != 2) capture();
 	drawn = mach_absolute_time();
 	if (fGraphics) recordFrame(swap, recorded, cleared_black, drew_panel, drawn);
-	if (record_source) releaseDisplayReads(surfaces);
+	if (record_source) releaseDisplayReads(surfaces, released);
 	/* its pixels copied (and recorded): the swap after it may be handed over */
 	IOLockLock(fSwapLock);
 	finishSwapLocked();
@@ -1148,6 +1155,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
+	if (source_tl && staged) {
+		annibale_tl("tl: nv12 %u begin %llu end %llu released %llu ui %llu\n",
+		    swap_id, micros(early.begin), micros(early.end), micros(early.released), micros(ui_begin));
+	}
 	if (source_tl && prior_latch) {
 		annibale_tl("tl: dpu %u begin %llu end %llu retired %llu\n",
 		    swap_id, micros(source_begin), micros(source_end), micros(prior_latch));

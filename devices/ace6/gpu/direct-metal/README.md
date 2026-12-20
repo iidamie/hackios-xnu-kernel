@@ -119,7 +119,9 @@ USB 的 `gpu-batch-stage` 显示 Adreno8 当前阶段，23 只表示已进入该
 
 配合 `--profile` 核对启动行 `fb dpu: mix=1`、逐帧 `mode` 和 `dpu.by_mode` 下各模式的 `observed_latches`。`display-staging.csv` 按五秒窗口和路径记录逻辑写入字节、部分更新、行距匹配、硬件与软件混合面积。USB 缩略图和内核录屏按两层重建，验收色彩和分屏接缝需查看面板。
 
-`mix` 模式允许单层 RGB 整帧借用空闲的视频缓冲区。启动时 `slots=3` 表示映射成功，`dpu.prepared_while_pending` 统计上一帧等待锁存时已开始准备下一帧的次数。双层路径的 BGRA、Y、UV 暂存复制复用已有显示辅助线程，每个平面独立按行划分，全部完成后由显示线程发布。宿主回归覆盖 1 至 8 份并行、裁剪、奇数高度、源末行边界和 CSC10=0x2。
+`mix` 模式允许单层 RGB 整帧借用空闲的视频缓冲区。启动时 `slots=3` 表示映射成功，`dpu.prepared_while_pending` 统计整帧准备完成后仍需等待上一帧锁存的次数。常规双层路径由显示辅助线程按行分摊 BGRA、Y 和 UV，全部完成后由显示线程发布。
+
+`interactive-19` 在连续视频合成时检查辅助平面空位。满足容量和几何条件时，显示线程在上一帧锁存前暂存 NV12，读完即释放该层的读取预留，主画面在锁存后并行复制。`dpu.early_video` 单独统计提前暂存、释放与 UI 开始时间，`producer-blocks.csv` 分别记录最长睡眠和最后一次唤醒的来源。已通过宿主回归，真机待验。[实现和验收范围](PERFORMANCE.md#plq110-interactive-19)
 
 `interactive-17` 在 PLQ110、23G90 System03 上记录到 2,528 次提前准备和 1,006 帧 DPU 双层合成。`gpu-display-reuse.csv` 按同一采集片段内的表面编号和读写时序配对，`producer-blocks.csv` 记录同线程复用等待覆盖的最长睡眠。五指返回后已确认 Android A 槽，最终退出握手缺失。[验收数据与剩余长帧](PERFORMANCE.md#plq110-interactive-17-on-23g90-system-03)
 

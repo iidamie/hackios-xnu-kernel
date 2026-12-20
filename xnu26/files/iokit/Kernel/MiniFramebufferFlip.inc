@@ -567,7 +567,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows, bool fu
 
 /* Prepare early only when the target is free of both live and pending fetches. */
 static uint8_t *
-flip_target(uint8_t * base, bool rgb = false, uint32_t *buffer_seq = NULL)
+flip_target(uint8_t * base, bool rgb = false, uint32_t *buffer_seq = NULL, uint32_t *row_bytes = NULL)
 {
 	if (!flip.ready) {
 		return base;
@@ -590,7 +590,9 @@ flip_target(uint8_t * base, bool rgb = false, uint32_t *buffer_seq = NULL)
 		flip.late++;
 		return NULL;
 	}
-	return flip.va[flip_next_slot()];
+	unsigned slot = flip_next_slot();
+	if (flip.padded && row_bytes) *row_bytes = flip_native_stride(slot, FLIP_ACE6_ROW_BYTES);
+	return flip.va[slot];
 }
 
 /* A band of rows drawn into the buffer off screen: widened by the rows that buffer missed. */

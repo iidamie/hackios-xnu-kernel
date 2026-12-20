@@ -216,13 +216,16 @@ fbOverlay4(fb_i32x4 rgb, fb_i32x4 ui)
 /* Split each plane independently. Only the last share extends odd-height
  * crops, always from the original IOSurface, never from another worker. */
 static void
-fbStageYuvShare(const YuvJob &job, unsigned share, unsigned shares)
+fbStageNv12(const YuvJob &job, unsigned share, unsigned shares)
 {
 	auto copy = [share, shares](uint8_t *dst, uint32_t stride, const uint8_t *src,
-	    uint32_t sourceStride, uint32_t bytes, uint32_t rows, uint32_t paddedRows) {
+	    uint32_t sourceStride, uint32_t bytes, uint32_t rows, uint32_t paddedRows, bool fullWidth) {
 		uint32_t first = rows * share / shares, end = rows * (share + 1) / shares;
-		if (stride == bytes && sourceStride == bytes) {
-			memcpy(dst + first * stride, src + (size_t)first * sourceStride, (size_t)bytes * (end - first));
+		if (fullWidth && first < end) {
+			/* Only bridge padding inside a share. Cropped pixels and the
+			 * last row's possibly unmapped padding are never part of it. */
+			direct_panel_copy_rows(dst + first * stride, stride, src + (size_t)first * sourceStride,
+			    sourceStride, bytes / 4, end - first);
 		} else {
 			for (uint32_t y = first; y < end; y++) {
 				direct_panel_copy((uint32_t *)(dst + y * stride), src + (size_t)y * sourceStride, bytes / 4);
@@ -236,9 +239,16 @@ fbStageYuvShare(const YuvJob &job, unsigned share, unsigned shares)
 	const uint32_t fetch = (job.sh + 1u) & ~1u;
 	const uint32_t uvRows = job.sy / 2 + fetch / 2 > v.uvH ? fetch / 2 - 1 : fetch / 2;
 	copy(job.nv12, job.nv12Pitch, v.yBase + (size_t)job.sy * v.yBPR + job.sx,
-	    v.yBPR, job.sw, job.sh, fetch);
+	    v.yBPR, job.sw, job.sh, fetch, job.sx == 0 && (uint32_t)job.sw == v.yW);
 	copy(job.nv12 + fetch * job.nv12Pitch, job.nv12Pitch, v.uvBase + (size_t)(job.sy / 2) * v.uvBPR + job.sx,
-	    v.uvBPR, job.sw, uvRows, fetch / 2);
+	    v.uvBPR, job.sw, uvRows, fetch / 2, job.sx == 0 && (uint32_t)job.sw / 2 == v.uvW);
+}
+
+static void
+fbStageYuvShare(const YuvJob &job, unsigned share, unsigned shares)
+{
+	/* A null view on an NV12 job means that the reader is already released. */
+	if (job.view) fbStageNv12(job, share, shares);
 	uint32_t first = job.dstH * share / shares, end = job.dstH * (share + 1) / shares;
 	direct_panel_copy_rows(job.dstBase + first * job.dstRowBytes, job.dstRowBytes,
 	    job.overlay + (size_t)first * job.overlayStride, job.overlayStride, job.dstW, end - first);
@@ -440,9 +450,9 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 /* Crop into a tightly bounded pair of linear planes. Staging preserves
  * IOSurface reuse at SwapEnd and keeps all fetches inside splash memory. */
 static bool
-dpu_mix_plan(YuvJob &job)
+dpu_mix_plan(YuvJob &job, bool early = false)
 {
-	if (!dpuMix.capable || !flip.ready || flip.pending || flip.rgb_triple || !job.overlay ||
+	if (!dpuMix.capable || !flip.ready || flip.pending != early || flip.rgb_triple || !job.overlay ||
 	    job.dstBase != flip.va[flip_next_slot()] || job.dstRowBytes != flip_native_stride(flip_next_slot(), FLIP_ACE6_ROW_BYTES) ||
 	    job.dstW != MIX_WIDTH || job.dstH != flip.rows || job.px0 != 0 || job.dw != MIX_WIDTH ||
 	    job.py0 < 0 || job.py0 + job.dh > flip.rows || job.sw < 16 || job.sh < 16 ||
@@ -450,12 +460,23 @@ dpu_mix_plan(YuvJob &job)
 	    job.sw > 4 * job.dw || job.sh > 4 * job.dh || job.dw > 4 * job.sw || job.dh > 4 * job.sh) return false;
 	const auto &v = *job.view;
 	uint32_t w = job.sw, h = job.sh, pitch = (w + 63u) & ~63u;
-	mix_geometry plan = {w, h, pitch, (uint32_t)job.py0, (uint32_t)job.dh, v.matrix, v.fullRange, false, 0};
+	mix_geometry plan = {w, h, pitch, (uint32_t)job.py0, (uint32_t)job.dh, v.matrix, v.fullRange, false, 0, 0};
 	uint32_t fetch = plan.fetch_rows();
 	if (pitch * (fetch + fetch / 2) > MIX_VIDEO_BYTES || (job.sx + w) / 2 > v.uvW ||
 	    job.sx + w > v.yW || job.sy + h > v.yH || (job.sy + h) / 2 > v.uvH ||
 	    (v.matrix != 0 && v.matrix != 1 && v.matrix != 5 && v.matrix != 6 && v.matrix != 9)) return false;
-	job.nv12 = dpuMix.video + flip_next_slot() * MIX_VIDEO_BYTES;
+	if (early) {
+		/* The submitted pair owns the other half. The pair still on the
+		 * panel owns one bank in ours. Leave full-size and RGB frames
+		 * on the normal retirement path, including mode transitions. */
+		const auto &live = dpuMix.previous;
+		constexpr uint32_t bank = MIX_VIDEO_BYTES / 2;
+		if (!flip.was_mixed || !dpuMix.active || live.rgb || dpuMix.current.rgb ||
+		    (unsigned)flip.previous != flip_next_slot() || flip.previous > 1 ||
+		    live.pitch * (live.fetch_rows() * 3 / 2) > bank || pitch * (fetch * 3 / 2) > bank) return false;
+		plan.offset = live.offset == 0 ? bank : 0;
+	}
+	job.nv12 = dpuMix.video + flip_next_slot() * MIX_VIDEO_BYTES + plan.offset;
 	job.nv12Pitch = pitch;
 	dpuMix.next = plan;
 	return true;
@@ -468,7 +489,7 @@ dpu_mix_sample(uint32_t x, uint32_t y, uint32_t ui)
 {
 	const auto &g = dpuMix.current;
 	if (y < g.top || y >= g.top + g.rows) return ui;
-	const uint8_t *base = dpuMix.video + flip.shown * MIX_VIDEO_BYTES;
+	const uint8_t *base = dpuMix.video + flip.shown * MIX_VIDEO_BYTES + g.offset;
 	if (g.rgb) {
 		if (x < g.left || x >= g.left + g.width) return ui;
 		const uint32_t *overlay = (const uint32_t *)(base + (y - g.top) * g.pitch);
@@ -549,6 +570,49 @@ fbPanelOverlay(const uint8_t *swap, unsigned layer, MiniIOSurface *s, uint32_t w
 	    !memcmp(swap + SWAP_DEST(layer), rect, sizeof(rect));
 }
 
+/* Only explicit, native-panel video pairs can overlap the CTL wait. Keep the
+ * job local to this swap. After release, even a timeout must never reread it. */
+struct EarlyVideo {
+	YuvJob job;
+	uint64_t begin, end, released;
+};
+
+static unsigned
+fbStagePendingVideo(EarlyVideo &early, const uint8_t *swap, MiniIOSurface **surfaces, bool measure)
+{
+	if (!flip.ready || !flip.pending || !flip.was_mixed || !dpuMix.active || dpuMix.current.rgb ||
+	    flip.rgb_triple || dpuMix.prepared || flip.shown > 1 ||
+	    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE)) return SWAP_LAYERS;
+	unsigned ui = SWAP_LAYERS, video = SWAP_LAYERS;
+	for (unsigned i = 0; i < SWAP_LAYERS; ++i) {
+		if (!swapWord(swap, SWAP_SURFACE(i))) continue;
+		if (ui == SWAP_LAYERS) ui = i;
+		else if (video == SWAP_LAYERS) video = i;
+		else return SWAP_LAYERS;
+	}
+	fb_yuv420_plane_view view;
+	if (video == SWAP_LAYERS || !fbPanelOverlay(swap, ui, surfaces[ui], MIX_WIDTH, flip.rows) ||
+	    !fbValidateYuv420Surface(surfaces[video], &view)) return SWAP_LAYERS;
+	int32_t src[4], dst[4];
+	memcpy(src, swap + SWAP_SOURCE(video), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(video), sizeof(dst));
+	if (dst[0] != 0 || dst[2] != (int32_t)MIX_WIDTH || dst[1] < 0 || dst[3] <= 0 ||
+	    (int64_t)dst[1] + dst[3] > flip.rows) return SWAP_LAYERS;
+	unsigned slot = flip_next_slot();
+	auto &job = early.job;
+	if (!fbPrepareYuv420(job, flip.va[slot], MIX_WIDTH, flip.rows, flip_native_stride(slot, FLIP_ACE6_ROW_BYTES),
+	    &view, src[0], src[1], src[2], src[3], 0, dst[1], dst[2], dst[1] + dst[3],
+	    surfaces[ui]->pixels(), surfaces[ui]->info.bytesPerRow) || job.sw != src[2] || job.sh != src[3] ||
+	    flip_retire(0) || !dpu_mix_plan(job, true)) return SWAP_LAYERS;
+	if (measure) early.begin = mach_absolute_time();
+	fbStageNv12(job, 0, 1);
+	job.view = nullptr;
+	if (measure) early.end = mach_absolute_time();
+	MiniIOSurfaceDisplayDone(surfaces[video]->pixelOwner());
+	if (measure) early.released = mach_absolute_time();
+	return video;
+}
+
 bool
 IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst,
     bool clearBg, MiniIOSurface *overlay, RowTiming *timing, bool canMix)
@@ -583,55 +647,61 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 	    px0, py0, px1, py1, overlay ? overlay->pixels() : nullptr, overlay ? overlay->info.bytesPerRow : 0,
 	    clearBackground)) {
 		bool mixed = canMix && sw == video.sw && sh == video.sh && dpu_mix_plan(video);
-		if (!mixed) fbYuvColumns(video, fColumn, fColumnGeometry, fColumnValid);
-		RowJob rows = {};
-		rows.video = &video;
-		/* A BGRA overlay is composited/copied over all panel rows, including
-		 * the UI-only bands surrounding a short video. Budget that full scan
-		 * out when choosing inline versus parallel drawing. */
-		rows.by0 = mixed || overlay || clearBackground ? 0 : video.cy0;
-		rows.by1 = mixed || overlay || clearBackground ? (int32_t)fPanelHeight : video.cy1;
-		rows.allDirty = true;
-		bool parallel = fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&rows);
-		uint64_t began = timing ? mach_absolute_time() : 0;
-		if (parallel) {
-			runHelperRows(&rows, nullptr);
-		} else {
-			fbDrawYuvShare(&video, 0, 1);
-		}
-		/* Only the presenter publishes a completed pair, after all three planes are ready. */
-		if (mixed) {
-			dpuMix.prepared = true;
-			fBufferSeq[2] = 0;  /* NV12 replaced any RGB history in the shared slot. */
-		}
-		if (timing) {
-			timing->draw = mach_absolute_time() - began;
-			if (mixed) {
-				timing->mode = "blend_dpu";
-				timing->path = RowTiming::Video;
-				uint32_t height = dpuMix.next.fetch_rows();
-				timing->stagedBytes = video.dstW * video.dstH * 4 + video.sw * (height + height / 2);
-				timing->matchedPitch = video.dstRowBytes == video.overlayStride;
-				timing->dpuPixels = video.dw * video.dh;
-			} else if (overlay) timing->mode = parallel ? "blend_helper" : "blend_inline";
-			else timing->mode = parallel ? "yuv_helper" : "yuv_inline";
-			timing->band = video.cy1 - video.cy0;
-			timing->presenter = parallel ? rows.shareTime[0] : timing->draw;
-			timing->presenterCpu = parallel ? rows.shareCpu[0] : (uint32_t)cpu_number();
-			timing->helper = rows.shareTime[1];
-			timing->helperCpu = rows.shareCpu[1];
-			timing->presenterPieces = parallel ? rows.shareDrawn[0] : 0;
-			timing->helperPieces = rows.shareDrawn[1];
-			timing->totalPieces = parallel ? (rows.drawShares ? rows.drawShares : fThreads) : 0;
-		}
+		drawYuvJob(video, mixed, timing);
 		fIslandFresh = fIslandFresh || overlay || clearBackground || (clearBg && islandCovers(px0, py0, px1, py1));
-		flip_whole();
-		fAllChangedSeq = ++fRowSeq;
-		fBufferSeq[flip_next_slot()] = fRowSeq;
-		fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 		return true;
 	}
 	return false;
+}
+
+void
+IOMobileFramebuffer::drawYuvJob(YuvJob &video, bool mixed, RowTiming *timing)
+{
+	if (!mixed) fbYuvColumns(video, fColumn, fColumnGeometry, fColumnValid);
+	RowJob rows = {};
+	rows.video = &video;
+	/* A BGRA overlay is composited/copied over all panel rows, including
+	 * the UI-only bands surrounding a short video. Budget that full scan
+	 * out when choosing inline versus parallel drawing. */
+	rows.by0 = mixed || video.overlay || video.clearBackground ? 0 : video.cy0;
+	rows.by1 = mixed || video.overlay || video.clearBackground ? (int32_t)fPanelHeight : video.cy1;
+	rows.allDirty = true;
+	bool parallel = fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&rows);
+	uint64_t began = timing ? mach_absolute_time() : 0;
+	if (parallel) {
+		runHelperRows(&rows, nullptr);
+	} else {
+		fbDrawYuvShare(&video, 0, 1);
+	}
+	/* Only the presenter publishes a completed pair, after all three planes are ready. */
+	if (mixed) {
+		dpuMix.prepared = true;
+		fBufferSeq[2] = 0;  /* NV12 replaced any RGB history in the shared slot. */
+	}
+	if (timing) {
+		timing->draw = mach_absolute_time() - began;
+		if (mixed) {
+			timing->mode = "blend_dpu";
+			timing->path = RowTiming::Video;
+			uint32_t height = dpuMix.next.fetch_rows();
+			timing->stagedBytes = video.dstW * video.dstH * 4 + video.sw * (height + height / 2);
+			timing->matchedPitch = video.dstRowBytes == video.overlayStride;
+			timing->dpuPixels = video.dw * video.dh;
+		} else if (video.overlay) timing->mode = parallel ? "blend_helper" : "blend_inline";
+		else timing->mode = parallel ? "yuv_helper" : "yuv_inline";
+		timing->band = video.cy1 - video.cy0;
+		timing->presenter = parallel ? rows.shareTime[0] : timing->draw;
+		timing->presenterCpu = parallel ? rows.shareCpu[0] : (uint32_t)cpu_number();
+		timing->helper = rows.shareTime[1];
+		timing->helperCpu = rows.shareCpu[1];
+		timing->presenterPieces = parallel ? rows.shareDrawn[0] : 0;
+		timing->helperPieces = rows.shareDrawn[1];
+		timing->totalPieces = parallel ? (rows.drawShares ? rows.drawShares : fThreads) : 0;
+	}
+	flip_whole();
+	fAllChangedSeq = ++fRowSeq;
+	fBufferSeq[flip_next_slot()] = fRowSeq;
+	fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 }
 
 void
@@ -672,7 +742,7 @@ IOMobileFramebuffer::compositeLayerOver(MiniIOSurface * s, const int32_t * src, 
 void
 IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set,
     bool report, uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing,
-    bool canMix)
+    bool canMix, YuvJob *staged)
 {
 	uint32_t layers = 0;
 	bool hasUnderlay = false;
@@ -688,6 +758,13 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 		}
 	}
 	*layersOut = layers;
+	if (staged) {
+		/* Only the UI remains to be read, after retirement freed its destination. */
+		fIslandFresh = true;
+		drawYuvJob(*staged, true, timing);
+		*recordedOut = surfaces[0];
+		return;
+	}
 
 	if (layers == 0) {
 		uint32_t changed = set | swapWord(swap, SWAP_LAYERS_CLEARED);

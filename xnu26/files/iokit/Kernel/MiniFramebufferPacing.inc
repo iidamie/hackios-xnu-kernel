@@ -91,10 +91,10 @@ reserveDisplayReads(MiniIOSurface **surfaces)
 }
 
 static void
-releaseDisplayReads(MiniIOSurface **surfaces)
+releaseDisplayReads(MiniIOSurface **surfaces, unsigned released = SWAP_LAYERS)
 {
 	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
-		if (surfaces[i]) MiniIOSurfaceDisplayDone(surfaces[i]->pixelOwner());
+		if (i != released && surfaces[i]) MiniIOSurfaceDisplayDone(surfaces[i]->pixelOwner());
 	}
 }
 
@@ -214,7 +214,7 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 		return;
 	}
 	IOLockLock(fLock);
-	uint8_t * target = flip_target(fBase);
+	uint8_t * target = flip_target(fBase, false, fBufferSeq, &fRowBytes);
 	if (target == NULL) {
 		IOLockUnlock(fLock);
 		return;
