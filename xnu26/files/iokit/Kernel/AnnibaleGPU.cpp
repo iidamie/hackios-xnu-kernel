@@ -389,6 +389,8 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayR
 	bool syncCache = false;
 	bool measure = displayRead && gWaitLines;
 	gpu_wait_trace trace = {};
+	adreno8_retire_timing retire = {};
+	bool haveRetire = false;
 	uint64_t began = measure ? mach_absolute_time() : 0, locked = 0, waited = 0, finished = 0;
 	uint32_t fence = 0;
 
@@ -400,7 +402,15 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayR
 		fence = displayRead ? surface->drawn : surface->lastAccess;
 		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() &&
 		    gpuWait(fence, milliseconds, measure ? &trace : nullptr)));
-		if (measure) waited = mach_absolute_time();
+		if (measure) {
+			waited = mach_absolute_time();
+			if (done && trace.pauses && annibale_platform_is_annibale()) {
+				uint64_t elapsed;
+				absolutetime_to_nanoseconds(waited - began, &elapsed);
+				if (elapsed >= 8 * NSEC_PER_MSEC)
+					haveRetire = adreno8_context_retire_timing(fence, &retire);
+			}
+		}
 		if (done && fence != 0 && surface->cpuSyncedFence != fence) {
 			surface->cpuSyncedFence = fence;
 			syncCache = !gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
@@ -428,6 +438,11 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayR
 			    swapId, surface->sid, fence, (unsigned long long)(lock_ns / 1000),
 			    (unsigned long long)(fence_ns / 1000), (unsigned long long)(cache_ns / 1000),
 			    done ? 1u : 0u, (unsigned long long)(at_ns / 1000));
+			if (haveRetire) {
+				annibale_tl("tl: display-retire swap %u sid %u fence %u ring %llu exec %llu at %llu\n",
+				    swapId, surface->sid, fence, (unsigned long long)retire.ring_wait_us,
+				    (unsigned long long)retire.execution_us, (unsigned long long)(at_ns / 1000));
+			}
 			if (done && trace.pauses) {
 				auto us = [](uint64_t ticks) {
 					uint64_t ns;

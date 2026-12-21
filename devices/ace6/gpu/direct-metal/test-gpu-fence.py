@@ -7,6 +7,7 @@ import tempfile
 files = Path(__file__).resolve().parents[4] / 'xnu26/files'
 driver = files / 'bsd/dev/adreno8'
 context = (driver / 'adreno8_context.c').read_text()
+hfi = (driver / 'adreno8_hfi.c').read_text()
 wait = (files / 'iokit/Kernel/AnnibaleGPUWait.inc').read_text()
 
 
@@ -58,7 +59,14 @@ static void adreno8_sleep_us(unsigned us) {
     now += us * 1000;
     eop[0]++;
 }
-''' + section('static inline uint32_t\ncontext_encode_fence', 'static bool\ncontext_fail') + section(
+static constexpr vm_offset_t GMU_ALWAYS_ON_HI = 0, GMU_ALWAYS_ON_LO = 4;
+static struct { vm_offset_t base; } adreno8_gmu;
+static bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+static void annibale_tl(const char *, ...) {}
+#define __printflike(a, b)
+#define printf annibale_tl
+''' + hfi[hfi.index('static uint64_t retired_ticks;'):hfi.index('/* What the notifications said')] + '\n#undef printf\n' + section(
+    'static inline uint32_t\ncontext_encode_fence', 'static bool\ncontext_fail') + section(
     'static uint32_t completion_reads', '/* The GMU may advance') + section(
     'void\nadreno8_context_reset_for_recovery', 'bool\nadreno8_context_rebind_for_recovery') + r'''
 static uint32_t advance(adreno8_context_slot *s) {
@@ -91,6 +99,21 @@ static bool annibale_gpu_recover() { assert(false); return false; }
 static void annibale_gpu_report(const char *) { assert(false); }
 ''' + wait + r'''
 int main() {
+    adreno8_retire_timing timing = {};
+    retire_lines = 0;
+    retire_trace = 1;
+    uint32_t retire[15] = {0, 2, 7, 0, 19200, 0, 38400, 0, 76800};
+    adreno8_retire_note(retire);
+    assert(adreno8_context_retire_timing(context_encode_fence(1, 7), &timing));
+    assert(timing.ring_wait_us == 1000 && timing.execution_us == 2000);
+    assert(!adreno8_context_retire_timing(7, &timing));
+    retire[2] += RETIRE_HISTORY;
+    adreno8_retire_note(retire);
+    assert(!adreno8_context_retire_timing(context_encode_fence(1, 7), &timing));
+    assert(adreno8_context_retire_timing(context_encode_fence(1, retire[2]), &timing));
+    retire[4] = 48000; // Reject invalid GMU timestamp ordering.
+    adreno8_retire_note(retire);
+    assert(!adreno8_context_retire_timing(context_encode_fence(1, retire[2]), &timing));
     for (unsigned i = 0; i < 2; i++) {
         auto &slot = context_slots[i];
         slot.state = CONTEXT_REGISTERED;
@@ -150,7 +173,7 @@ int main() {
         assert(adreno8_context_done(1));
         assert(adreno8_context_done(preempt ? CONTEXT_FENCE_TS_MASK : UINT32_MAX));
     }
-    puts("A830 EOP reads, isolated slots, health, recovery, wrap, pause and relock passed");
+    puts("A830 retire timing, EOP reads, isolated slots, health, recovery, wrap, pause and relock passed");
 }
 '''
 

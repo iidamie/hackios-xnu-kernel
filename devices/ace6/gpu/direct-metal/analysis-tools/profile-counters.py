@@ -49,6 +49,7 @@ def scheduler_counters(folder, text, describe, write_csv):
 
 SLOT_WAIT = re.compile(r'tl: slot (\d+) from (\d+) until (\d+) timeout ([01])\b')
 REUSE_WAIT = re.compile(r'tl: reuse tid (\d+)(?: sid (\d+))? from (\d+) until (\d+) status (\d+)\b')
+METAL_WAIT = re.compile(r'tl: metal-wait (\w+) tid (\d+) duration (\d+) end (\d+)\b')
 
 
 def producer_blocking_counters(folder, text, describe, write_csv):
@@ -64,13 +65,18 @@ def producer_blocking_counters(folder, text, describe, write_csv):
     for segment in text.split('\n--- snapshot discontinuity ---\n'):
         slots = {}
         reuse = {}
+        metal = {}
+        for kind, tid, duration, end in METAL_WAIT.findall(segment):
+            duration, end = int(duration), int(end)
+            if 0 < duration <= end:
+                metal.setdefault(tid, set()).add((kind, end - duration, end))
         for tid, _, start, end, _ in REUSE_WAIT.findall(segment):
             reuse.setdefault(tid, set()).add((int(start), int(end)))
         for swap, start, end, _ in SLOT_WAIT.findall(segment):
             if int(end) >= int(start):
                 slots.setdefault(swap, set()).add((int(start), int(end)))
         for match in re.findall(pattern, segment):
-            queues, writers = values.setdefault(match, (set(), set()))
+            queues, writers, waits = values.setdefault(match, (set(), set(), set()))
             if match[3] == 's':
                 queues.update(slots.get(match[4], ()))
             # Match only the producer's own sleep within a single wait. A
@@ -78,8 +84,10 @@ def producer_blocking_counters(folder, text, describe, write_csv):
             sleep_start, sleep_end = int(match[8]), int(match[9])
             writers.update((a, b) for a, b in reuse.get(match[2], ())
                            if a <= sleep_start < sleep_end <= b)
+            waits.update((kind, a, b) for kind, a, b in metal.get(match[2], ())
+                         if a <= sleep_start < sleep_end <= b)
     rows = []
-    for entry, (candidates, writers) in values.items():
+    for entry, (candidates, writers, waits) in values.items():
         (phase, swap, tid, previous_phase, previous_swap, start, end, count,
          wait, wake, hint, result, waker, received, message, source, last_source, last_tid, last, callback) = entry
         start, end, wait, wake = map(int, (start, end, wait, wake))
@@ -90,6 +98,7 @@ def producer_blocking_counters(folder, text, describe, write_csv):
         final = int(last) if last and wake <= int(last) <= end else None
         overlap = [min(wake, b) - max(wait, a) for a, b in candidates
                    if start <= a <= b <= end and max(wait, a) < min(wake, b)]
+        metal_kind, metal_start, metal_end = next(iter(waits)) if len(waits) == 1 else (None, None, None)
         rows.append(dict(phase=phase, swap=int(swap), tid=int(tid), previous_phase=previous_phase,
                          previous_swap=int(previous_swap), start_us=start, end_us=end,
                          interval_us=end-start, wake_count=int(count), wait_us=int(wait), wake_us=int(wake),
@@ -100,7 +109,8 @@ def producer_blocking_counters(folder, text, describe, write_csv):
                          callback_to_wake_us=int(callback) if callback and int(callback) >= 0 else None,
                          after_last_wake_us=end-final if final is not None else None,
                          message_id=int(message), queue_overlap_us=overlap[0] if len(overlap) == 1 else None,
-                         reuse_sleep_us=sleep if len(writers) == 1 else None))
+                         reuse_sleep_us=sleep if len(writers) == 1 else None,
+                         metal_wait=metal_kind, metal_start_us=metal_start, metal_end_us=metal_end))
     if not rows:
         return None
     rows.sort(key=lambda row: (row['start_us'], row['tid'], row['swap']))
@@ -249,33 +259,49 @@ def display_fence_waits(folder, text, describe, write_csv):
     pattern = (r'tl: display-fence swap (\d+) sid (\d+) fence (\d+) lock (\d+) gpu (\d+) '
                r'cache (\d+) status ([01]) at (\d+)\b')
     samples = {}
+    hardware = {}
     for segment in text.split('\n--- snapshot discontinuity ---\n'):
         displays = re.findall(pattern, segment)
         if not displays:
             continue
         clients = client_fence_intervals(segment)
+        retire = {}
+        for match in re.findall(r'tl: display-retire swap (\d+) sid (\d+) fence (\d+) '
+                                r'ring (\d+) exec (\d+) at (\d+)\b', segment):
+            swap, sid, fence, ring, execution, at = map(int, match)
+            retire.setdefault((swap, sid, fence, at), set()).add((ring, execution))
         for match in displays:
             sample = tuple(map(int, match))
-            _, _, fence, _, gpu_us, cache_us, _, end_us = sample
+            swap, sid, fence, _, gpu_us, cache_us, status, end_us = sample
             end = end_us - cache_us
             start = end - gpu_us
             # Several clients can overlap the same display wait. Count it once.
             overlaps = any(max(start, a) < min(end, b) for a, b in clients.get(fence, ()))
             samples[sample] = overlaps or samples.get(sample, False)
+            observed = retire.get((swap, sid, fence, end_us))
+            if status and fence and observed:
+                hardware.setdefault(sample, set()).update(observed)
     fields = ['swap', 'sid', 'fence', 'lock_us', 'gpu_us', 'cache_us', 'status', 'end_us',
-              'total_us', 'start_us', 'client_overlap']
+              'total_us', 'start_us', 'client_overlap', 'ring_wait_us', 'execution_us']
     rows = []
-    for (swap, sid, fence, lock_us, gpu_us, cache_us, status, end_us), overlaps in samples.items():
+    for sample, overlaps in samples.items():
+        swap, sid, fence, lock_us, gpu_us, cache_us, status, end_us = sample
+        measured = hardware.get(sample, ())
+        ring, execution = next(iter(measured)) if len(measured) == 1 else (None, None)
         total_us = lock_us + gpu_us + cache_us
         rows.append(dict(swap=swap, sid=sid, fence=fence, lock_us=lock_us, gpu_us=gpu_us,
                          cache_us=cache_us, status=status, end_us=end_us, total_us=total_us,
-                         start_us=end_us - total_us, client_overlap=int(overlaps)))
+                         start_us=end_us - total_us, client_overlap=int(overlaps),
+                         ring_wait_us=ring, execution_us=execution))
     if not rows:
         return None
     rows.sort(key=lambda row: (row['end_us'], row['swap'], row['sid']))
     write_csv(folder/'display-fence-waits.csv', fields, rows)
     return dict(samples=len(rows), failures=sum(row['status'] != 1 for row in rows),
                 client_overlaps=sum(samples.values()),
+                hardware_samples=sum(row['execution_us'] is not None for row in rows),
+                ring_wait=describe([row['ring_wait_us'] for row in rows if row['ring_wait_us'] is not None]),
+                execution=describe([row['execution_us'] for row in rows if row['execution_us'] is not None]),
                 total=describe([row['total_us'] for row in rows]),
                 lock=describe([row['lock_us'] for row in rows]),
                 gpu=describe([row['gpu_us'] for row in rows]),

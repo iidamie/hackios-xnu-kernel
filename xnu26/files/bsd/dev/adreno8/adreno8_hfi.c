@@ -152,6 +152,12 @@ extern void annibale_tl(const char *format, ...) __printflike(1, 2);
  * the two give the time from the submission to the GPU starting on it, and how long it ran.
  */
 static int retire_lines = -1;
+static int retire_trace = -1;
+#define RETIRE_HISTORY 32u
+static struct {
+	uint32_t timestamp;
+	struct adreno8_retire_timing timing;
+} retire_history[ADRENO8_CONTEXT_SLOTS][RETIRE_HISTORY];
 #define LONG_SUBMISSION_US      250000
 
 static void
@@ -166,9 +172,23 @@ adreno8_retire_note(const uint32_t *msg)
 		uint32_t on = 0;
 
 		retire_lines = PE_parse_boot_argn("gpu_tl", &on, sizeof(on)) && on != 0;
+		retire_trace = PE_parse_boot_argn("touch_lat", &on, sizeof(on)) && on != 0;
+	}
+	uint64_t submitted = msg[4] | (uint64_t)msg[5] << 32;
+	uint32_t context = msg[1], timestamp = msg[2];
+	if (retire_trace && context > 0 && context <= ADRENO8_CONTEXT_SLOTS && timestamp) {
+		unsigned index = timestamp % RETIRE_HISTORY;
+		/* Invalidate even on malformed clock data so it cannot preserve a stale row. */
+		retire_history[context - 1][index].timestamp = 0;
+		if (submitted && submitted <= sop && sop <= eop) {
+			retire_history[context - 1][index].timing = (struct adreno8_retire_timing) {
+				(sop - submitted) * 10 / 192, ticks * 10 / 192
+			};
+			retire_history[context - 1][index].timestamp = timestamp;
+		}
 	}
 	if (retire_lines) {
-		uint64_t submitted = msg[4] | (uint64_t)msg[5] << 32, nanos;
+		uint64_t nanos;
 		static bool clocked;
 
 		if (!clocked) {
@@ -195,6 +215,16 @@ adreno8_retire_note(const uint32_t *msg)
 	retired_count++;
 	retired_ticks += ticks;
 	adreno8_retired_total += ticks;
+}
+
+bool
+adreno8_hfi_retire_timing(uint32_t slot, uint32_t timestamp, struct adreno8_retire_timing *timing)
+{
+	unsigned index = timestamp % RETIRE_HISTORY;
+	if (retire_trace != 1 || !timestamp || slot >= ADRENO8_CONTEXT_SLOTS ||
+	    retire_history[slot][index].timestamp != timestamp) return false;
+	*timing = retire_history[slot][index].timing;
+	return true;
 }
 
 /* What the notifications said since this was last asked (annibale_gpu_worked's contract). */
@@ -1042,6 +1072,7 @@ adreno8_ordinary_ready(void)
 void
 adreno8_hfi_reset_for_recovery(void)
 {
+	memset(retire_history, 0, sizeof(retire_history));
 	adreno8_gmu_talks = false;
 	adreno8_hfi_tables_sent = false;
 	adreno8_hfi_seq = 0;

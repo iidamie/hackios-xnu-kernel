@@ -17,11 +17,18 @@ struct RgbLayer {
 
 struct RgbJob {
 	RgbLayer layers[SWAP_LAYERS];   /* back to front */
-	unsigned count;
+	unsigned count, firstOverlay;
+	unsigned overlayOrder[SWAP_LAYERS];  /* promoted layers sorted left to right */
 	uint8_t *primary, *overlay;
 	uint32_t stride;
 	mix_geometry plane;
 };
+
+static uint32_t
+fbRgbPixels(const RgbLayer &layer)
+{
+	return (layer.right - layer.left) * (layer.bottom - layer.top);
+}
 
 /* Normalise the merged SwapEnd rectangles, including retained layers. A
  * partial base has no guaranteed pixels outside its rectangle. Keep that
@@ -73,8 +80,18 @@ fbRgbLayer(RgbLayer &out, const MiniIOSurface *surface, const uint8_t *swap, uns
 }
 
 /* Both DMA rectangles meet at the physical split. Include transparent
- * margins for asymmetric overlays so neither pipe has a zero-sized ROI.
- * Keep separate front/back storage even when both layers change at once. */
+ * margins for asymmetric overlays so neither pipe has a zero-sized ROI. */
+static mix_geometry
+fbRgbPlane(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom)
+{
+	left = left < MIX_HALF - 16 ? left & ~3u : MIX_HALF - 16;
+	right = right > MIX_HALF + 16 ? (right + 3u) & ~3u : MIX_HALF + 16;
+	uint32_t pitch = (right - left) * 4;
+	uint32_t height = bottom - top;
+	uint32_t rows = height > MIX_VIDEO_BYTES / pitch ? MIX_VIDEO_BYTES / pitch : height;
+	return {right - left, height, pitch, top, rows, 0, false, true, left, right - left, 0, true};
+}
+
 static bool
 fbPlanRgb(RgbJob &job, const uint8_t *swap, MiniIOSurface **surfaces, uint32_t layers)
 {
@@ -88,14 +105,44 @@ fbPlanRgb(RgbJob &job, const uint8_t *swap, MiniIOSurface **surfaces, uint32_t l
 	}
 	if (job.count < 2) return false;
 	const auto &fg = job.layers[job.count - 1];
-	/* Bound each side separately. A left-aligned overlay must not pay
-	 * for a matching strip of transparent pixels on the right. */
-	uint32_t left = fg.left < MIX_HALF - 16 ? fg.left & ~3u : MIX_HALF - 16;
-	uint32_t right = fg.right > MIX_HALF + 16 ? (fg.right + 3u) & ~3u : MIX_HALF + 16;
-	uint32_t pitch = (right - left) * 4;
-	uint32_t rows = fg.bottom - fg.top;
-	if (rows > MIX_VIDEO_BYTES / pitch) rows = MIX_VIDEO_BYTES / pitch;
-	job.plane = {right - left, rows, pitch, fg.top, rows, 0, false, true, left, right - left, 0, true};
+	job.firstOverlay = job.count - 1;
+	uint32_t left = fg.left, top = fg.top, right = fg.right, bottom = fg.bottom;
+	job.plane = fbRgbPlane(left, top, right, bottom);
+	/* A disjoint suffix needs only copies into the foreground plane. Keep
+	 * overlapping layers in z order, and accept a larger plane only when
+	 * all new rows fit without increasing transparent padding. */
+	while (job.firstOverlay > 1 && job.plane.rows == job.plane.height) {
+		const auto &layer = job.layers[job.firstOverlay - 1];
+		bool intersects = false;
+		for (unsigned i = job.firstOverlay; i < job.count; ++i) {
+			const auto &other = job.layers[i];
+			intersects |= layer.left < other.right && other.left < layer.right &&
+			    layer.top < other.bottom && other.top < layer.bottom;
+		}
+		if (intersects) break;
+		uint32_t l = layer.left < left ? layer.left : left;
+		uint32_t t = layer.top < top ? layer.top : top;
+		uint32_t r = layer.right > right ? layer.right : right;
+		uint32_t b = layer.bottom > bottom ? layer.bottom : bottom;
+		mix_geometry plane = fbRgbPlane(l, t, r, b);
+		uint32_t addedPixels = fbRgbPixels(layer);
+		if (plane.rows != plane.height ||
+		    plane.pitch * plane.rows > job.plane.pitch * job.plane.rows + addedPixels * 4) break;
+		left = l;
+		top = t;
+		right = r;
+		bottom = b;
+		job.plane = plane;
+		job.firstOverlay--;
+	}
+	for (unsigned i = job.firstOverlay; i < job.count; ++i) {
+		unsigned pos = i;
+		while (pos > job.firstOverlay && job.layers[job.overlayOrder[pos - 1]].left > job.layers[i].left) {
+			job.overlayOrder[pos] = job.overlayOrder[pos - 1];
+			pos--;
+		}
+		job.overlayOrder[pos] = i;
+	}
 	job.overlay = dpuMix.video + flip_next_slot() * MIX_VIDEO_BYTES;
 	return true;
 }
@@ -139,7 +186,7 @@ fbDrawRgbRows(const RgbJob *job, int32_t begin, int32_t end)
 	const auto &base = job->layers[0];
 	uint32_t planeEnd = plane.top + plane.rows;
 	bool overflow = planeEnd < foreground.bottom && (uint32_t)begin < foreground.bottom && (uint32_t)end > planeEnd;
-	bool copyBase = job->count == 2 && !base.l10r && !overflow;
+	bool copyBase = job->firstOverlay == 1 && !base.l10r && !overflow;
 	if (copyBase) {
 		direct_panel_copy_rows(job->primary + begin * job->stride, job->stride, base.row(begin),
 		    base.stride, MIX_WIDTH, end - begin);
@@ -150,12 +197,18 @@ fbDrawRgbRows(const RgbJob *job, int32_t begin, int32_t end)
 		unsigned count = job->count;
 		if (y >= plane.top && y < planeEnd) {
 			uint32_t *dst = (uint32_t *)(job->overlay + (y - plane.top) * plane.pitch);
-			uint32_t left = foreground.left - plane.left, right = foreground.right - plane.left;
-			direct_panel_clear(dst, left * 4);
-			fbRgbSpan(dst + left, foreground, foreground.row(y), foreground.left, right - left, false);
-			direct_panel_clear(dst + right, (plane.width - right) * 4);
+			uint32_t end = 0;
+			for (unsigned i = job->firstOverlay; i < job->count; ++i) {
+				const auto &layer = job->layers[job->overlayOrder[i]];
+				if (y < layer.top || y >= layer.bottom) continue;
+				uint32_t left = layer.left - plane.left, right = layer.right - plane.left;
+				direct_panel_clear(dst + end, (left - end) * 4);
+				fbRgbSpan(dst + left, layer, layer.row(y), layer.left, right - left, false);
+				end = right;
+			}
+			direct_panel_clear(dst + end, (plane.width - end) * 4);
 			if (copyBase) continue;
-			count--;
+			count = job->firstOverlay;
 		}
 		uint32_t *dst = (uint32_t *)(job->primary + y * job->stride);
 		const uint8_t *source[SWAP_LAYERS] = {};
@@ -210,15 +263,19 @@ IOMobileFramebuffer::drawRgbLayers(const uint8_t *swap, MiniIOSurface **surfaces
 	if (timing) {
 		timing->draw = mach_absolute_time() - began;
 		const auto &fg = rgb.layers[rgb.count - 1];
-		bool hybrid = rgb.count > 2 || rgb.plane.rows < fg.bottom - fg.top;
+		bool hybrid = rgb.firstOverlay > 1 || rgb.plane.rows < rgb.plane.height;
 		timing->mode = hybrid ? "rgb_hybrid" : "rgb_dpu";
 		timing->path = hybrid ? RowTiming::Hybrid : RowTiming::Rgb;
 		timing->stagedBytes = fPanelWidth * fPanelHeight * 4 + rgb.plane.pitch * rgb.plane.rows;
 		timing->matchedPitch = rgb.layers[0].stride == fRowBytes;
 		timing->dpuPixels = (fg.right - fg.left) * rgb.plane.rows;
+		if (rgb.plane.rows == rgb.plane.height) {
+			timing->dpuPixels = 0;
+			for (unsigned i = rgb.firstOverlay; i < rgb.count; ++i)
+				timing->dpuPixels += fbRgbPixels(rgb.layers[i]);
+		}
 		for (unsigned i = 1; i < rgb.count; ++i) {
-			const auto &layer = rgb.layers[i];
-			timing->cpuPixels += (layer.right - layer.left) * (layer.bottom - layer.top);
+			timing->cpuPixels += fbRgbPixels(rgb.layers[i]);
 		}
 		timing->cpuPixels -= timing->dpuPixels;
 		timing->band = rgb.plane.rows;

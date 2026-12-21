@@ -247,6 +247,21 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(rows[0]['callback_to_wake_us'], '25')
             self.assertEqual(rows[1]['callback_to_wake_us'], '')
 
+    def test_producer_metal_wait_checks_thread_interval_and_segment(self):
+        stall = ('tl: stall b 54 tid 42 prev s 53 from 1000 at 40000 count 2 wait 1200 wake 32000 '
+                 'hint 0 result 0 by 23 msg 0/0\n')
+        lock = 'tl: metal-wait commit_lock tid 42 duration 31020 end 32100\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            def match(trace):
+                P['profile_counters'](folder, trace + stall)
+                return next(csv.DictReader((folder/'producer-blocks.csv').read_text().splitlines()))['metal_wait']
+            self.assertEqual(match(lock * 2), 'commit_lock')
+            self.assertEqual(match(lock.replace('42', '44')), '')
+            self.assertEqual(match(lock.replace('31020', '30000')), '')
+            self.assertEqual(match(lock + '\n--- snapshot discontinuity ---\n'), '')
+            self.assertEqual(match(lock + lock.replace('commit_lock', 'queue_init')), '')
+
     def test_queue_sleep_overlap_and_reuse(self):
         stall = ('tl: stall s 145 tid 516 prev s 144 from 1000 at 40000 count 3 wait 1100 wake 35000 '
                  'hint 0 result 0 by 170 msg 0/0\n')
@@ -326,6 +341,21 @@ class PerformanceTests(unittest.TestCase):
                 self.assertEqual(count(other + exit_line + display), 0)
             self.assertEqual(count(entry + exit_line + gap + display), 0)
             self.assertEqual(count(entry.replace('15000', '6000') + exit_line.replace('18000', '9000') + display), 0)
+
+    def test_hardware_retire_pairs_only_with_exact_display_observation(self):
+        display = 'tl: display-fence swap 54 sid 9 fence 33 lock 80 gpu 11000 cache 91 status 1 at 20000\n'
+        retire = 'tl: display-retire swap 54 sid 9 fence 33 ring 7000 exec 3000 at 20000\n'
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            def report(trace):
+                return P['profile_counters'](folder, trace)['display_fence_waits']
+            observed = report((display + retire) * 2)
+            self.assertEqual(observed['hardware_samples'], 1)
+            self.assertEqual(observed['ring_wait']['max_ms'], 7)
+            self.assertEqual(observed['execution']['max_ms'], 3)
+            for other in (retire.replace('33', '34'), retire.replace('20000', '20100'),
+                          '\n--- snapshot discontinuity ---\n' + retire, retire + retire.replace('3000', '4000')):
+                self.assertEqual(report(display + other)['hardware_samples'], 0)
 
     def test_gpu_completion_windows(self):
         line = 'tl: eop at 1000 reads 41 reused 9 end\n'

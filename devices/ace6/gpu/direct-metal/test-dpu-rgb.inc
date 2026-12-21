@@ -50,7 +50,7 @@ static void check_rgb_mix() {
         memcpy(swap + SWAP_SOURCE(i), src, sizeof(src));
         memcpy(swap + SWAP_DEST(i), dst, sizeof(dst));
     };
-    auto show = [&](unsigned mask, const char *mode) {
+    auto show = [&](unsigned mask, const char *mode, unsigned promotedPixels = 0) {
         target();
         std::fill(expected.begin(), expected.end(), 0);
         for (int i = 3; i >= 0; --i) {
@@ -77,6 +77,7 @@ static void check_rgb_mix() {
         const auto &g = dpuMix.current;
         assert(dpuMix.active && g.rgb && g.rows * g.pitch <= MIX_VIDEO_BYTES);
         assert(timing.stagedBytes == bytes + g.rows * g.pitch && timing.dpuPixels);
+        if (promotedPixels) assert(timing.dpuPixels == promotedPixels);
         assert((timing.cpuPixels > 0) == (timing.path == RowTiming::Hybrid));
         assert(timing.matchedPitch == (fb.fRowBytes == 5120));
         assert(!flip_target(nullptr) && flip.pending_swap == sequence);
@@ -120,6 +121,21 @@ static void check_rgb_mix() {
     layer(1, 403, 400, 677, 233, 677, 233);
     layer(0, 988, 733, 340, 712, 340, 712);
     show(11, "rgb_hybrid");
+    // Three disjoint overlays can share the plane without extra transparent
+    // pixels. Exercise crop, conversion, the mixer seam and vertical edges.
+    layer(1, 512, 120, 248, 90, 248, 90);
+    layer(0, 512, 30, 248, 90, 248, 90);
+    show(11, "rgb_dpu", 248 * 180);
+    layer(2, 512, 120, 248, 90, 248, 90);
+    layer(1, 512, 30, 115, 90, 83, 71, true);
+    layer(0, 627, 30, 133, 90, 133, 90);
+    show(15, "rgb_dpu", 248 * 180);
+    // A one-column overlap keeps the lower input with the CPU compositor.
+    layer(1, 512, 30, 116, 90, 83, 71, true);
+    show(15, "rgb_hybrid", 133 * 90);
+    // A large transparent gap costs more bandwidth than the extra layer saves.
+    layer(1, 12, 30, 35, 90, 35, 90);
+    show(15, "rgb_hybrid", 133 * 90);
     layer(2, 8, 90, 830, 715, 419, 366, true);
     fb.fThreads = 1;
     layer(0, 0, 0, width, 581, width, 581);

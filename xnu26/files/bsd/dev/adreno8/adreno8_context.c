@@ -135,6 +135,15 @@ context_ts_before(uint32_t a, uint32_t b)
 	return (int32_t)((uint32_t)(a - b) << (32u - CONTEXT_FENCE_SHIFT)) < 0;
 }
 
+bool
+adreno8_context_retire_timing(uint32_t fence, struct adreno8_retire_timing *timing)
+{
+	uint32_t slot, timestamp;
+	context_decode_fence(fence, &slot, &timestamp);
+	return timestamp != 0 && slot < context_slot_count() &&
+	       adreno8_hfi_retire_timing(slot, timestamp, timing);
+}
+
 static bool
 context_fail(const char *what)
 {

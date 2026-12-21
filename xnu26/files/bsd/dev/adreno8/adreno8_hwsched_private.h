@@ -39,6 +39,8 @@ bool adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, cons
 /* Drain response/debug queues and stop allocations on transport or device faults. */
 bool adreno8_hfi_poll(void);
 void adreno8_hfi_worked(uint64_t *microseconds, uint32_t *count, uint32_t by[7]);
+struct adreno8_retire_timing;
+bool adreno8_hfi_retire_timing(uint32_t slot, uint32_t timestamp, struct adreno8_retire_timing *timing);
 /* Waits for the GPU between two looks: on the GMU's message interrupt (boot-arg gpu_irq). */
 void adreno8_hfi_irq_attach(void);
 void adreno8_hfi_irq_resume(void);
