@@ -1,5 +1,29 @@
 /* Exercise real pending-video staging with both fetches still live, including
  * an immediate producer overwrite after the video reader is released. */
+static void check_yuv_matrix10_dpu_support() {
+    for (uint32_t matrix : {0u, 1u, 5u, 6u, 9u, 10u})
+        assert(fbDpuYuvMatrixSupported(matrix));
+    assert(!fbDpuYuvMatrixSupported(2));
+    assert(!fbDpuYuvMatrixSupported(11));
+
+    mix_geometry matrix9 = {};
+    matrix9.matrix = 9;
+    mix_geometry matrix10 = matrix9;
+    matrix10.matrix = 10;
+    for (bool fullRange : {false, true}) {
+        matrix9.full = fullRange;
+        matrix10.full = fullRange;
+        memset(regs, 0, sizeof(regs));
+        mix_csc(0x100, matrix9);
+        uint32_t matrix9Regs[18];
+        for (unsigned i = 0; i < 18; ++i) matrix9Regs[i] = regs[(0x100 / 4) + i];
+        memset(regs, 0, sizeof(regs));
+        mix_csc(0x100, matrix10);
+        for (unsigned i = 0; i < 18; ++i) assert(regs[(0x100 / 4) + i] == matrix9Regs[i]);
+    }
+    puts("BT.2020 matrix 9/10 DPU admission and CSC parity passed");
+}
+
 static void check_pending_video() {
     start_shared_scanout();
     constexpr unsigned rows = 715, top = 354, pitch = 1280, bank = MIX_VIDEO_BYTES / 2;

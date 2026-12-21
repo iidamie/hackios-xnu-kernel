@@ -23,6 +23,7 @@ struct mix_geometry {
 	bool full, rgb;
 	uint32_t left, output_width;
 	uint32_t offset;  /* byte offset inside this primary slot's auxiliary half */
+	bool overlay;
 	/* VIG needs an even NV12 fetch height. QSEED uses the visible height. */
 	uint32_t fetch_rows() const { return (height + 1u) & ~1u; }
 };
@@ -285,10 +286,16 @@ mix_configure(unsigned p, const mix_geometry &g)
 	uint32_t video = dpuMix.boot[p].stage, ui = video + 0x30;
 	flip_wr(video + DIM_STAGE_CONST_ALPHA, DIM_ALPHA_FULL << 16);
 	flip_wr(video + DIM_STAGE_OP, DIM_OP_CONSTANT);
-	flip_wr(ui + DIM_STAGE_SRC_SEL, 0x0100); /* DMA0, DMA1 */
-	flip_wr(ui + DIM_STAGE_CONST_ALPHA, DIM_ALPHA_FULL << 16);
-	/* Premultiplied foreground plus background times (1 - foreground alpha). */
-	flip_wr(ui + DIM_STAGE_OP, (1u << 30) | (2u << 8) | (1u << 10));
+	if (g.overlay) {
+		flip_wr(ui + DIM_STAGE_SRC_SEL, 0x0100); /* DMA0, DMA1 */
+		flip_wr(ui + DIM_STAGE_CONST_ALPHA, DIM_ALPHA_FULL << 16);
+		/* Premultiplied foreground plus background times (1 - foreground alpha). */
+		flip_wr(ui + DIM_STAGE_OP, (1u << 30) | (2u << 8) | (1u << 10));
+	} else {
+		flip_wr(ui + DIM_STAGE_SRC_SEL, 0xc0c0);
+		flip_wr(ui + DIM_STAGE_OP, dpuMix.boot[p].ui_op);
+		flip_wr(ui + DIM_STAGE_CONST_ALPHA, dpuMix.boot[p].ui_alpha);
+	}
 }
 
 static void
@@ -318,13 +325,13 @@ dpu_mix_commit(void)
 	const auto &a = dpuMix.current, &b = dpuMix.next;
 	bool changed = a.rgb != b.rgb || a.left != b.left || a.output_width != b.output_width ||
 	    a.pitch != b.pitch || a.width != b.width || a.height != b.height || a.top != b.top ||
-	    a.rows != b.rows || a.matrix != b.matrix || a.full != b.full;
+	    a.rows != b.rows || a.matrix != b.matrix || a.full != b.full || a.overlay != b.overlay;
 	if (dpuMix.active != dpuMix.prepared || changed) {
 		for (unsigned p = 0; p < 2; p++) {
 			if (dpuMix.prepared) mix_configure(p, b);
 			else mix_restore(p);
 		}
-		uint32_t pipes = MIX_VIG_PAIR | (dpuMix.prepared ? MIX_DMA_PAIR : 0u);
+		uint32_t pipes = MIX_VIG_PAIR | (dpuMix.prepared && b.overlay ? MIX_DMA_PAIR : 0u);
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, pipes);
 		flip_wr(FLIP_CTL(flip.ctl) + MIX_PIPE_ACTIVE, pipes);
 	}

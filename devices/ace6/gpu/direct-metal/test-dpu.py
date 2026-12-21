@@ -737,6 +737,15 @@ static void check_mix_shares() {
         assert(!memcmp(job.dstBase, expectedUi.data(), dstBytes));
         assert(!memcmp(job.nv12, expectedVideo.data(), MIX_VIDEO_BYTES));
         assert(!dpuMix.prepared && !flip.pending);
+        job.overlay = nullptr;
+        memset(job.nv12, 0xff, MIX_VIDEO_BYTES);
+        workers.clear();
+        for (unsigned share = 0; share < shares; share++) {
+            workers.emplace_back([&job, share, shares] { fbDrawYuvShare(&job, share, shares); });
+        }
+        for (auto &worker : workers) worker.join();
+        assert(!memcmp(job.nv12, expectedVideo.data(), MIX_VIDEO_BYTES));
+        job.overlay = ui.data();
     }
 }
 
@@ -1051,7 +1060,7 @@ static void check_partial_video(unsigned chromaRows) {
             assert(timing.band == rows && !strcmp(timing.mode, allow ? "blend_dpu" : "blend_helper"));
             assert(timing.path == (allow ? RowTiming::Video : RowTiming::Unmeasured));
             if (allow) {
-                assert(timing.stagedBytes == bytes + width * (716 + 358) && timing.matchedPitch);
+                assert(timing.stagedBytes == bytes + 1280u * (716 + 358) && timing.matchedPitch);
                 assert(timing.dpuPixels == width * rows && !timing.cpuPixels);
             }
         }
@@ -1122,10 +1131,73 @@ static void check_short_video() {
     puts("short video, existing underlay, clear margins and full-panel UI worker selection passed");
 }
 
+static void check_fullscreen_video_uses_vig_pair() {
+    start_shared_scanout();
+    assert(flip.ready && dpuMix.capable);
+    const size_t yBytes = (size_t)width * height;
+    std::vector<uint8_t> nv12(yBytes + yBytes / 2, 128);
+    uint8_t metadata[0x70] = {};
+    metadata[0x6e] = 6;
+    memset(nv12.data(), 235, yBytes);
+    MiniIOSurface video = {};
+    video.sid = 1;
+    video.sharedABI = MINISURF_ABI26;
+    video.kpixels = nv12.data();
+    video.kbase = metadata;
+    video.info = {width, height, width, 1, 2, FOURCC('4','2','0','v'), 0, nv12.size()};
+    video.planes[0] = {width, height, width, 1, 0};
+    video.planes[1] = {width / 2, height / 2, width, 2, (uint32_t)yBytes};
+    MiniIOSurface *surfaces[4] = {};
+    surfaces[2] = &video;
+
+    uint8_t storage[0x588] = {};
+    uint8_t *swap = storage + 0x48;
+    uint32_t layer = 1u << 2;
+    uint32_t sid = video.sid;
+    int32_t rect[] = {0, 0, (int32_t)width, (int32_t)height};
+    memcpy(swap + SWAP_LAYERS_SET, &layer, sizeof(layer));
+    memcpy(swap + SWAP_SURFACE(2), &sid, sizeof(sid));
+    memcpy(swap + SWAP_SOURCE(2), rect, sizeof(rect));
+    memcpy(swap + SWAP_DEST(2), rect, sizeof(rect));
+
+    IOMobileFramebuffer fb = {};
+    fb.fGraphics = true;
+    fb.fSingleLayer = false;
+    fb.fThreads = 2;
+    fb.fHelpersStarted = 1;
+    fb.fRowBytes = flip_native_stride(flip_next_slot(), FLIP_ACE6_ROW_BYTES);
+    fb.fBase = flip_target(nullptr);
+    memset(fb.fBase, 0x5a, (size_t)fb.fRowBytes * height);
+    uint32_t drawn = 0;
+    MiniIOSurface *recorded = nullptr;
+    bool cleared = false;
+    RowTiming timing = {};
+    unsigned videoSlot = flip_next_slot();
+    fb.showLayers(swap, surfaces, layer, false, &drawn, &recorded, &cleared, &timing, true);
+
+    assert(drawn == layer && !cleared && dpuMix.prepared && !dpuMix.next.overlay);
+    assert(!strcmp(timing.mode, "yuv_dpu") && timing.path == RowTiming::Video);
+    assert(timing.totalPieces > 1);
+    assert(timing.dpuPixels == (uint64_t)width * height && timing.cpuPixels == 0);
+    assert(timing.stagedBytes == 1280ull * (height + height / 2));
+    assert(fb.fBase[0] == 0x5a && fb.fBase[bytes - 1] == 0x5a);
+    assert(dpuMix.video[videoSlot * MIX_VIDEO_BYTES] == 235);
+
+    flip_present(501);
+    assert(dpuMix.active);
+    assert(flip_rd(FLIP_CTL(0) + MIX_PIPE_ACTIVE) == MIX_VIG_PAIR);
+    assert(flip_rd(FLIP_CTL(0) + FLIP_CTL_FETCH_ACTIVE) == MIX_VIG_PAIR);
+    assert(flip_rd(FLIP_LM(0) + DIM_LM_STAGE(6) + DIM_STAGE_SRC_SEL) == 0xc0c0);
+    assert(dpu_mix_sample(0, 0, 0) == 0xffffffffu);
+    latch();
+    assert(flip_retire(0));
+}
+
 #include "test-dpu-rgb.inc"
 #include "test-dpu-video.inc"
 int main() {
     for (auto &slot : slots) slot.resize(FLIP_DPU_SCALE_SLOT_BYTES);
+    check_yuv_matrix10_dpu_support();
     check_slots();
     check_pitch();
     check_scale();
@@ -1137,10 +1209,11 @@ int main() {
     check_pending_video();
     check_rgb_mix();
     check_short_video();
+    check_fullscreen_video_uses_vig_pair();
     check_partial_video(357);
     check_partial_video(358);
     check_producer();
-    puts("DPU A/B/C, timeout, NV12 + BGRA mixing, handback, QSEED seams, capture and native rows passed");
+    puts("DPU A/B/C, timeout, NV12 scanout and mixing, handback, QSEED seams, capture and native rows passed");
 }
 '''
 

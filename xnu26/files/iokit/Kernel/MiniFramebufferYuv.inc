@@ -38,6 +38,12 @@ fbIsBiplanarYuv8(uint32_t pixelFormat, uint32_t planeCount)
 	    (pixelFormat == FOURCC('4', '2', '0', 'v') || pixelFormat == FOURCC('4', '2', '0', 'f'));
 }
 
+static inline bool
+fbDpuYuvMatrixSupported(uint32_t matrix)
+{
+	return matrix == 0 || matrix == 1 || matrix == 5 || matrix == 6 || matrix == 9 || matrix == 10;
+}
+
 /*
  * Convert one or four 8-bit YCbCr samples to RGB. The caller sets opaque alpha.
  * matrix uses Apple/CICP IOSurfaceYCbCrMatrix values: 1 = BT.709, 9/10 = BT.2020, 0/5/6 = BT.601.
@@ -249,6 +255,7 @@ fbStageYuvShare(const YuvJob &job, unsigned share, unsigned shares)
 {
 	/* A null view on an NV12 job means that the reader is already released. */
 	if (job.view) fbStageNv12(job, share, shares);
+	if (!job.overlay) return;
 	uint32_t first = job.dstH * share / shares, end = job.dstH * (share + 1) / shares;
 	direct_panel_copy_rows(job.dstBase + first * job.dstRowBytes, job.dstRowBytes,
 	    job.overlay + (size_t)first * job.overlayStride, job.overlayStride, job.dstW, end - first);
@@ -457,7 +464,10 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 static bool
 dpu_mix_plan(YuvJob &job, bool early = false)
 {
-	if (!dpuMix.capable || !flip.ready || flip.pending != early || flip.rgb_triple || !job.overlay ||
+	if (!dpuMix.capable || !flip.ready || flip.pending != early || flip.rgb_triple ||
+	    (early && !job.overlay) ||
+	    (!job.overlay && (job.clearBackground || job.px0 != 0 || job.py0 != 0 ||
+	     job.dw != MIX_WIDTH || job.dh != flip.rows)) ||
 	    job.dstBase != flip.va[flip_next_slot()] || job.dstRowBytes != flip_native_stride(flip_next_slot(), FLIP_ACE6_ROW_BYTES) ||
 	    job.dstW != MIX_WIDTH || job.dstH != flip.rows || job.px0 < 0 || job.px0 + job.dw > MIX_WIDTH ||
 	    job.py0 < 0 || job.py0 + job.dh > flip.rows || job.sw < 16 || job.sh < 16 ||
@@ -473,11 +483,12 @@ dpu_mix_plan(YuvJob &job, bool early = false)
 	uint32_t seam = (MIX_HALF - left) * w;
 	if (seam % (2 * output) || seam / output < 8 || w - seam / output < 8) return false;
 	mix_geometry plan = {w, h, pitch, (uint32_t)job.py0, (uint32_t)job.dh, v.matrix, v.fullRange,
-	    false, left, output, 0};
+	    false, left, output, 0, false};
+	plan.overlay = job.overlay != nullptr;
 	uint32_t fetch = plan.fetch_rows();
 	if (pitch * (fetch + fetch / 2) > MIX_VIDEO_BYTES || (job.sx + w) / 2 > v.uvW ||
 	    job.sx + w > v.yW || job.sy + h > v.yH || (job.sy + h) / 2 > v.uvH ||
-	    (v.matrix != 0 && v.matrix != 1 && v.matrix != 5 && v.matrix != 6 && v.matrix != 9)) return false;
+	    !fbDpuYuvMatrixSupported(v.matrix)) return false;
 	if (early) {
 		/* The submitted pair owns the other half. The pair still on the
 		 * panel owns one bank in ours. Leave full-size and RGB frames
@@ -507,10 +518,11 @@ dpu_mix_sample(uint32_t x, uint32_t y, uint32_t ui)
 		const uint32_t *overlay = (const uint32_t *)(base + (y - g.top) * g.pitch);
 		return fbBlendPremulSrcOver(ui, overlay[x - g.left]);
 	}
-	if ((ui >> 24) == 255) return ui;
 	uint32_t sx = (x - g.left) * g.width / g.output_width, sy = (y - g.top) * g.height / g.rows;
 	const uint8_t *uv = base + (g.fetch_rows() + sy / 2) * g.pitch + (sx & ~1u);
 	uint32_t rgb = fbYuvRgb<int32_t>(base[sy * g.pitch + sx], uv[0], uv[1], g.full, g.matrix);
+	if (!g.overlay) return rgb | 0xff000000u;
+	if ((ui >> 24) == 255) return ui;
 	return fbBlendPremulSrcOver(rgb | 0xff000000u, ui);
 }
 
@@ -693,10 +705,11 @@ IOMobileFramebuffer::drawYuvJob(YuvJob &video, bool mixed, RowTiming *timing)
 	if (timing) {
 		timing->draw = mach_absolute_time() - began;
 		if (mixed) {
-			timing->mode = "blend_dpu";
+			timing->mode = video.overlay ? "blend_dpu" : "yuv_dpu";
 			timing->path = RowTiming::Video;
 			uint32_t height = dpuMix.next.fetch_rows();
-			timing->stagedBytes = video.dstW * video.dstH * 4 + video.sw * (height + height / 2);
+			timing->stagedBytes = (video.overlay ? video.dstW * video.dstH * 4 : 0) +
+			    video.nv12Pitch * (height + height / 2);
 			timing->matchedPitch = video.dstRowBytes == video.overlayStride;
 			timing->dpuPixels = video.dw * video.dh;
 			timing->insetVideo = video.dw != MIX_WIDTH;
@@ -844,12 +857,16 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				overlay = surfaces[next];
 			}
 			/* Use the merged layer set, including video retained across a UI-only update. */
-			bool pair = canMix && overlay && layers == ((1u << layer) | (1u << next));
+			bool pair = canMix && (overlay
+			    ? layers == ((1u << layer) | (1u << next))
+			    : layers == (1u << layer));
 			if (drawYuvLayer(s, src, dst, !hasUnderlay, overlay, timing, pair)) {
 				hasUnderlay = true;
 				if (overlay) {
 					layer = next;
 					if (next == 0) *recordedOut = overlay;
+				} else if (layer == 0) {
+					*recordedOut = s;
 				}
 			}
 		} else if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {

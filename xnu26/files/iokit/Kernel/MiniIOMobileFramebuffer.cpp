@@ -1091,7 +1091,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    micros(drawn), __atomic_load_n(&gFBVSyncTicks, __ATOMIC_RELAXED),
 			    __atomic_load_n(&gFBVSyncNotifications, __ATOMIC_RELAXED), __atomic_load_n(&gFBVSyncMissed, __ATOMIC_RELAXED),
 			    flip.late, lost, (unsigned)dpuMix.capable);
-			static const char *const paths[] = {"", "native", "blend_dpu", "rgb_dpu", "rgb_hybrid"};
+			static const char *const paths[] = {"", "native", "dpu_video", "rgb_dpu", "rgb_hybrid"};
 			for (unsigned i = 1; i < RowTiming::PathCount; ++i) {
 				auto &stage = fStage[i];
 				if (!stage.frames) continue;
