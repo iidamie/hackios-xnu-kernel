@@ -12,9 +12,8 @@
  *      the panel is read back. Restore the firmware's level before handing back the framebuffer.
  * The first thing that is not as expected (DSI0 laid out otherwise, the controller busy or erroring,
  * no DMA_DONE, INTF1's frames stopped) ends the commands for the rest of the boot: a panel driver chip
- * that hangs comes back only with a restart. A read that gets no answer only ends the reads. Only
- * these packets are sent: 51 with two bytes, and for the reads Set Maximum Return Packet Size (0x37)
- * and a DCS read (0x06) of 0x52 or 0x0A.
+ * that hangs comes back only with a restart. A read that gets no answer only ends the normal reads.
+ * The opt-in AA605 sleep path uses the same FIFO for standard DCS display and sleep commands.
  *
  * Packets go through the command FIFO of DSI's test pattern generator, so the command DMA reads no
  * memory and needs no display SMMU mapping; DMA_CMD_OFFSET (the boot loader's buffer) is only printed.
@@ -96,6 +95,7 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 #define DSI_FIFO_ERRORS         0xcccc0480u
 #define DSI_DMA_CLEAR           0xc4000000u     /* broadcast, master, low power: off, so a single high speed packet */
 #define DSI_DMA_EMBEDDED        (1u << 28)
+#define DSI_DMA_LOW_POWER       (1u << 26)
 #define DSI_TRIG_DMA_SW         0x4u
 #define DSI_TRIG_BLOCK_IN_FRAME (1u << 12)
 #define DSI_TIMEOUT_HS_TX       0x001u
@@ -219,7 +219,7 @@ dcs_frames(void)
  * the engine may still own the packet.
  */
 static const char *
-dcs_send(const uint32_t * words, unsigned n, uint32_t length, bool maySleep = true)
+dcs_send(const uint32_t * words, unsigned n, uint32_t length, bool maySleep = true, bool lp = false)
 {
 	uint32_t dma, reg390, saved, enables;
 	unsigned polls;
@@ -250,7 +250,7 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length, bool maySleep = tr
 	if (n & 1) {
 		dcs_wr(DSI_TPG_FIFO, 0);        /* the FIFO takes words in pairs */
 	}
-	dcs_wr(DSI_DMA_CTRL, (dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED);
+	dcs_wr(DSI_DMA_CTRL, (dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED | (lp ? DSI_DMA_LOW_POWER : 0));
 	dcs_wr(DSI_REG_390, reg390 & ~DSI_390_FIFO_CLEAR);
 	dcs_wr(DSI_DMA_CMD_LENGTH, length);
 	dcs_wr(DSI_DMA_SW_TRIGGER, 1);
@@ -295,7 +295,7 @@ dcs_fail(const char * why)
  * reads, anything else wrong ends the commands.
  */
 static int32_t
-dcs_read(uint8_t cmd, uint32_t length)
+dcs_read(uint8_t cmd, uint32_t length, bool lp = false)
 {
 	uint32_t maxret = 0x80370000u | length;         /* last packet, 0x37, 1 or 2 bytes */
 	uint32_t read = 0xa0060000u | cmd;              /* last packet, BTA; 0x06; CMD, 0 */
@@ -305,12 +305,12 @@ dcs_read(uint8_t cmd, uint32_t length)
 	int32_t value = -1;
 
 	dcs_snap(&b);
-	why = dcs_send(&maxret, 1, 4);
+	why = dcs_send(&maxret, 1, 4, true, lp);
 	if (why == NULL) {
 		/* Qualcomm clears the previous response after Set Maximum Return Packet Size. */
 		dcs_wr(DSI_RDBK_DATA_CTRL, 1);
 		dcs_wr(DSI_RDBK_DATA_CTRL, 0);
-		why = dcs_send(&read, 1, 4);
+		why = dcs_send(&read, 1, 4, true, lp);
 	}
 	if (why != NULL) {
 		dcs_fail(why);
@@ -385,6 +385,8 @@ dcs_write(uint32_t value, bool log, bool maySleep = true)
 	}
 	return true;
 }
+
+#include "MiniFramebufferPanelPower.inc"
 
 /* VALUE written, then after 100 ms of frames: did INTF1 count on, and does the panel read VALUE? */
 static bool
@@ -508,13 +510,14 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	uint32_t want;
 
 	IOLockLock(dcs.lock);
-	if (dcs_state() == DCS_START) {
+	if (dcs_state() == DCS_START && !panelPower.handback) {
 		dcs_test();
 	}
 	want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
-	if (dcs_state() == DCS_READY && want != DCS_NO_DBV && want != dcs.sent) {
+	if (dcs_state() == DCS_READY && !panel_power_holds_scanout() && !panelPower.handback &&
+	    want != DCS_NO_DBV && want != dcs.sent) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (flip_resume_probe_locked("dcs-write", false)) {
@@ -535,7 +538,8 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 	int32_t read;
 
 	IOLockLock(dcs.lock);
-	if (dcs_state() == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
+	if (dcs_state() == DCS_READY && !panel_power_holds_scanout() && !panelPower.handback &&
+	    dcs.canRead && dcs.checks < DCS_CHECKS &&
 	    flip_resume_probe_locked("dcs-read", true)) {
 		dcs.checks++;
 		read = dcs_read(0x52, 2);

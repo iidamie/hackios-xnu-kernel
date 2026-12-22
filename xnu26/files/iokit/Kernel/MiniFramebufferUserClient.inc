@@ -287,13 +287,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				if (fOwner->fScreenOffCall != NULL) {
 					thread_call_cancel(fOwner->fScreenOffCall);
 				}
-				if (!flip_resume_probe("selector12")) {
+				bool restored;
+				if (gPanelSleep == 1 && dcs.lock != NULL) {
+					IOLockLock(dcs.lock);
+					restored = flip_wake_panel_locked("selector12");
+					IOLockUnlock(dcs.lock);
+				} else {
+					restored = flip_resume_probe("selector12");
+				}
+				if (!restored) {
 					IOLockUnlock(fOwner->fLock);
 					return kIOReturnIOError;
 				}
 			} else if (fOwner->fScreenOffCall != NULL) {
 				/* Let the final swap latch and the delayed DCS brightness readback finish. */
 				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
+				if (gPanelSleep == 1) {
+					clock_interval_to_deadline(1000, kMillisecondScale, &fOwner->fScreenOffLimit);
+				}
 				thread_call_enter_delayed(fOwner->fScreenOffCall, fOwner->fScreenOffDeadline);
 			}
 			fOwner->fTraceNextPowerLatch = true;

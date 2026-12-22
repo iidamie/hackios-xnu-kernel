@@ -67,6 +67,11 @@ static uint32_t max_readback;
 static bool readback_cleared;
 static bool drop_readback;
 static bool dma_timeout;
+struct PowerPacket {
+    uint32_t header;
+    uint64_t time;
+};
+static std::vector<PowerPacket> power_packets;
 
 static uint32_t dcs_rd(uint32_t off) { return registers.at(off / 4); }
 
@@ -117,6 +122,26 @@ static void dcs_wr(uint32_t off, uint32_t value)
             dbv = ((fifo[1] >> 8) & 0xff) << 8 | ((fifo[1] >> 16) & 0xff);
             panel_writes.push_back(dbv);
             break;
+        case 0x05:
+        case 0x15: {
+            assert(dcs_rd(DSI_DMA_CMD_LENGTH) == 4 && fifo[1] == 0);
+            uint32_t cmd = fifo[0] & 0xff;
+            uint32_t type = (fifo[0] >> 16) & 0xff;
+            bool wake = cmd == 0x11 || cmd == 0x29;
+            assert(fifo[0] == (0x80000000u | (wake ? 0x00150000u : 0x00050000u) | cmd));
+            assert(((dcs_rd(DSI_DMA_CTRL) & DSI_DMA_LOW_POWER) != 0) == wake);
+            assert(type == (wake ? 0x15u : 0x05u));
+            assert(dbv == 0);
+            power_packets.push_back({fifo[0], now});
+            switch (cmd) {
+            case 0x28: power &= ~0x04u; break;
+            case 0x10: power &= ~0x10u; break;
+            case 0x11: power |= 0x10u; break;
+            case 0x29: power |= 0x04u; break;
+            default: assert(false);
+            }
+            break;
+        }
         default:
             assert(false);
         }
@@ -128,6 +153,7 @@ static void reset(unsigned mode, uint32_t boot_dbv = 0x4c4)
 {
     gDcs = mode;
     dcs = {};
+    panelPower = {};
     now = 200 * kMillisecondScale;
     next_call = 0;
     sleeps = 0;
@@ -140,6 +166,7 @@ static void reset(unsigned mode, uint32_t boot_dbv = 0x4c4)
     registers[DSI_REG_390 / 4] = DSI_390_FIFO_CLEAR;
     fifo.clear();
     panel_writes.clear();
+    power_packets.clear();
     dbv = boot_dbv;
     power = 0x9c;
     drop_readback = dma_timeout = false;
@@ -244,4 +271,44 @@ int main()
     assert(!dcs_restore_firmware());
     assert(sleeps == prior_sleeps && dcs_state() == DCS_FAILED && dcs.restore);
     puts("PASS handback_timeout_fails_without_sleeping_or_discarding_state");
+
+    assert(gPanelSleep == 0);
+    reset(4);
+    assert(MiniIOMobileFramebufferDCS(0));
+    run();
+    panel_power_hold_scanout(true);
+    assert(panel_power_sleep_locked());
+    assert(power_packets.size() == 2 && power_packets[0].header == 0x80050028 &&
+           power_packets[1].header == 0x80050010);
+    assert(power_packets[1].time - power_packets[0].time >= 20 * kMillisecondScale);
+    assert(now - power_packets[1].time >= 120 * kMillisecondScale);
+    assert(!panelPower.displayOn && (power & 0x14) == 0);
+    assert(MiniIOMobileFramebufferDCS(0x123));
+    uint32_t checks = dcs.checks;
+    run();
+    dcs_check(nullptr, nullptr);
+    assert(dbv == 0 && dcs.checks == checks && panel_power_holds_scanout());
+    drop_readback = true;
+    assert(!panel_power_wake_locked());
+    assert(panel_power_holds_scanout() && !panelPower.displayOn);
+    assert(dcs_state() == DCS_READY && !dcs.canRead);
+    assert(power_packets.size() == 4 && power_packets[2].header == 0x80150011 &&
+           power_packets[3].header == 0x80150029);
+    assert(power_packets[3].time - power_packets[2].time >= 120 * kMillisecondScale);
+    assert(now - power_packets[3].time >= 20 * kMillisecondScale);
+    drop_readback = false;
+    assert(panel_power_wake_locked() && panelPower.displayOn && dcs.canRead);
+    panel_power_hold_scanout(false);
+    run();
+    assert(dbv == 0x123);
+    puts("PASS panel_sleep_and_wake_packets_and_delays_hold_back_brightness_until_verified");
+
+    reset(4);
+    assert(MiniIOMobileFramebufferDCS(0));
+    run();
+    panelPower.handback = true;
+    assert(MiniIOMobileFramebufferDCS(0x345));
+    run();
+    assert(dbv == 0 && dcs_restore_firmware() && dbv == 0x4c4);
+    puts("PASS orderly_return_stops_brightness_worker_before_firmware_restore");
 }

@@ -73,6 +73,7 @@ static void loader_set_scanout_mode(uint64_t pa, uint32_t, uint32_t, uint32_t st
     publishedStride = stride;
 }
 static bool flip_resume_probe(const char *) { return true; }
+static bool panel_power_holds_scanout() { return false; }
 static void __builtin_arm_dsb(unsigned) {}
 '''
 mmio = r'''

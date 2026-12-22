@@ -681,6 +681,9 @@ flip_restore_autorefresh(void)
 static bool
 flip_resume_probe_locked(const char * reason, bool retry_brightness)
 {
+	if (panel_power_holds_scanout()) {
+		return false;
+	}
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
 		return true;
 	}
@@ -701,6 +704,9 @@ flip_resume_probe_locked(const char * reason, bool retry_brightness)
 static bool
 flip_resume_probe(const char * reason)
 {
+	if (panel_power_holds_scanout()) {
+		return false;
+	}
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
 		return true;
 	}
@@ -708,6 +714,49 @@ flip_resume_probe(const char * reason)
 	bool restored = flip_resume_probe_locked(reason, true);
 	IOLockUnlock(dcs.lock);
 	return restored;
+}
+
+/* Explicit iOS power-on and orderly loader return are the only callers allowed to wake the DDIC. */
+static bool
+flip_wake_panel_locked(const char * reason)
+{
+	if (!panel_power_holds_scanout()) {
+		return flip_resume_probe_locked(reason, !panelPower.handback);
+	}
+	if (!panelPower.displayOn && !panel_power_wake_locked()) {
+		return false;
+	}
+	uint32_t frame = dcs_frames();
+	if (!flip_restore_autorefresh()) {
+		return false;
+	}
+	for (unsigned i = 0; i < 40 && dcs_frames() == frame; i++) {
+		IOSleep(1);
+	}
+	if (dcs_frames() == frame) {
+		annibale_tl("fb panel: refresh after wake did not advance\n");
+		return false;
+	}
+	panel_power_hold_scanout(false);
+	if (!panelPower.handback) {
+		thread_call_enter(dcs.call);
+	}
+	annibale_tl("fb panel: resume=%s frame=%u->%u\n", reason, frame, dcs_frames());
+	return true;
+}
+
+extern "C" void
+MiniIOMobileFramebufferPrepareReturn(void)
+{
+	if (gPanelSleep != 1 || dcs.lock == NULL) {
+		return;
+	}
+	IOLockLock(dcs.lock);
+	panelPower.handback = true;
+	if (!flip_wake_panel_locked("loader")) {
+		annibale_tl("fb return: panel recovery failed before handback\n");
+	}
+	IOLockUnlock(dcs.lock);
 }
 
 static void
@@ -825,6 +874,10 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 extern "C" bool
 MiniIOMobileFramebufferQuiesce(void)
 {
+	if (panel_power_holds_scanout()) {
+		annibale_tl("fb return: panel still held after sleep; cannot hand back display\n");
+		return false;
+	}
 	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;

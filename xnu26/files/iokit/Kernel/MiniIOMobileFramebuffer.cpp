@@ -333,6 +333,7 @@ public:
 	bool            fTraceNextPowerLatch;  /* first observed latch after a power request, under fLock */
 	bool            fPowerOffRequested;    /* under fLock */
 	thread_call_t   fScreenOffCall;
+	uint64_t        fScreenOffLimit;
 	uint64_t        fScreenOffDeadline;    /* under fLock */
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
@@ -923,6 +924,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	copy_began = began;
 	IOLockLock(fLock);
+	if (panel_power_holds_scanout()) {
+		releaseDisplayReads(surfaces);
+		failDisplaySwap(swap_id);
+		return false;
+	}
 	fSingleLayer = swapWord(swap, SWAP_SURFACE(0)) != 0;
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
 		fSingleLayer = fSingleLayer && swapWord(swap, SWAP_SURFACE(layer)) == 0;
@@ -1263,17 +1269,43 @@ IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
 {
 	auto *owner = static_cast<IOMobileFramebuffer *>(self);
 	IOLockLock(owner->fLock);
-	if (owner->fPowerOffRequested && owner->fScreenOffDeadline != 0 &&
-	    mach_absolute_time() >= owner->fScreenOffDeadline) {
-		owner->fScreenOffDeadline = 0;
-		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
-			IOLockLock(dcs.lock);
-			int error = flip_probe_autorefresh(0, true);
-			if (error != 0) {
-				annibale_tl("fb power: screen-off pause skipped error=%d\n", error);
+	uint64_t now = mach_absolute_time();
+	if (!owner->fPowerOffRequested || owner->fScreenOffDeadline == 0 || now < owner->fScreenOffDeadline) {
+		IOLockUnlock(owner->fLock);
+		return;
+	}
+	owner->fScreenOffDeadline = 0;
+	bool sleep = gPanelSleep == 1;
+	int error = owner->fLayersShown == 0 ? ENOTSUP : EBUSY;
+	if (owner->fLayersShown == 0 && dcs.lock != NULL) {
+		IOLockLock(dcs.lock);
+		if (!sleep || (!panelPower.handback && dcs.canRead && !panel_power_holds_scanout())) {
+			error = flip_probe_autorefresh(0, true);
+			if (error == 0 && sleep) {
+				/* A transfer begun before the pause can still be leaving DSI. */
+				for (unsigned i = 0; i < 20 && (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY); i++) {
+					IOSleep(1);
+				}
+				if (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) {
+					error = flip_resume_probe_locked("panel-not-idle", true) ? EBUSY : EIO;
+				} else {
+					panel_power_hold_scanout(true);
+					IOLockUnlock(owner->fLock);
+					if (!panel_power_sleep_locked()) {
+						annibale_tl("fb panel: screen-off transition unconfirmed\n");
+					}
+					IOLockUnlock(dcs.lock);
+					return;
+				}
 			}
-			IOLockUnlock(dcs.lock);
 		}
+		IOLockUnlock(dcs.lock);
+	}
+	if (sleep && error == EBUSY && now < owner->fScreenOffLimit) {
+		clock_interval_to_deadline(20, kMillisecondScale, &owner->fScreenOffDeadline);
+		thread_call_enter_delayed(owner->fScreenOffCall, owner->fScreenOffDeadline);
+	} else if (error != 0 && (sleep || owner->fLayersShown == 0)) {
+		annibale_tl("fb power: screen-off failed error=%d\n", error);
 	}
 	IOLockUnlock(owner->fLock);
 }

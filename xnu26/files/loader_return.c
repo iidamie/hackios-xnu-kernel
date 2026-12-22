@@ -85,6 +85,7 @@ extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
+extern void MiniIOMobileFramebufferPrepareReturn(void);
 extern void hakios_thermal_quiesce(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
@@ -858,6 +859,7 @@ loader_return_orderly(enum loader_exit_reason reason)
 		 * the USB acknowledgement window after the UFS list is gone. */
 		extern boolean_t tasks_suspend_state;
 		if (!tasks_suspend_state) tasks_system_suspend(TRUE);
+		MiniIOMobileFramebufferPrepareReturn();
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_ace6_buttons_stop();
 		direct_cpu_stop();
