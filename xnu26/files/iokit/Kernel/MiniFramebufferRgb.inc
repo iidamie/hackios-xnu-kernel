@@ -79,13 +79,23 @@ fbRgbLayer(RgbLayer &out, const MiniIOSurface *surface, const uint8_t *swap, uns
 	return true;
 }
 
-/* Both DMA rectangles meet at the physical split. Include transparent
- * margins for asymmetric overlays so neither pipe has a zero-sized ROI. */
+/* Keep narrow fetches at least 16 pixels wide. A rectangle entirely on
+ * one mixer needs padding only on that mixer, regardless of its position. */
 static mix_geometry
 fbRgbPlane(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom)
 {
-	left = left < MIX_HALF - 16 ? left & ~3u : MIX_HALF - 16;
-	right = right > MIX_HALF + 16 ? (right + 3u) & ~3u : MIX_HALF + 16;
+	left &= ~3u;
+	right = (right + 3u) & ~3u;
+	if (right <= MIX_HALF || left >= MIX_HALF) {
+		uint32_t edge = left < MIX_HALF ? MIX_HALF : MIX_WIDTH;
+		if (right - left < 16) {
+			right = left + 16 < edge ? left + 16 : edge;
+			left = right - 16;
+		}
+	} else {
+		if (left > MIX_HALF - 16) left = MIX_HALF - 16;
+		if (right < MIX_HALF + 16) right = MIX_HALF + 16;
+	}
 	uint32_t pitch = (right - left) * 4;
 	uint32_t height = bottom - top;
 	uint32_t rows = height > MIX_VIDEO_BYTES / pitch ? MIX_VIDEO_BYTES / pitch : height;

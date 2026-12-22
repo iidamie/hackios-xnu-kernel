@@ -28,6 +28,14 @@ struct mix_geometry {
 	uint32_t fetch_rows() const { return (height + 1u) & ~1u; }
 };
 
+static uint32_t
+mix_dma_mask(const mix_geometry &g)
+{
+	if (!g.overlay) return 0;
+	if (!g.rgb) return MIX_DMA_PAIR;
+	return (g.left < MIX_HALF ? 1u : 0u) | (g.left + g.width > MIX_HALF ? 2u : 0u);
+}
+
 /* Save exactly the linear DMA registers we program. DMA has no QSEED. */
 static const uint32_t mix_dma_regs[] = {
 	FLIP_SSPP_SRC_SIZE, FLIP_SSPP_SRC_XY, FLIP_SSPP_OUT_SIZE, FLIP_SSPP_OUT_XY,
@@ -272,22 +280,27 @@ mix_restore_vig(unsigned p)
 static void
 mix_configure(unsigned p, const mix_geometry &g)
 {
+	const uint32_t dma = mix_dma_mask(g);
 	if (g.rgb) {
 		/* Restore the loader's native BGRA routing, including an optional
 		 * right VIG base offset, when leaving the NV12 scaler and CSC. */
 		if (dpuMix.active && !dpuMix.current.rgb) mix_restore_vig(p);
-		uint32_t split = MIX_HALF - g.left;
-		uint32_t x = p ? split : 0;
-		uint32_t rect = (g.rows << 16) | (p ? g.width - split : split);
-		mix_pipe(mix_dma(p), rect, x, rect, (g.top << 16) | (g.left + x), g.pitch, false);
+		if (dma & (1u << p)) {
+			uint32_t left = p && g.left < MIX_HALF ? MIX_HALF : g.left;
+			uint32_t right = g.left + g.width;
+			if (!p && right > MIX_HALF) right = MIX_HALF;
+			uint32_t rect = (g.rows << 16) | (right - left);
+			mix_pipe(mix_dma(p), rect, left - g.left, rect, (g.top << 16) | left, g.pitch, false);
+		}
 	} else {
 		mix_configure_nv12(p, g);
 	}
 	uint32_t video = dpuMix.boot[p].stage, ui = video + 0x30;
 	flip_wr(video + DIM_STAGE_CONST_ALPHA, DIM_ALPHA_FULL << 16);
 	flip_wr(video + DIM_STAGE_OP, DIM_OP_CONSTANT);
-	if (g.overlay) {
-		flip_wr(ui + DIM_STAGE_SRC_SEL, 0x0100); /* DMA0, DMA1 */
+	if (dma) {
+		/* DMA0 in the low byte, DMA1 in the high byte, 0xc0 for no pipe. */
+		flip_wr(ui + DIM_STAGE_SRC_SEL, (dma & 2u ? 0x0100 : 0xc000) | (dma & 1u ? 0 : 0xc0));
 		flip_wr(ui + DIM_STAGE_CONST_ALPHA, DIM_ALPHA_FULL << 16);
 		/* Premultiplied foreground plus background times (1 - foreground alpha). */
 		flip_wr(ui + DIM_STAGE_OP, (1u << 30) | (2u << 8) | (1u << 10));
@@ -331,7 +344,7 @@ dpu_mix_commit(void)
 			if (dpuMix.prepared) mix_configure(p, b);
 			else mix_restore(p);
 		}
-		uint32_t pipes = MIX_VIG_PAIR | (dpuMix.prepared && b.overlay ? MIX_DMA_PAIR : 0u);
+		uint32_t pipes = MIX_VIG_PAIR | (dpuMix.prepared ? mix_dma_mask(b) : 0u);
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE, pipes);
 		flip_wr(FLIP_CTL(flip.ctl) + MIX_PIPE_ACTIVE, pipes);
 	}
@@ -348,12 +361,13 @@ dpu_mix_addresses(unsigned which)
 	uint32_t auxiliary = dpuMix.video_pa + which * MIX_VIDEO_BYTES + dpuMix.current.offset;
 	uint32_t primary = (uint32_t)flip.pa[which];
 	uint32_t stride = flip_native_stride(which, FLIP_ACE6_ROW_BYTES);
+	uint32_t dma = mix_dma_mask(dpuMix.current);
 	for (unsigned p = 0; p < 2; p++) {
 		uint32_t vig = FLIP_MDP + flipPipe[p].base;
 		if (dpuMix.current.rgb) {
 			if (flip.padded) flip_wr(vig + FLIP_SSPP_YSTRIDE0, stride);
 			flip_wr(vig + FLIP_SSPP_SRC0_ADDR, primary + flip.offset[p]);
-			flip_wr(mix_dma(p) + FLIP_SSPP_SRC0_ADDR, auxiliary);
+			if (dma & (1u << p)) flip_wr(mix_dma(p) + FLIP_SSPP_SRC0_ADDR, auxiliary);
 		} else {
 			flip_wr(vig + FLIP_SSPP_SRC0_ADDR, auxiliary);
 			flip_wr(vig + MIX_SSPP_ADDR1, auxiliary + dpuMix.current.pitch * dpuMix.current.fetch_rows());

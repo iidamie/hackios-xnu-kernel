@@ -106,9 +106,11 @@ int main(void) {
     assert(!stall[0]);
     interrupts = false;
     struct message msg = {-33};
-    thread.ith_kmsg = &msg;
     thread.block_hint = kThreadWaitPortReceive;
     thread.last_run_time = 1100;
+    producer_block(&thread);
+    thread.block_hint = 0; // waitq removal happens before the IPC handoff.
+    thread.ith_kmsg = &msg;
     producer_unblock(&thread, 18000, THREAD_AWAKENED, false);
     msg.msgh_id = 98;
     running = &other;
@@ -123,11 +125,14 @@ int main(void) {
     assert(direct_call_source(&started) == 'm');
     worker.thc_func = filt_timerexpire;
     thread.last_run_time = 18100;
+    producer_block(&thread);
     producer_unblock(&thread, 18500, THREAD_AWAKENED, false);
     producer_unblock(&other, 19900, THREAD_AWAKENED, false);
     assert(!producer_find(other.tid, false));
     submitter.last_run_time = 1300;
     submitter.block_hint = kThreadWaitPortReceive;
+    producer_block(&submitter);
+    submitter.block_hint = 0;
     submitter.ith_kmsg = (struct message *)1;
     producer_unblock(&submitter, 19000, THREAD_TIMED_OUT, true);
     interrupts = true;
@@ -142,7 +147,12 @@ int main(void) {
     interrupts = false;
     submitter.last_run_time = 21000;
     submitter.ith_state = 1;
+    submitter.block_hint = kThreadWaitPortReceive;
+    producer_block(&submitter);
+    submitter.block_hint = 0;
     producer_unblock(&submitter, 26000, THREAD_AWAKENED, false);
+    assert(producer_find(submitter.tid, false)->longest.hint == kThreadWaitPortReceive);
+    assert(!producer_find(submitter.tid, false)->longest.received);
     interrupts = true;
     now = 27000;
     direct_schedule_sample(55, false, 120);
@@ -152,6 +162,7 @@ int main(void) {
     interrupts = false;
     running = &other;
     submitter.last_run_time = 61000;
+    producer_block(&submitter);
     now = 79000;
     worker.thc_call_start = now - 25;
     producer_unblock(&submitter, now, THREAD_AWAKENED, false);
@@ -159,6 +170,7 @@ int main(void) {
     now = 80000;
     interrupts = true;
     direct_schedule_sample(56, true, 120);
+    assert(strstr(stall, "hint 0 result 0"));
     assert(strstr(stall, "src e/e/77/79000 tc 25\n"));
     interrupts = false;
     producer_release(&submitter);

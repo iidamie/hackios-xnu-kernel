@@ -3747,10 +3747,13 @@ thread_dispatch(
 				if ((thread_state & (TH_TERMINATE | TH_TERMINATE2)) == TH_TERMINATE) {
 					should_terminate = TRUE;
 					thread_state |= TH_TERMINATE2;
-#if defined(ACE6_FULL_PERFORMANCE)
-					if (os_atomic_load(&producer_tracking, relaxed)) producer_release(thread);
-#endif
 				}
+#if defined(ACE6_FULL_PERFORMANCE)
+				if (__improbable(os_atomic_load(&producer_tracking, relaxed))) {
+					if (should_terminate) producer_release(thread);
+					else producer_block(thread);
+				}
+#endif
 
 				timer_stop(&thread->runnable_timer, processor->last_dispatch);
 

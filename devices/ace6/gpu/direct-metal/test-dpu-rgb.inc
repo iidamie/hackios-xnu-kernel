@@ -50,7 +50,7 @@ static void check_rgb_mix() {
         memcpy(swap + SWAP_SOURCE(i), src, sizeof(src));
         memcpy(swap + SWAP_DEST(i), dst, sizeof(dst));
     };
-    auto show = [&](unsigned mask, const char *mode, unsigned promotedPixels = 0) {
+    auto show = [&](unsigned mask, const char *mode, unsigned promotedPixels = 0, unsigned dmaMask = MIX_DMA_PAIR) {
         target();
         std::fill(expected.begin(), expected.end(), 0);
         for (int i = 3; i >= 0; --i) {
@@ -80,6 +80,8 @@ static void check_rgb_mix() {
         if (promotedPixels) assert(timing.dpuPixels == promotedPixels);
         assert((timing.cpuPixels > 0) == (timing.path == RowTiming::Hybrid));
         assert(timing.matchedPitch == (fb.fRowBytes == 5120));
+        assert(flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE) == (MIX_VIG_PAIR | dmaMask));
+        assert(flip_rd(FLIP_CTL(flip.ctl) + MIX_PIPE_ACTIVE) == (MIX_VIG_PAIR | dmaMask));
         assert(!flip_target(nullptr) && flip.pending_swap == sequence);
         flip_point(flip.shown); // Watchdog retries the same pair.
         for (unsigned p = 0; p < 2; p++) {
@@ -88,12 +90,16 @@ static void check_rgb_mix() {
             assert(!flip_rd(vig + FLIP_QSEED3_OFFSET + FLIP_QSEED3_OP_MODE));
             assert(flip_rd(vig + FLIP_SSPP_SRC0_ADDR) == flip.pa[flip.shown] + flip.offset[p]);
             assert(flip_rd(vig + FLIP_SSPP_YSTRIDE0) == fb.fRowBytes);
+            uint32_t route[] = {0xc0c0, 0xc000, 0x01c0, 0x0100};
+            assert(flip_rd(dpuMix.boot[p].stage + 0x30 + DIM_STAGE_SRC_SEL) == route[dmaMask]);
+            if (!(dmaMask & (1u << p))) continue;
             assert(flip_rd(dma + FLIP_SSPP_SRC0_ADDR) == dpuMix.video_pa + flip.shown * MIX_VIDEO_BYTES);
             assert(flip_rd(dma + FLIP_SSPP_YSTRIDE0) == g.pitch);
-            unsigned split = MIX_HALF - g.left;
-            assert(flip_rd(dma + FLIP_SSPP_SRC_XY) == p * split);
-            assert(flip_rd(dma + FLIP_SSPP_OUT_XY) == ((g.top << 16) | (p ? MIX_HALF : g.left)));
-            assert(flip_rd(dma + FLIP_SSPP_OUT_SIZE) == ((g.rows << 16) | (p ? g.width - split : split)));
+            unsigned left = p && dmaMask == MIX_DMA_PAIR ? MIX_HALF : g.left;
+            unsigned right = !p && dmaMask == MIX_DMA_PAIR ? MIX_HALF : g.left + g.width;
+            assert(flip_rd(dma + FLIP_SSPP_SRC_XY) == left - g.left);
+            assert(flip_rd(dma + FLIP_SSPP_OUT_XY) == ((g.top << 16) | left));
+            assert(flip_rd(dma + FLIP_SSPP_OUT_SIZE) == ((g.rows << 16) | (right - left)));
         }
         latch();
         assert(flip_retire(0));
@@ -109,8 +115,22 @@ static void check_rgb_mix() {
     input[0].info.allocSize--;
     assert(!fb.drawRgbLayers(swap, surfaces, 9, nullptr) && !dpuMix.prepared);
     input[0].info.allocSize++;
-    show(9, "rgb_dpu");
-    assert(dpuMix.current.width == MIX_HALF + 16);
+    show(9, "rgb_dpu", 238 * 80, 1);
+    assert(dpuMix.current.width == 240);
+    layer(0, width - 5, 81, 7, 119, 7, 119);
+    show(9, "rgb_dpu", 5 * 119, 2);
+    assert(dpuMix.current.left == width - 16 && dpuMix.current.width == 16);
+    layer(0, MIX_HALF - 1, 20, 1, 176, 1, 176);
+    show(9, "rgb_dpu", 176, 1);
+    assert(dpuMix.current.left == MIX_HALF - 16 && dpuMix.current.width == 16);
+    layer(1, 1000, 90, 88, 119, 88, 119);
+    layer(0, 1000, 209, 88, 119, 88, 119);
+    show(11, "rgb_dpu", 88 * 238, 2);
+    surfaces[1] = nullptr;
+    memset(swap + SWAP_SURFACE(1), 0, sizeof(input[1].sid));
+    layer(0, MIX_HALF, 10, 3, 19, 3, 19);
+    show(9, "rgb_dpu", 3 * 19, 2);
+    assert(dpuMix.current.left == MIX_HALF && dpuMix.current.width == 16);
     video();
     layer(0, 613, 51, 73, 211, 35, 137, true);
     show(9, "rgb_dpu");
@@ -120,7 +140,7 @@ static void check_rgb_mix() {
     assert(dpuMix.current.rows == MIX_VIDEO_BYTES / (4 * width));
     layer(1, 403, 400, 677, 233, 677, 233);
     layer(0, 988, 733, 340, 712, 340, 712);
-    show(11, "rgb_hybrid");
+    show(11, "rgb_hybrid", 0, 2);
     // Three disjoint overlays can share the plane without extra transparent
     // pixels. Exercise crop, conversion, the mixer seam and vertical edges.
     layer(1, 512, 120, 248, 90, 248, 90);

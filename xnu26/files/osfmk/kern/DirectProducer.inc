@@ -1,8 +1,8 @@
 /* Included by sched_prim.c only in the full performance build. SwapBegin
  * and SwapEnd can come from different threads. Register only callers of
  * those methods under touch_lat. A slot belongs to one live thread ID.
- * Its owner samples while running, thread_unblock updates while the owner
- * is off CPU under its thread lock, and final dispatch releases the slot.
+ * Its owner samples while running. Dispatch and unblock update the slot
+ * under the owner's thread lock, and final dispatch releases it.
  * No object references, message bodies or wait addresses are retained. */
 extern char direct_call_source(uint64_t *started);
 
@@ -18,7 +18,7 @@ struct producer_wait {
 
 struct producer_slot {
     uint64_t tid, since;
-    uint32_t swap;
+    uint32_t swap, blocked_hint;
     bool submit;
     struct producer_wait longest;
 };
@@ -43,11 +43,19 @@ producer_find(uint64_t tid, bool claim)
 }
 
 static void
+producer_block(thread_t thread)
+{
+    struct producer_slot *slot = producer_find(thread_tid(thread), false);
+    if (slot) slot->blocked_hint = thread->block_hint;
+}
+
+static void
 producer_release(thread_t thread)
 {
     struct producer_slot *slot = producer_find(thread_tid(thread), false);
     if (slot) {
         slot->since = 0;
+        slot->blocked_hint = 0;
         slot->longest = (struct producer_wait){};
         os_atomic_store(&slot->tid, 0, release);
     }
@@ -81,10 +89,11 @@ producer_unblock(thread_t thread, uint64_t now, wait_result_t result, boolean_t 
     wait->waker = wait->last_waker;
     wait->source = wait->last_source;
     wait->call_started = started;
-    wait->hint = thread->block_hint;
+    /* waitq removal clears the live hint before thread_unblock. */
+    wait->hint = slot->blocked_hint;
     wait->result = result;
-    /* ipc_mqueue_post installs the successful receive before the identified
-     * thread resumes. Timeouts and too-large indications have no such ID. */
+    /* Mach's direct delivery installs the message before the identified
+     * thread is unblocked. Other wakeups have no successful receive. */
     wait->received = wait->hint == kThreadWaitPortReceive && result == THREAD_AWAKENED &&
         thread->ith_state == MACH_MSG_SUCCESS && thread->ith_kmsg != NULL;
     wait->message = wait->received ? ikm_header(thread->ith_kmsg)->msgh_id : 0;
@@ -100,6 +109,7 @@ producer_take(uint64_t tid, uint32_t swap, bool submit, uint64_t now)
     slot->swap = swap;
     slot->submit = submit;
     slot->since = now;
+    slot->blocked_hint = 0;
     slot->longest = (struct producer_wait){};
     return previous;
 }
