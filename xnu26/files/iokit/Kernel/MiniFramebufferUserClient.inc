@@ -279,10 +279,17 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
 			IOLockLock(fOwner->fLock);
+			bool resume = in[0] == 1 && (fOwner->fPowerOffRequested || panel_power_holds_scanout() ||
+			    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0);
+			uint64_t requested = mach_absolute_time();
 			fOwner->fPowerOffRequested = in[0] == 0;
 			annibale_tl("fb power: request=%llu last_frame=%u last_at=%llu at=%llu us\n",
-			    in[0], fOwner->fLastFrameRefresh, micros(fOwner->fLastFrame), micros(mach_absolute_time()));
+			    in[0], fOwner->fLastFrameRefresh, micros(fOwner->fLastFrame), micros(requested));
 			if (in[0] == 1) {
+				if (resume && fOwner->fGpuWakeStarted == 0) {
+					fOwner->fGpuWakeStarted = requested;
+					direct_gpu_display_wake(requested);
+				}
 				fOwner->fScreenOffDeadline = 0;
 				if (fOwner->fScreenOffCall != NULL) {
 					thread_call_cancel(fOwner->fScreenOffCall);
@@ -296,10 +303,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 					restored = flip_resume_probe("selector12");
 				}
 				if (!restored) {
+					fOwner->fGpuWakeStarted = 0;
+					direct_gpu_display_wake(0);
 					IOLockUnlock(fOwner->fLock);
 					return kIOReturnIOError;
 				}
-			} else if (fOwner->fScreenOffCall != NULL) {
+			} else {
+				fOwner->fGpuWakeStarted = 0;
+				direct_gpu_display_wake(0);
+			}
+			if (in[0] == 0 && fOwner->fScreenOffCall != NULL) {
 				/* Let the final swap latch and the delayed DCS brightness readback finish. */
 				clock_interval_to_deadline(500, kMillisecondScale, &fOwner->fScreenOffDeadline);
 				if (gPanelSleep == 1) {

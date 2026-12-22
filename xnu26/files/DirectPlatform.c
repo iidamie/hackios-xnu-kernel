@@ -112,15 +112,26 @@ void loader_set_scanout_mode(uint64_t pa, uint32_t w, uint32_t h, uint32_t strid
 enum { DIRECT_IDLE, STARTING, READY, CLOSED };
 static uint32_t state;
 static bool stop_tick;
-static bool gpu_touch_pending;
+static bool gpu_evaluation_pending;
 
-/* Input only signals the worker. GPU MMIO and HFI stay under gGPULock. */
-void direct_gpu_touch(void)
+/* Input and display power callbacks only signal the worker. */
+static void direct_gpu_request_evaluation(void)
 {
     if (os_atomic_load(&state, acquire) == READY && !os_atomic_load(&stop_tick, acquire)) {
-        os_atomic_store(&gpu_touch_pending, true, release);
-        thread_wakeup((event_t)&gpu_touch_pending);
+        os_atomic_store(&gpu_evaluation_pending, true, release);
+        thread_wakeup((event_t)&gpu_evaluation_pending);
     }
+}
+
+void direct_gpu_touch(void)
+{
+    direct_gpu_request_evaluation();
+}
+
+void direct_gpu_display_wake(uint64_t at)
+{
+    adreno8_speed_display_wake(at);
+    if (at != 0) direct_gpu_request_evaluation();
 }
 
 /* Keep GPU idle ticks independent of CPU boosts and SCMI round trips. */
@@ -131,16 +142,16 @@ static void direct_gpu_tick(__unused void *arg, __unused wait_result_t result)
     PE_parse_boot_argn("touch_lat", &profile, sizeof(profile));
     clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
     while (!os_atomic_load(&stop_tick, acquire) && annibale_gpu_accepting()) {
-        assert_wait_deadline((event_t)&gpu_touch_pending, THREAD_UNINT, deadline);
-        if (os_atomic_load(&gpu_touch_pending, acquire) || os_atomic_load(&stop_tick, acquire)) {
-            thread_wakeup((event_t)&gpu_touch_pending);
+        assert_wait_deadline((event_t)&gpu_evaluation_pending, THREAD_UNINT, deadline);
+        if (os_atomic_load(&gpu_evaluation_pending, acquire) || os_atomic_load(&stop_tick, acquire)) {
+            thread_wakeup((event_t)&gpu_evaluation_pending);
         }
         thread_block(THREAD_CONTINUE_NULL);
         if (os_atomic_load(&stop_tick, acquire)) break;
-        bool touched = os_atomic_xchg(&gpu_touch_pending, false, acquire);
-        if (!touched && mach_absolute_time() < deadline) continue;
+        bool requested = os_atomic_xchg(&gpu_evaluation_pending, false, acquire);
+        if (!requested && mach_absolute_time() < deadline) continue;
         AnnibaleGPUIdleSpeed();
-        /* Early touches must neither postpone the watchdog nor advance the sample count. */
+        /* Early evaluations do not change the watchdog or periodic sample schedule. */
         if (mach_absolute_time() < deadline) continue;
         clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
         annibale_freeze_check(annibale_touch_last());
@@ -194,7 +205,7 @@ void hakios_ace6_gpu_inputs_init(void)
 void direct_gpu_stop(void)
 {
     os_atomic_store(&stop_tick, true, release);
-    thread_wakeup((event_t)&gpu_touch_pending);
+    thread_wakeup((event_t)&gpu_evaluation_pending);
 }
 void hakios_adreno_stop(void) { direct_gpu_stop(); }
 uint32_t hakios_adreno_core_mhz(void)
