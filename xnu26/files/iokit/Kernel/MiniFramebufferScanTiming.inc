@@ -3,7 +3,7 @@
  * register and clock contract verified on PLQ110. */
 #include "MiniFramebufferScanTiming.h"
 
-static TUNABLE(uint32_t, gScanCalibrate, "fb_scan", 0);
+static TUNABLE(uint32_t, gScanCalibrate, "fb_scan", 1);
 static constexpr uint32_t kScanTimestampCtrl = 0x210;
 static constexpr uint32_t kScanTimestampLow = 0x214;
 static constexpr uint32_t kScanTimestampHigh = 0x218;

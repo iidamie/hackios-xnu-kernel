@@ -19,6 +19,7 @@
 #include <sys/board/audio.h>
 
 extern void ace6_adsp_speaker_init(void);
+extern void ace6_haptics_init(void);
 #include <sys/board/input.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
@@ -176,6 +177,7 @@ hakios_drivers_init(void)
 		annibale_iris_init();  /* SM8750 Iris VPU: hardware starts only when a codec session opens */
 	}
 	ace6_adsp_speaker_init();
+	ace6_haptics_init();
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}

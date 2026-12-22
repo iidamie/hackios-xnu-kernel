@@ -1005,8 +1005,7 @@ def analyze(folder):
             if row[name] is not None:
                 totals[name] += row[name]
     swaps, shown, subs, latch = K90['parse'](text)
-    details = {}
-    admissions = K90['summary'].swap_admissions(text, details)
+    admissions = K90['summary'].swap_admissions(text)
     source_timing, row_timing = K90_HITCH['source_spans'](text, shown)
     # K90 emits Q at submission for nonzero fences. Reads also reference BOs.
     submissions = []
@@ -1041,11 +1040,8 @@ def analyze(folder):
         before, source, after, layers = source_timing.get(n, (None, None, None, None))
         dirty, draw, other, mode, band = row_timing.get(n, (None,) * 5)
         queued, waited, depth = admissions.get(n, (None, None, None))
-        timing = dict.fromkeys(('queue_lock_start_us', 'queue_locked_us', 'queue_occupied', 'queue_replacements',
-                                'consumed_us', 'surface_check_us', 'ctl_programmed_us'))
-        timing.update(details.get(n, {}))
         rows.append(dict(swap=n, submit_us=swaps.get(n), ready_us=ready, copy_begin_us=start,
-                         queued_us=queued, queue_wait_us=waited, queue_depth=depth, **timing,
+                         queued_us=queued, queue_wait_us=waited, queue_depth=depth,
                          copy_end_us=done, copy_cost_us=done-start, copy_interval_us=dt,
                          before_source_us=before, source_us=source, after_source_us=after, source_layers=layers,
                          source_mode=mode, dirty_us=dirty, draw_us=draw, other_source_us=other, band_rows=band,

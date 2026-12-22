@@ -77,6 +77,8 @@ extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
 extern void hakios_ace6_buttons_stop(void);
 extern bool hakios_ace6_gpu_probe_prepare_return(void);
+extern void ace6_haptics_stop_for_return(void);
+extern bool ace6_haptics_prepare_return(void);
 extern void hakios_ace6_usb_stop(void);
 extern bool hakios_ace6_usb_quiesce(void);
 extern void hakios_ace6_s3910_stop(void);
@@ -635,6 +637,7 @@ loader_return(void)
 	if (!hakios_ace6_gpu_probe_prepare_return()) {
 		loader_reset_unquiesced();
 	}
+	if (!ace6_haptics_prepare_return()) loader_reset_unquiesced();
 	if (!ace6_ufs_finish()) loader_reset_unquiesced();
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
@@ -737,7 +740,8 @@ loader_checkpoint(uint64_t n)
 	loader_live.crumb = n;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (loader_stub_slot[2] == n) {
-		if (!hakios_ace6_gpu_probe_prepare_return() || !ace6_ufs_finish() || !direct_gpu_quiesce()) {
+		if (!hakios_ace6_gpu_probe_prepare_return() || !ace6_haptics_prepare_return() ||
+		    !ace6_ufs_finish() || !direct_gpu_quiesce()) {
 			loader_reset_unquiesced();
 		}
 		loader_jump(2, n);
@@ -860,6 +864,7 @@ loader_return_orderly(enum loader_exit_reason reason)
 		extern boolean_t tasks_suspend_state;
 		if (!tasks_suspend_state) tasks_system_suspend(TRUE);
 		MiniIOMobileFramebufferPrepareReturn();
+		ace6_haptics_stop_for_return();
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_ace6_buttons_stop();
 		direct_cpu_stop();

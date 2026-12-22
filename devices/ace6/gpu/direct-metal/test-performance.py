@@ -382,36 +382,13 @@ class PerformanceTests(unittest.TestCase):
                'tl: v 3 ready 800 shown 800 done 900 queued 510 wait 190 depth 2\n')
         split = P['K90']
         admissions = split['summary'].swap_admissions(log)
-        self.assertEqual(admissions[2], (210, None, 2))
+        self.assertEqual(admissions[2], (210, 0, 2))
         row, = split['frames'](*split['parse'](log), 8333, admissions)
         self.assertEqual(row['P'], 90)
         self.assertEqual(row['blocked'], 190)
         self.assertNotIn(3, split['summary'].swap_admissions(log.replace('wait 190', 'wait 310')))
         cut = log.replace('tl: v 1', '\n--- snapshot discontinuity ---\ntl: v 1')
         self.assertEqual(split['summary'].swap_admissions(cut), {})
-
-    def test_presenter_queue_measurement(self):
-        frame = ('tl: s 7 34 516 backboardd at 100\n'
-                 'tl: v 7 ready 400 shown 420 done 500 queued 120 capacity 2\n')
-        sample = 'tl: pq 7 103 113 120 2 3 280 300 480 end\n'
-        parse = P['K90']['summary'].swap_admissions
-        for bad in (sample[:-4], sample.replace('120', '121'), sample.replace('280', '410'),
-                    sample.replace('2 3', '1 3'), sample.replace('480', '510'),
-                    sample + sample.replace('280', '290'), '\n--- snapshot discontinuity ---\n' + sample):
-            details = {}
-            self.assertEqual(parse(frame + bad, details)[7], (120, None, 2))
-            self.assertFalse(details)
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / 'host.txt').write_text('')
-            (folder / 'runtime-log-001.txt').write_text(frame + sample * 2 + 'tl: l 7 at 600 frame 2 source ctl_flush\n')
-            queue = P['analyze'](folder)['dpu']['presenter_queue']
-            self.assertEqual(queue['occupied']['2'], 1)
-            self.assertEqual(queue['replacements'], 3)
-            self.assertEqual(queue['lock']['max_ms'], .01)
-            self.assertEqual(queue['residence']['max_ms'], .16)
-            self.assertEqual(queue['surface_checks']['max_ms'], .1)
-            self.assertEqual(queue['ctl_to_observation']['max_ms'], .12)
 
     def test_framebuffer_queue_summary_reads_new_and_legacy_counters(self):
         summary = P['K90']['summary']

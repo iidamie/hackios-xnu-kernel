@@ -35,6 +35,7 @@
     "iokit/Kernel/MiniIOMobileFramebuffer.cpp",
     "iokit/Kernel/MiniM2Scaler.cpp",
     "iokit/Kernel/MiniAppleARMBacklight.cpp",
+    "common/drivers/iokit/BoardHaptics.cpp",
     "DirectPlatform.c",
     "loader_return.c",
     "ace6_usb.c",
@@ -44,6 +45,7 @@
     "osfmk/vm/vm_shared_region.c",
     "osfmk/vm/vm_dyld_pager.c",
     "bsd/dev/board/ace6_buttons.c",
+    "bsd/dev/board/ace6_haptics.c",
     "bsd/dev/board/ace6_s3910.c",
     "iokit/Kernel/GenericARMPE.cpp",
     "osfmk/console/video_console.c",
@@ -88,12 +90,14 @@
     "osfmk/ipc/mach_msg.c"
   ],
   "xnu_recipes": {
+    "common/drivers/iokit/BoardHaptics.cpp": "iokit/Kernel/BoardHaptics.cpp",
     "bsd/kern/kern_minimac.c": "bsd/kern/kern_minimac.c",
     "libkern/amfi/miniamfi_entitlements.cpp": "libkern/amfi/miniamfi_entitlements.cpp",
     "osfmk/arm64/locore.s": "osfmk/arm64/locore.s",
     "osfmk/vm/vm_shared_region.c": "osfmk/vm/vm_shared_region.c",
     "osfmk/vm/vm_dyld_pager.c": "osfmk/vm/vm_dyld_pager.c",
     "bsd/dev/board/ace6_buttons.c": "bsd/dev/board/ace6_buttons.c",
+    "bsd/dev/board/ace6_haptics.c": "bsd/dev/board/haptic.c",
     "bsd/dev/board/ace6_s3910.c": "bsd/dev/board/ace6_s3910.c",
     "iokit/Kernel/GenericARMPE.cpp": "iokit/Kernel/GenericARMPE.cpp",
     "osfmk/console/video_console.c": "osfmk/console/video_console.c",
@@ -125,6 +129,7 @@
   },
   "replaced": [
     "BoardGPU.cpo",
+    "BoardHaptics.cpo",
     "GenericARMPE.cpo",
     "IOBufferMemoryDescriptor.cpo",
     "IONVRAM.cpo",

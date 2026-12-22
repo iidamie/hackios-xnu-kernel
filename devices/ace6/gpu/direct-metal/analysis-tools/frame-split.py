@@ -4,12 +4,12 @@
 Needs touch_lat=1. Per swap, from the panel driver's lines (tl: s, tl: v, tl: l:
 MiniIOMobileFramebuffer.cpp) and backboardd's GPU submissions (tl: Q) between the swap before and this one:
 
-  P        backboardd: previous enqueue to next present entry (estimated for older logs)
+  P        backboardd: SwapEnd of the frame before returned -> SwapEnd of this frame entered
   G        GPU: ready minus the later of the frame's first submission and the frame before being ready
   bw       ready -> the CPU copy beginning (the legacy `shown` field)
   C        copy beginning -> pixels in the panel's memory (done)
   panel_obs  done -> the observation of its hardware latch, an upper bound when tl: l is present
-  blocked  positive legacy queue-full samples only. Older nonblocking logs had a zero placeholder.
+  blocked  actual queue-full time, estimated from the previous copy for legacy fb_queue=1 logs
 
 tl: l is emitted only after CTL_FLUSH reads clear. Its `at` field is the device-clock microsecond
 observation, which can be later than the latch itself. Its `frame` field is INTF_FRAME_COUNT. A valid
@@ -92,7 +92,7 @@ def frames(swaps, shown, subs, latches, beat, admissions=None):
         returned = admissions[n - 1][0] if n - 1 in admissions else max(swaps[n - 1], shown[n - 2][2])
         if returned > swaps[n]:
             continue
-        blocked = admissions[n][1] if n in admissions else None
+        blocked = admissions[n][1] if n in admissions else max(0, done1 - swaps[n])
         k0, k1 = bisect.bisect_right(times, returned), bisect.bisect_right(times, swaps[n])
         first = times[k0] if k1 > k0 else swaps[n]
         rows.append(dict(t=t, I=interval, observed=observed, P=swaps[n] - returned, G=ready - max(first, ready1),
@@ -110,9 +110,7 @@ def table(name, group, total):
         return
     print(f"-- {name}: {len(group)} ({100 * len(group) / total:.0f}%)")
     for k in ('I', 'P', 'G', 'bw', 'C', 'blocked'):
-        xs = [r[k] for r in group if r[k] is not None]
-        if not xs:
-            continue
+        xs = [r[k] for r in group]
         print(f"   {k:8s} p10 {q(xs, .1) / 1e3:6.2f}  p50 {q(xs, .5) / 1e3:6.2f}  p90 {q(xs, .9) / 1e3:6.2f} ms")
     panel = [r['panel_obs'] for r in group if r['has_latch']]
     if panel:

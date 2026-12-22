@@ -24,7 +24,7 @@ import gzip
 from contextlib import contextmanager
 import json
 import os
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 import re
 import subprocess
@@ -59,52 +59,16 @@ FRAME = re.compile(r'tl: v \d+ ready (\d+) shown')
 FRAME_LINE = re.compile(r'^tl: v \d+ ready .*$', re.M)
 
 
-def swap_admissions(text, details=None):
-    """Match a submission to its own queue snapshot within a continuous capture."""
-    pattern = (r'tl: v (\d+) ready (\d+) shown (\d+) done (\d+) queued (\d+) '
-               r'(?:wait (\d+) depth|capacity) ([12])\b')
-    records = defaultdict(set)
-    samples = defaultdict(set)
-    stamps = defaultdict(set)
-    for segment in text.split('\n--- snapshot discontinuity ---\n'):
-        submits = defaultdict(set)
-        for n, t in re.findall(r'tl: s (\d+) \d+ \d+ \S+ at (\d+)', segment):
-            submits[int(n)].add(int(t))
-            stamps[int(n)].add(int(t))
-        queue = defaultdict(set)
-        if details is not None:
-            for fields in re.findall(r'tl: pq (\d+) ' + r'(\d+) ' * 8 + r'end\b', segment):
-                n, *entry = map(int, fields)
-                queue[n].add(tuple(entry))
-        for fields in re.findall(pattern, segment):
-            swap, ready, shown, done, queued, wait, capacity = (int(v or 0) for v in fields)
-            if len(submits[swap]) != 1:
-                continue
-            submit, = submits[swap]
-            if submit + wait <= queued <= ready <= shown <= done:
-                # Nonblocking firmware recorded a literal zero in the old wait field.
-                records[swap].add((queued, wait or None, capacity, ready, shown, done))
-                if not fields[5]:
-                    samples[swap].update(queue[swap])
+def swap_admissions(text):
+    """Read actual enqueue and queue-full time, preserving legacy single-slot logs."""
+    pattern = (r'tl: v (\d+) ready (\d+) shown \d+ done \d+ queued (\d+) wait (\d+) depth ([12])\b')
     admissions = {}
-    for swap, matches in records.items():
-        if len(matches) != 1 or len(stamps[swap]) != 1:
-            continue
-        queued, wait, capacity, ready, shown, done = next(iter(matches))
-        admissions[swap] = queued, wait, capacity
-        if details is None or len(samples[swap]) != 1:
-            continue
-        submit, = stamps[swap]
-        start, locked, at, occupied, replaced, consumed, check, ctl = next(iter(samples[swap]))
-        if not (submit <= start <= locked <= at == queued <= consumed <= check <= ready):
-            continue
-        if occupied > capacity or (replaced and occupied < capacity) or (ctl and not shown <= ctl <= done):
-            continue
-        if capacity == 2 and occupied == 2 and not replaced:
-            continue
-        details[swap] = dict(queue_lock_start_us=start, queue_locked_us=locked, queue_occupied=occupied,
-                             queue_replacements=replaced, consumed_us=consumed, surface_check_us=check,
-                             ctl_programmed_us=ctl or None)
+    for segment in text.split('\n--- snapshot discontinuity ---\n'):
+        submits = {int(n): int(t) for n, t in re.findall(r'tl: s (\d+) \d+ \d+ \S+ at (\d+)', segment)}
+        for fields in re.findall(pattern, segment):
+            swap, ready, queued, wait, depth = map(int, fields)
+            if swap in submits and submits[swap] + wait <= queued <= ready:
+                admissions[swap] = queued, wait, depth
     return admissions
 
 

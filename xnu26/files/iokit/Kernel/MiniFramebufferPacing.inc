@@ -13,8 +13,8 @@
  * The three intervals are in 2^-32 s (32.32 fixed point), and only displayRefreshStepMachTime is in
  * mach_absolute_time ticks: given ticks, CoreAnimation on 16.5 took a 120 Hz panel for a 26844 Hz one
  * (oosexgang/hakios-xnu-kernel 0dedaec). Minimum and maximum are the same interval: the panel does not
- * vary its rate. With fb_scan=1 and matching 120 Hz settings, use the measured period
- * for these properties, VSync and optional presenter pacing.
+ * vary its rate. Use the measured display period for matching 120 Hz modes when
+ * scan calibration succeeds. fb_scan=0 selects nominal timing.
  */
 static TUNABLE(uint32_t, gCARefreshHz, "fb_ca_hz", 0);
 
@@ -43,9 +43,7 @@ publish_refresh(IOService * fb)
 	setNumber(refresh, "displayRefreshStepMachTime", ticks);
 	fb->setProperty("IOMFBDisplayRefresh", refresh);
 	refresh->release();
-	if (gScanCalibrate && told == kPanelNominalHz) {
-		annibale_tl("fb scan: measured_period_ns=%llu published_ticks=%llu\n", measured, ticks);
-	}
+	if (measured) annibale_tl("fb scan: measured_period_ns=%llu published_ticks=%llu\n", measured, ticks);
 	IOLog("MiniIOMobileFramebuffer: IOMFBDisplayRefresh: %u Hz (frames paced at %u: fb_hz), an interval of %llu "
 	    "(2^-32 s), %llu ticks\n", told, refreshHz(), interval, ticks);
 }
@@ -182,7 +180,6 @@ IOMobileFramebuffer::presenter(void)
 				IOLockLock(fSwapLock);
 			}
 		}
-		if (gTouchLat) fSwapTiming[fSwapFirst].consumed = mach_absolute_time();
 		drop_surfaces(surfaces);                /* the frame before, settled or not, is done with */
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
