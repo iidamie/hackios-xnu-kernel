@@ -9,11 +9,12 @@
  * whoever boots the image made from their own IPSW (mkidentity.py --blob, tools/image.py --identity). When the
  * payload has one it wins over what the loader was built with.
  *
- *   u32 magic "IDNT", u32 version 1, u32 size (of the whole blob)
+ *   u32 magic "IDNT", u32 version (1 or 2), u32 size (of the whole blob)
  *   char platform[32]                 the SoC's name (/arm-io compatible), NUL-terminated
  *   u32 width, height, scale          the screen (/product)
  *   u32 count[4]                      properties of the root, /product, /product/haptics, /product/camera
  *   then the properties, section after section: char name[32] (NUL-terminated), u32 length, the value padded to 4
+ *   v2 only: u32 /product/audio/acoustic-id
  */
 #define IDENTITY_BLOB_MAGIC     0x544e4449u     /* "IDNT" */
 #define IDENTITY_SECTIONS       4
@@ -28,7 +29,7 @@ struct identity_set {
 
 struct identity_view {
 	const char *platform;
-	uint32_t width, height, scale;
+	uint32_t width, height, scale, acoustic_id;
 	struct identity_set root, product, haptics, camera;
 	int given;                      /* from the payload, not built in */
 };
@@ -62,6 +63,9 @@ identity_built_in(struct identity_view *v)
 	v->width = IDENTITY_SCREEN_WIDTH;
 	v->height = IDENTITY_SCREEN_HEIGHT;
 	v->scale = IDENTITY_SCREEN_SCALE;
+#ifdef IDENTITY_ACOUSTIC_ID
+	v->acoustic_id = IDENTITY_ACOUSTIC_ID;
+#endif
 	v->root = (struct identity_set){ identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data };
 	v->product = (struct identity_set){ identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data };
 	v->haptics = (struct identity_set){ identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data };
@@ -80,8 +84,12 @@ identity_from_blob(const uint8_t *blob, uint32_t size, struct identity_view *v)
 	uint32_t at = 12 + 32 + 12 + 4 * IDENTITY_SECTIONS, count[IDENTITY_SECTIONS], width, height, scale;
 	struct identity_view read;
 
-	if (blob == 0 || size < at || identity_u32(blob) != IDENTITY_BLOB_MAGIC || identity_u32(blob + 4) != 1 ||
+	if (blob == 0 || size < at || identity_u32(blob) != IDENTITY_BLOB_MAGIC ||
 	    identity_u32(blob + 8) != size || !identity_terminated(blob + 12, 32)) {
+		return 0;
+	}
+	uint32_t version = identity_u32(blob + 4);
+	if (version != 1 && version != 2) {
 		return 0;
 	}
 	width = identity_u32(blob + 44);
@@ -122,7 +130,11 @@ identity_from_blob(const uint8_t *blob, uint32_t size, struct identity_view *v)
 		}
 		*sets[s] = (struct identity_set){ identity_given_props[s], count[s], blob };
 	}
-	if (at != size) {
+	if (version == 2) {
+		if (size - at != sizeof(uint32_t) || (read.acoustic_id = identity_u32(blob + at)) == 0) {
+			return 0;
+		}
+	} else if (at != size) {
 		return 0;               /* (what follows the last property is no part of it) */
 	}
 	read.platform = (const char *)(blob + 12);
@@ -132,6 +144,18 @@ identity_from_blob(const uint8_t *blob, uint32_t size, struct identity_view *v)
 	read.given = 1;
 	*v = read;
 	return 1;
+}
+
+/* VirtualAudio uses the model's acoustic ID to select its actuator graph and tuning. */
+static void
+identity_audio_node(struct dt_writer *w, const struct identity_view *v)
+{
+	if (v->acoustic_id != 0) {
+		dt_begin(w, "audio");
+		dt_prop_u32(w, "acoustic-id", v->acoustic_id);
+		dt_end(w);
+		print("product/audio: acoustic-id %d\n", (uint64_t)v->acoustic_id);
+	}
 }
 
 /* The identity Darwin is told: the payload's when it has a good one, else the one built in. Says which. */

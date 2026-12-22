@@ -622,6 +622,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_begin(&w, "haptics");
 	dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
 	dt_end(&w);
+	identity_audio_node(&w, &id);
 	/*
 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it
