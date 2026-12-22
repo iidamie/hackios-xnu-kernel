@@ -35,18 +35,21 @@
 #include <sys/proc.h>
 
 #include "MiniDrivers.h"
+#include "MiniAce6PanelBacklight.h"
 
 /*
- * brightness: the panel's own range, from its minimum (qcom,mdss-dsi-bl-min-level) to its factory
- * ceiling (mi,mdss-fac-brightness-max-level; what is above it is taken to be high brightness, inferred).
+ * brightness: the normal range, from the lowest stock slider DBV to oplus,dsi-bl-normal-max-level.
+ * Higher values up to 0xffe are reserved for HBM. Zero is an explicit screen-off request.
  * BrightnessMilliNits: what CoreBrightness assumes of a display without calibration, 5 to 400 nits
- * (inferred). The two are mapped onto each other linearly. Both start at their maximum, as the picture
- * does: not darkened.
+ * (inferred). The two are mapped onto each other linearly. Without a saved brightness both start at the
+ * panel's default (oplus,dsi-brightness-default-level = 0x666).
  */
-#define kBLValueMin             5u
-#define kBLValueMax             0x1a5eu
+#define kBLValueMin             kAce6PanelDbvNormalMin
+#define kBLValueMax             kAce6PanelDbvNormalMax
+#define kBLValueDefault         kAce6PanelDbvDefault
 #define kBLMilliNitsMin         5000u
 #define kBLMilliNitsMax         400000u
+#define kBLMilliNitsDefault     bl_millinits(kBLValueDefault)
 #define kBLLevelFull            1024u
 #define kBLLogMS                100u
 
@@ -467,6 +470,18 @@ bl_def_fire(thread_call_param_t, thread_call_param_t)
 	IOLockUnlock(bl.lock);
 }
 
+static constexpr uint64_t
+bl_millinits(uint64_t value)
+{
+	return kBLMilliNitsMin + (value - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+}
+
+static uint64_t
+bl_dbv(uint64_t millinits)
+{
+	return kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+}
+
 static void
 bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 {
@@ -585,7 +600,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
 		}
 		millinits = millinits < kBLMilliNitsMin ? kBLMilliNitsMin : millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
-		v = kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+		v = bl_dbv(millinits);
 	} else if (value != NULL) {
 		v = value->unsigned64BitValue();
 		tkey = value_key;
@@ -625,7 +640,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			return;
 		}
 		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
-		millinits = kBLMilliNitsMin + (v - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+		millinits = bl_millinits(v);
 	} else {
 		snprintf(bl.line + used, sizeof(bl.line) - used, "; nothing taken");
 		bl_log();
@@ -722,8 +737,7 @@ AppleARMBacklight::setProperties(OSObject * properties)
 			uint64_t n16 = (uint64_t) s16;
 			uint64_t mn = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
 			mn = mn < kBLMilliNitsMin ? kBLMilliNitsMin : mn > kBLMilliNitsMax ? kBLMilliNitsMax : mn;
-			uint64_t seed_v = kBLValueMin + (mn - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) /
-			    (kBLMilliNitsMax - kBLMilliNitsMin);
+			uint64_t seed_v = bl_dbv(mn);
 			annibale_backlight_save((uint32_t) seed_v, (uint32_t) mn);
 			bl.nvram_seeded = true;
 			seeded = true;
@@ -773,7 +787,8 @@ MiniAppleARMBacklightFramebufferProperties(OSObject * properties)
  * The brightness across restarts, as AppleARMBacklight keeps it: NVRAM's backlight-level (the panel's
  * value, "%d") and backlight-nits (16.16 nits, "0x%08x"). They are in IODTNVRAM's dictionary at once and
  * in darwin_nvram after its next sync (AnnibaleNVRAM.cpp). MiniFramebufferDCS.inc also reads it, for
- * the panel at start.
+ * the panel at start. Levels stored with the previous K90 range are remapped from the saved nits.
+ * Preserve an exact Ace 6 DBV when the saved nits came from a raw DBV request rounded down to millinits.
  */
 static bool
 nvram_number(const char * name, uint64_t * out)
@@ -806,17 +821,21 @@ nvram_number(const char * name, uint64_t * out)
 bool
 annibale_backlight_load(uint32_t * panel_v_out, uint32_t * millinits_out)
 {
-	uint64_t v, n16;
+	uint64_t v, n16, millinits;
 
 	if (!nvram_number("backlight-level", &v) || !nvram_number("backlight-nits", &n16) || v == 0 || n16 == 0 ||
 	    v > 0xffffffffULL || n16 > 0xffffffffULL) {
 		return false;
 	}
+	millinits = (n16 * 1000 + 32768) >> 16;
+	if (millinits < kBLMilliNitsMin || millinits > kBLMilliNitsMax) {
+		return false;
+	}
 	if (panel_v_out != NULL) {
-		*panel_v_out = (uint32_t) v;
+		*panel_v_out = (uint32_t) (v >= kBLValueMin && v <= kBLValueMax && bl_millinits(v) == millinits ? v : bl_dbv(millinits));
 	}
 	if (millinits_out != NULL) {
-		*millinits_out = (uint32_t) ((n16 * 1000 + 32768) >> 16);
+		*millinits_out = (uint32_t) millinits;
 	}
 	return true;
 }
@@ -863,7 +882,7 @@ void
 MiniAppleARMBacklightStart(IOService * provider)
 {
 	AppleARMBacklight * backlight = OSTypeAlloc(AppleARMBacklight);
-	uint32_t saved_v = kBLValueMax, saved_mn = kBLMilliNitsMax;
+	uint32_t saved_v = kBLValueDefault, saved_mn = kBLMilliNitsDefault;
 	uint32_t boot_level, boot_mixed;
 
 	bl.lock = IOLockAlloc();
@@ -874,13 +893,7 @@ MiniAppleARMBacklightStart(IOService * provider)
 		IOLog("MiniAppleARMBacklight: cannot create the service\n");
 		return;
 	}
-	bool restored = annibale_backlight_load(&saved_v, &saved_mn) &&
-	    saved_v >= kBLValueMin && saved_v <= kBLValueMax &&
-	    saved_mn >= kBLMilliNitsMin && saved_mn <= kBLMilliNitsMax;
-	if (!restored) {
-		saved_v = kBLValueMax;
-		saved_mn = kBLMilliNitsMax;
-	}
+	bool restored = annibale_backlight_load(&saved_v, &saved_mn);
 	bl.last_v = saved_v;
 	bl.last_millinits = saved_mn;
 	bl.nvram_seeded = restored;

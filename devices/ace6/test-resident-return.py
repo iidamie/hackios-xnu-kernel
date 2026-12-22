@@ -21,6 +21,14 @@ KEYBOARD = runpy.run_path(str(Path(__file__).with_name('seed-keyboard-ios26.py')
 
 
 class ReturnTests(unittest.TestCase):
+    def test_manual_return_is_recognized(self):
+        method = MODULE['runtime_return_method']
+        self.assertEqual(method('--- 5 fingers held on the screen for 1500 ms: back to the loader ---\n'),
+                         'five-finger hold')
+        self.assertEqual(method(MODULE['HOST_RETURN_BANNER']), 'host request')
+        self.assertEqual(method(MODULE['TIMED_RETURN_BANNER']), 'timer fallback')
+        self.assertIsNone(method('ace6-usb: quiesced started=1 quiet=1 pages=0 errors=0'))
+
     def test_direct_frames_require_the_current_capture_switch(self):
         validate = MODULE['validate_resident_arguments']
         manifest = {'graphics_backend': 'direct-metal'}

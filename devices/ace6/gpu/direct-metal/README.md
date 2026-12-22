@@ -16,13 +16,15 @@ bash tools/build-direct-metal.sh out/desktop-expanded-direct-metal
 
 在 UFS Data 候选包上增加 `package.py --ipa-installer` 可启用 Ace 6 TrollStore 子模块。应用、helper 和 launchd 作业随 RAM 辅助卷部署，应用容器由 UFS Data 保存。[Ace 6 IPA 侧载](../../ipa/README.md)
 
+Direct Metal 载荷默认使用 `fb_dcs=4` 控制 AA605 面板亮度，正常范围为 DBV 8–3515。单独启动内核时通过同一参数选择面板写入，`fb_dcs=1` 至 `3` 用于诊断。
+
 ## 移植边界
 
 - 参考 [PLQ110 的内核适配](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/ram/launchd_kernel.py) 和 [用户态打包](https://github.com/SUlTlUS/hackios-oneplus-ace6-plq110/blob/89072c191cee1c3472084d6248ee64d522401175/tools/ace6/mac/local/ios_volumes.py)。复用 [K90](https://github.com/iola1999/hackios-redmi-k90-annibale/tree/6356a5a01bd401c6b66f2792350189247134e3cb) 锁定的 [内核和 Metal](https://github.com/iola1999/hackios-xnu-kernel/tree/80ace494a74bba8ea6f76c5cafd75cf1da564b60) 及 [AIR 和 DRM](https://github.com/iola1999/hackios-xnu-userland/tree/51595b4ae0d0dd581d6006370e5013ff966d9711)。
 - `AnnibaleMetalDevice` 通过 `libannibaleair.dylib` 使用 AIR、NIR、IR3、Gallium freedreno 和 annibale-drm。`AnnibaleGPU` 管理 A830 BO、GPU 映射、上下文、HFI 和 HWSCHED。`gpu=0` 关闭 common 旧入口，`adreno8=23` 选择 K90 服务，`metal=1 metal_native=1` 发布插件。Mesa 的 Vulkan 驱动列表为空。
 - Data-16 接入 K90 的可拼接函数反射。启动时 Metal 从 AIR 的 `air.stitching_info` 填充 Core Image 需要的参数和返回类型。用户态提交固定 Metal 和 AIR 的源码，打包时核对两份反射头文件一致，并检查驱动导入及 AIR 库导出。离线验证覆盖 23G90 的三份 Core Image 可拼接着色器库，其中 1,019 个函数能构造反射，4 项涉及 imageblock 参数，仍需扩展解析。参见 [K90 的 Metal 实现](https://github.com/iola1999/hackios-xnu-kernel/commit/7a5f113838d48cbfb7b39284238eff1dfbd7651c) 和 [AIR 实现](https://github.com/iola1999/hackios-xnu-userland/commit/3b33f37545ece83102a58a774d26643a8dde10ba)。
 - 同机型的进程注册范围为 SpringBoard、backboardd、iconservicesagent 和 MercuryPosterExtension。23G90 构建版本检查保留。库路径使用 `/hakios/lib`，输入和键盘继续使用 common 的 RAM 初始化。`fw/` 下的四个固件按来源摘要核对且不压缩。保留现有 8 核、38 位 VA、8.75 GiB 连续 RAM 窗口、2 GiB 压缩池和 S3910。GPU 与触控共享 common 的 RSC 锁。Direct Metal 构建由一个 CPU 工作线程独占 SCMI 调频通道。
-- 第七轮按 PLQ110 的 `os_ios15_package.py` 使用 1272×2800 和 455 ppi，面板几何取自 GOP。`fb_flip=2` 请求双缓冲，K90 会检查实际流水线和 DT 的 43 MiB splash 范围。`fb_dcs=0` 避免发送未验证的面板命令。120 Hz 是配置目标。
+- 第七轮按 PLQ110 的 `os_ios15_package.py` 使用 1272×2800 和 455 ppi，面板几何取自 GOP。`fb_flip=2` 请求双缓冲，K90 会检查实际流水线和 DT 的 43 MiB splash 范围。当时使用 `fb_dcs=0` 保留固件面板亮度，120 Hz 为配置目标。
 - 基础载荷允许四笔在途提交，联合性能配置允许八笔。GPU 服务就绪后，`DirectPlatform.c` 的工作线程每 50 ms 尝试检查 GPU 状态。触摸间隔达到 300 ms 后，下一次触摸同时唤醒 CPU 和 GPU 调频线程。GPU 的常规变频等待 EOP 和 CX 都空闲时执行，收到 HFI 应答后更新档位。启用 `touch_lat` 时，每 20 个定时周期记录一次请求频率、GPU 温度、交换数与内存计数。
 - A830 每个硬件上下文独立排队。在途提交达到上限后，队首等待最早一笔提交完成，后继按到达顺序接替。排队和等待完成共用 5 秒预算。`test-gpu-submit.py` 覆盖多进程争用、超时交接和关停。
 

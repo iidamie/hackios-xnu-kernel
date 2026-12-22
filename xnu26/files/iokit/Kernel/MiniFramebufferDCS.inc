@@ -1,14 +1,15 @@
 /*
  * The panel's own brightness, DCS 0x51 over DSI0, for the brightness iOS asks for
- * (MiniAppleARMBacklight.cpp turns IOMFBBrightnessLevel into a panel value of 5 to 0x1a5e).
+ * (MiniAppleARMBacklight.cpp maps lit brightness to the panel's normal range, 0x008 to 0xdbb).
  *
  * Boot-arg fb_dcs, DCS_DEFAULT without it:
  *   1  read only: DSI0's registers as the loader left them, and INTF1's frame count over 100 ms
  *   2  1, then two DCS reads, 0x0A (power mode) and 0x52 (brightness); the panel's state is not changed
- *   3  2, then one write 51 03 5A, read back after 100 ms; when the panel already read 0x35a, also
- *      0x200 and 0x35a again, so that the read-back tells a write that took effect from one that did not
+ *   3  2, then one write 51 06 66, read back after 100 ms; when the panel already read 0x666, also
+ *      0x200 and 0x666 again. Restore the firmware's level when the check finishes.
  *   4  2, then every value iOS asks for: at most one write per refresh (120 Hz), the last value always
- *      written; the first DCS_CHECKS times the requests stop for 300 ms the panel is read back
+ *      written, including 0 for screen off. The first DCS_CHECKS times the requests stop for 300 ms
+ *      the panel is read back. Restore the firmware's level before handing back the framebuffer.
  * The first thing that is not as expected (DSI0 laid out otherwise, the controller busy or erroring,
  * no DMA_DONE, INTF1's frames stopped) ends the commands for the rest of the boot: a panel driver chip
  * that hangs comes back only with a restart. A read that gets no answer only ends the reads. Only
@@ -30,19 +31,31 @@
  *   0x048 DMA_CMD_OFFSET   unchecked (downstream dsi_ctrl_reg.h, from memory); read only
  *   0x04c DMA_CMD_LENGTH   bytes of the packet, padding not counted
  *   0x068 ACK_ERR_STATUS   0x06c RDBK_DATA0 (DI, data0, data1, ECC from bit 31 down; data-a-live)
- *   0x07c RDBK_DATATYPE0, 0x1d4 RDBK_DATA_CTRL: unchecked names, printed only (data-a-live prints them)
+ *   0x07c RDBK_DATATYPE0  0x1d4 RDBK_DATA_CTRL (bit 0 clears readback, Qualcomm dsi_ctrl_hw_cmn.c)
  *   0x084 TRIG_CTRL        bits 3:0 DMA trigger, 4 = software; bit 12 BLOCK_DMA_WITHIN_FRAME unchecked
  *                          (mainline msm dsi.xml.h, from memory: mainline counts 6G offsets 4 lower)
  *   0x090 CMD_MODE_DMA_SW_TRIGGER
  *   0x0c0 TIMEOUT_STATUS   bit 0 HS TX, bit 4 LP RX, bit 8 BTA
  *   0x110 INT_CTRL         bit 0 DMA_DONE (write 1 to clear), bit 24 DSI_ERROR; enables 0xa222aa02
  *   0x15c TEST_PATTERN_GEN_CTRL 0x30006 while the FIFO holds a packet; 0x17c the FIFO; 0x1ec its reset
- *   0x390 name unknown: both ports clear bit 1 for a FIFO packet; put back afterwards
+ *   0x390 COMMAND_MODE_DMA_CTRL_1: bit 1 enables multi-DMA burst; clear for one packet, then restore
  * INTF1's INTF_FRAME_COUNT (0xac) is MiniFramebufferFlip.inc's; it went up 25 in 200 ms (bo53).
+ *
+ * Ace 6 (PLQ110, panel AA605 P 7 A0020, DSI0 at the same address) takes the same packet: OnePlusOSS
+ * android_kernel_modules_and_devicetree_oneplus_sm8750 b8d60e4 (sm8750_b_16.0.0_ace_6) sends the
+ * brightness with mipi_dsi_dcs_set_display_brightness in high speed mode (oplus_display_bl.c
+ * oplus_panel_update_backlight; no qcom,bl-dsc-cmd-state), byte-swapped first for
+ * qcom,mdss-dsi-bl-inverted-dbv, with no page select. The compatible PWM branch can request LOW/HIGH_BL
+ * mode-1 command sets, which AA605 does not define. The threshold command bit is clear and the panel's
+ * voltage-before-DBV-zero sets are empty. The normal range also avoids the vendor HBM demura path.
+ * On Android the panel read 0x52 as 04 c4 with panel0-backlight at 1220 and 0x0A as 9c, both in high
+ * speed mode (oplus_display_sysfs_attrs.c dsi_panel_read_panel_reg).
  * Included by MiniFramebufferFlip.inc, after MiniFramebufferDim.inc.
  */
 
-#define DCS_DEFAULT             4u              /* fb_dcs without the boot-arg */
+#include "MiniAce6PanelBacklight.h"
+
+#define DCS_DEFAULT             0u              /* require fb_dcs during Ace 6 bring-up */
 
 static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
 
@@ -94,9 +107,9 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 #define DSI_390_FIFO_CLEAR      0x2u
 #define DSI_INTF_FRAME_COUNT    0xac
 
-#define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
-#define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
-#define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
+#define DCS_NO_DBV              UINT32_MAX      /* zero is a valid DCS screen-off request */
+#define DCS_PANEL_ON            0x9c            /* qcom,mdss-dsi-panel-status-value */
+#define DCS_TEST_LEVEL          kAce6PanelDbvDefault
 #define DCS_TEST_OTHER          0x200u
 #define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
 #define DCS_IDLE_POLLS          200u            /* x 100 us */
@@ -110,17 +123,32 @@ enum { DCS_OFF, DCS_START, DCS_READY, DCS_FAILED };      /* OFF also once the te
 
 static struct {
 	vm_offset_t     dsi;
-	IOLock *        lock;           /* one sender; around everything below but want and sentAt */
+	IOLock *        lock;           /* serializes senders and readback */
 	thread_call_t   call;           /* the start's checks, then the writes */
 	thread_call_t   check;          /* the read-back after a burst */
 	uint64_t        period;
 	int             state;
 	bool            canRead;
-	uint32_t        sent;           /* the last value written, 0 none */
-	uint32_t        want;           /* the last value asked for, 0 none (atomic) */
+	bool            sending;        /* the FIFO and command registers are borrowed until restored */
+	bool            restore;        /* brightness may differ from the firmware's value */
+	uint32_t        firmwareDbv;
+	uint32_t        sent;           /* the last value written */
+	uint32_t        want;           /* the last value asked for */
 	uint64_t        sentAt;         /* (atomic) */
 	uint32_t        writes, checks;
 } dcs;
+
+static int
+dcs_state(void)
+{
+	return __atomic_load_n(&dcs.state, __ATOMIC_ACQUIRE);
+}
+
+static void
+dcs_set_state(int state)
+{
+	__atomic_store_n(&dcs.state, state, __ATOMIC_RELEASE);
+}
 
 struct dcs_regs {
 	uint32_t ctrl, status, fifo, dma, trig, ints, timeout, ack, tpg;
@@ -191,7 +219,7 @@ dcs_frames(void)
  * the engine may still own the packet.
  */
 static const char *
-dcs_send(const uint32_t * words, unsigned n, uint32_t length)
+dcs_send(const uint32_t * words, unsigned n, uint32_t length, bool maySleep = true)
 {
 	uint32_t dma, reg390, saved, enables;
 	unsigned polls;
@@ -212,6 +240,8 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	reg390 = dcs_rd(DSI_REG_390);
 	saved = dcs_rd(DSI_DMA_CMD_LENGTH);
 	enables = dcs_rd(DSI_INT_CTRL) & DSI_INT_ENABLES;
+	__atomic_store_n(&dcs.sending, true, __ATOMIC_RELAXED);
+	__builtin_arm_dsb(0xf);
 	dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
 	dcs_wr(DSI_TPG_CTRL, DSI_TPG_CMD_FIFO);
 	for (unsigned i = 0; i < n; i++) {
@@ -226,10 +256,10 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	dcs_wr(DSI_DMA_SW_TRIGGER, 1);
 	/* up to a frame's transfer (7.3 ms, qcom,mdss-mdp-transfer-time-us) before the gap the packet goes in */
 	for (polls = 0; !(dcs_rd(DSI_INT_CTRL) & DSI_INT_DMA_DONE); polls++) {
-		if (polls >= DCS_DONE_SPINS + DCS_DONE_MS) {
+		if (polls >= (maySleep ? DCS_DONE_SPINS + DCS_DONE_MS : DCS_DONE_MS * 20)) {
 			return "no DMA_DONE in 50 ms";
 		}
-		if (polls < DCS_DONE_SPINS) {
+		if (!maySleep || polls < DCS_DONE_SPINS) {
 			IODelay(50);
 		} else {
 			IOSleep(1);
@@ -243,6 +273,7 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	dcs_wr(DSI_DMA_CTRL, dma);
 	dcs_wr(DSI_REG_390, reg390);
 	dcs_wr(DSI_DMA_CMD_LENGTH, saved);
+	__atomic_store_n(&dcs.sending, false, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -252,7 +283,7 @@ dcs_fail(const char * why)
 	struct dcs_regs r;
 
 	dcs_snap(&r);
-	dcs.state = DCS_FAILED;
+	dcs_set_state(DCS_FAILED);
 	IOLog("MiniIOMobileFramebuffer: dcs: %s: no DCS for the rest of the boot (ctrl %08x status %08x fifo %08x dma %08x "
 	    "trig %08x int %08x timeout %08x ack %08x tpg %08x)\n", why, r.ctrl, r.status, r.fifo, r.dma, r.trig, r.ints,
 	    r.timeout, r.ack, r.tpg);
@@ -264,9 +295,9 @@ dcs_fail(const char * why)
  * reads, anything else wrong ends the commands.
  */
 static int32_t
-dcs_read(uint8_t cmd)
+dcs_read(uint8_t cmd, uint32_t length)
 {
-	static const uint32_t maxret = 0x80370002u;     /* last packet; 0x37; 2, 0 */
+	uint32_t maxret = 0x80370000u | length;         /* last packet, 0x37, 1 or 2 bytes */
 	uint32_t read = 0xa0060000u | cmd;              /* last packet, BTA; 0x06; CMD, 0 */
 	uint32_t old = dcs_rd(DSI_RDBK_DATA0), d0, type;
 	struct dcs_regs b, a;
@@ -276,6 +307,9 @@ dcs_read(uint8_t cmd)
 	dcs_snap(&b);
 	why = dcs_send(&maxret, 1, 4);
 	if (why == NULL) {
+		/* Qualcomm clears the previous response after Set Maximum Return Packet Size. */
+		dcs_wr(DSI_RDBK_DATA_CTRL, 1);
+		dcs_wr(DSI_RDBK_DATA_CTRL, 0);
 		why = dcs_send(&read, 1, 4);
 	}
 	if (why != NULL) {
@@ -285,10 +319,10 @@ dcs_read(uint8_t cmd)
 	IODelay(200);
 	dcs_snap(&a);
 	d0 = dcs_rd(DSI_RDBK_DATA0);
-	type = d0 >> 24;
-	if (type == 0x22) {
+	type = (d0 >> 24) & 0x3f;
+	if (length == 2 && type == 0x22) {
 		value = (int32_t) (d0 >> 8 & 0xffff);
-	} else if (type == 0x21) {
+	} else if (length == 1 && type == 0x21) {
 		value = (int32_t) (d0 >> 16 & 0xff);
 	}
 	IOLog("MiniIOMobileFramebuffer: dcs: read %02x: data0 %08x (was %08x) -> %d; datatype0 %08x rdbk ctrl %08x ack %08x->%08x "
@@ -307,21 +341,21 @@ dcs_read(uint8_t cmd)
 	return value;
 }
 
-/* 51 hi lo (qcom,mdss-dsi-bl-inverted-dbv: high byte first), VALUE clamped to the panel's range. */
+/* 51 hi lo (qcom,mdss-dsi-bl-inverted-dbv: high byte first). The caller selects the allowed range. */
 static bool
-dcs_write(uint32_t value, bool log)
+dcs_write(uint32_t value, bool log, bool maySleep = true)
 {
 	uint32_t words[2];
 	struct dcs_regs b, a;
 	uint64_t began, us;
 	const char * why;
 
-	value = value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > DCS_PANEL_MAX ? DCS_PANEL_MAX : value;
 	words[0] = 0xc0390003u;                         /* last, long packet; 0x39; 3 bytes */
 	words[1] = 0xff000000u | (value & 0xff) << 16 | (value >> 8 & 0xff) << 8 | 0x51u;
 	dcs_snap(&b);
 	began = mach_absolute_time();
-	why = dcs_send(words, 2, 8);
+	dcs.restore |= value != dcs.firmwareDbv;
+	why = dcs_send(words, 2, 8, maySleep);
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
 	us /= NSEC_PER_USEC;
 	dcs_snap(&a);
@@ -338,7 +372,8 @@ dcs_write(uint32_t value, bool log)
 		dcs_fail(why);
 		return false;
 	}
-	bool trace_power = gFBIdleProbe != 0 && (dcs.sent == DCS_PANEL_MIN || value == DCS_PANEL_MIN);
+	dcs.restore = value != dcs.firmwareDbv;
+	bool trace_power = gFBIdleProbe != 0 && (dcs.sent <= kAce6PanelDbvNormalMin || value <= kAce6PanelDbvNormalMin);
 	__atomic_store_n(&dcs.sent, value, __ATOMIC_RELAXED);
 	uint64_t sent_now = mach_absolute_time();
 	__atomic_store_n(&dcs.sentAt, sent_now, __ATOMIC_RELEASE);
@@ -364,14 +399,18 @@ dcs_write_checked(uint32_t value)
 	frames = dcs_frames();
 	IOSleep(100);
 	frames = dcs_frames() - frames;
-	read = dcs.canRead ? dcs_read(0x52) : -1;
+	read = dcs.canRead ? dcs_read(0x52, 2) : -1;
 	IOLog("MiniIOMobileFramebuffer: dcs: after 51 %04x: intf1 frames +%u in 100 ms, panel reads %d (%s)\n", value, frames, read,
 	    read < 0 ? "no read-back" : (uint32_t) read == value ? "the value written" : "NOT the value written");
 	if (frames == 0) {
 		dcs_fail("INTF1's frames stopped");
 		return false;
 	}
-	return dcs.state != DCS_FAILED;
+	if (read != (int32_t) value && dcs_state() != DCS_FAILED) {
+		IOLog("MiniIOMobileFramebuffer: dcs: diagnostic write could not be verified\n");
+		return false;
+	}
+	return dcs_state() != DCS_FAILED;
 }
 
 /* fb_dcs 1 and up, once: the controller as the loader left it; NULL when it is the one these packets are for. */
@@ -416,8 +455,6 @@ static void
 dcs_test(void)
 {
 	const char * why = dcs_look();
-	int32_t level;
-	uint32_t boot;
 
 	if (why != NULL) {
 		dcs_fail(why);
@@ -425,34 +462,43 @@ dcs_test(void)
 	}
 	if (gDcs < 2) {
 		IOLog("MiniIOMobileFramebuffer: dcs: DSI0 as expected; fb_dcs=1 sends nothing\n");
-		dcs.state = DCS_OFF;
+		dcs_set_state(DCS_OFF);
 		return;
 	}
 	dcs.canRead = true;
-	(void) dcs_read(0x0a);
-	level = dcs.state != DCS_FAILED && dcs.canRead ? dcs_read(0x52) : -1;
-	boot = level > 0 ? (uint32_t) level : 0;
-	if (dcs.state == DCS_FAILED) {
+	int32_t power = dcs_read(0x0a, 1);
+	int32_t level = dcs_state() != DCS_FAILED && dcs.canRead ? dcs_read(0x52, 2) : -1;
+	if (dcs_state() == DCS_FAILED) {
 		return;
 	}
-	IOLog("MiniIOMobileFramebuffer: dcs: the panel's brightness at the start %#x\n", boot);
+	IOLog("MiniIOMobileFramebuffer: dcs: power mode %d, firmware DBV %d\n", power, level);
+	if (gDcs == 2) {
+		dcs_set_state(DCS_OFF);
+		return;
+	}
+	if (power != DCS_PANEL_ON || level < 0 || (uint32_t) level > kAce6PanelDbvMax) {
+		dcs_fail("panel power mode or firmware brightness could not be verified");
+		return;
+	}
+	dcs.firmwareDbv = (uint32_t) level;
 	if (gDcs == 3) {
-		if (dcs_write_checked(DCS_TEST_LEVEL) && boot == DCS_TEST_LEVEL && dcs_write_checked(DCS_TEST_OTHER)) {
+		if (dcs_write_checked(DCS_TEST_LEVEL) && dcs.firmwareDbv == DCS_TEST_LEVEL && dcs_write_checked(DCS_TEST_OTHER)) {
 			(void) dcs_write_checked(DCS_TEST_LEVEL);
 		}
-	}
-	if (dcs.state == DCS_FAILED) {
+		if (dcs_state() != DCS_FAILED && (!dcs.restore || dcs_write(dcs.firmwareDbv, true))) {
+			dcs_set_state(DCS_OFF);
+		}
 		return;
 	}
-	dcs.state = gDcs >= 4 ? DCS_READY : DCS_OFF;
-	if (gDcs >= 4) {
-		uint32_t saved_v = DCS_PANEL_MAX;
-		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
-			saved_v = DCS_PANEL_MAX;
-		}
-		dcs_write(saved_v, true);
+	uint32_t target = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
+	if (target == DCS_NO_DBV && !annibale_backlight_load(&target, NULL)) {
+		target = kAce6PanelDbvDefault;
 	}
-	IOLog("MiniIOMobileFramebuffer: dcs: %s\n", gDcs >= 4 ? "brightness goes to the panel" : "tests done, nothing more sent");
+	if (!dcs_write(target, true)) {
+		return;
+	}
+	dcs_set_state(DCS_READY);
+	IOLog("MiniIOMobileFramebuffer: dcs: brightness goes to the panel\n");
 }
 
 static void
@@ -462,13 +508,13 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	uint32_t want;
 
 	IOLockLock(dcs.lock);
-	if (dcs.state == DCS_START) {
+	if (dcs_state() == DCS_START) {
 		dcs_test();
 	}
 	want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
-	if (dcs.state == DCS_READY && want != 0 && want != dcs.sent) {
+	if (dcs_state() == DCS_READY && want != DCS_NO_DBV && want != dcs.sent) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (flip_resume_probe_locked("dcs-write", false)) {
@@ -489,10 +535,10 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 	int32_t read;
 
 	IOLockLock(dcs.lock);
-	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
+	if (dcs_state() == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
 	    flip_resume_probe_locked("dcs-read", true)) {
 		dcs.checks++;
-		read = dcs_read(0x52);
+		read = dcs_read(0x52, 2);
 		IOLog("MiniIOMobileFramebuffer: dcs: check %u of %u: panel reads %d, %#x written last (%s)\n", dcs.checks, DCS_CHECKS,
 		    read, dcs.sent, read < 0 ? "no read-back" : (uint32_t) read == dcs.sent ? "same" : "DIFFERENT");
 	}
@@ -500,7 +546,7 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 }
 
 /*
- * MiniAppleARMBacklight.cpp's bl_take, its lock held: VALUE (the panel's 5 to 0x1a5e) for the panel.
+ * MiniAppleARMBacklight.cpp's bl_take, its lock held: normal brightness or zero for screen off.
  * True when the panel takes the brightness (fb_dcs=4, the start's checks running or passed): then the
  * mixers leave the picture whole.
  */
@@ -509,8 +555,14 @@ MiniIOMobileFramebufferDCS(uint32_t value)
 {
 	uint64_t now, next;
 
-	if (gDcs < 4 || (dcs.state != DCS_START && dcs.state != DCS_READY)) {
+	int state = dcs_state();
+	if (gDcs < 4 || (state != DCS_START && state != DCS_READY)) {
 		return false;
+	}
+	if (value != 0 && value < kAce6PanelDbvNormalMin) {
+		value = kAce6PanelDbvNormalMin;
+	} else if (value > kAce6PanelDbvNormalMax) {
+		value = kAce6PanelDbvNormalMax;
 	}
 	__atomic_store_n(&dcs.want, value, __ATOMIC_RELEASE);
 	now = mach_absolute_time();
@@ -523,7 +575,23 @@ MiniIOMobileFramebufferDCS(uint32_t value)
 uint32_t
 MiniIOMobileFramebufferDCSWanted(void)
 {
-	return __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
+	uint32_t want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
+	return want == DCS_NO_DBV ? 0 : want;
+}
+
+/* The other CPUs have stopped at loader handback. The controller must be idle and polling cannot sleep. */
+static bool
+dcs_restore_firmware(void)
+{
+	if (dcs_state() == DCS_OFF) {
+		return true;
+	}
+	if (__atomic_load_n(&dcs.sending, __ATOMIC_ACQUIRE) ||
+	    (dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0 || dcs_rd(DSI_TPG_CTRL) != 0) {
+		annibale_tl("fb return: DCS command path still in use\n");
+		return false;
+	}
+	return !dcs.restore || (dcs_state() == DCS_READY && dcs_write(dcs.firmwareDbv, false, false));
 }
 
 /* From flip_start, MDSS mapped and its register clocks on. The checks run on a thread call: boot goes on. */
@@ -542,7 +610,8 @@ dcs_start(void)
 		return;
 	}
 	nanoseconds_to_absolutetime((uint64_t) DCS_PERIOD_US * NSEC_PER_USEC, &dcs.period);
-	dcs.state = DCS_START;
+	__atomic_store_n(&dcs.want, DCS_NO_DBV, __ATOMIC_RELAXED);
+	dcs_set_state(DCS_START);
 	IOLog("MiniIOMobileFramebuffer: dcs: fb_dcs=%u\n", gDcs);
 	thread_call_enter(dcs.call);
 }

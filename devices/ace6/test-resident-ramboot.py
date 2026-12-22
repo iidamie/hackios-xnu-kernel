@@ -28,6 +28,7 @@ FRAME_HEADER = struct.Struct('<QQ6I')
 FRAME_LAYER = struct.Struct('<IIQQ')
 HOST_RETURN_BANNER = '--- the host asked for the end of the run: back to the loader ---'
 TIMED_RETURN_BANNER = '--- loader_return_after expired ---'
+TOUCH_RETURN_BANNER = '--- 5 fingers held on the screen for 1500 ms: back to the loader ---'
 DESKTOP_FAILURE = (r'ACE6 DESKTOP (?:OWNER MISS|SUBMIT REJECT|DEVICE LOST)|DeviceLost|'
                    r'ace6-ufs: (?:root setup failed|Data (?:failed|identity rejected))|'
                    r'adreno8: \d+: FAILED|AnnibaleGPU service registration failed|'
@@ -38,6 +39,14 @@ DESKTOP_FAILURE = (r'ACE6 DESKTOP (?:OWNER MISS|SUBMIT REJECT|DEVICE LOST)|Devic
 POST_SWIPE_NS = 10_000_000_000
 POST_SWIPE_IDLE_SECONDS = 15
 GPU_SERVICE_EXIT = 'ACE6 RUNTIME EXIT reason='
+
+
+def runtime_return_method(log):
+    for banner, method in ((HOST_RETURN_BANNER, 'host request'), (TIMED_RETURN_BANNER, 'timer fallback'),
+                           (TOUCH_RETURN_BANNER, 'five-finger hold')):
+        if banner in log:
+            return method
+    return None
 
 
 def runtime_capture_plan(boot_args, return_timeout, active_return_after=None):
@@ -920,17 +929,16 @@ def main():
             raise RuntimeError('no running XNU framebuffer snapshot was recovered')
         if args.runtime_usb:
             log = returned_log.read_text(encoding='utf-8', errors='replace')
-            if (HOST_RETURN_BANNER not in log and TIMED_RETURN_BANNER not in log) or not re.search(
+            method = runtime_return_method(log)
+            if method is None or not re.search(
                 r'ace6-usb: quiesced started=1 [^\r\n]*\bquiet=1 pages=0 errors=0\b', log
             ):
                 raise RuntimeError('XNU log did not confirm orderly USB teardown with zero live DMA pages and errors')
             if args.active_return_desktop and not direct:
                 retired = verify_desktop_retirement(log)
                 host_event(f"Desktop GPU retired {retired['completed']} submissions at fence {retired['fence']}")
-            if args.active_return_after is not None:
-                method = 'host request' if HOST_RETURN_BANNER in log else 'timer fallback'
-                host_event(f'XNU return confirmed via {method}')
-                print(f'XNU return confirmed via {method}', flush=True)
+            host_event(f'XNU return confirmed via {method}')
+            print(f'XNU return confirmed via {method}', flush=True)
     finally:
         boot_error = sys.exception()
         try:

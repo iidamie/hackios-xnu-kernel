@@ -101,9 +101,7 @@ static bool flip_restore_autorefresh() { return true; }
 static bool dim_quiesce() { return true; }
 static bool flip_resume_probe_locked(const char *, bool) { return true; }
 static void dim_poweroff() {}
-static struct { int dsi, state; } dcs;
-static uint32_t dcs_rd(int) { return 0; }
-enum { DCS_OFF, DSI_STATUS, DSI_STATUS_DMA_BUSY, DSI_TPG_CTRL };
+static bool dcs_restore_firmware() { return true; }
 static struct { uintptr_t v_baseaddr; uint32_t v_height, v_rowbytes; } vinfo;
 using IOLock = int;
 static void IOLockLock(IOLock *) {}

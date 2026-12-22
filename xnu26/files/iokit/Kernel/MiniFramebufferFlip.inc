@@ -687,8 +687,8 @@ flip_resume_probe_locked(const char * reason, bool retry_brightness)
 	bool restored = flip_restore_autorefresh();
 	if (restored) {
 		flip.probe_deadline = 0;
-		uint32_t want = MiniIOMobileFramebufferDCSWanted();
-		if (retry_brightness && want != 0 && want != dcs.sent) {
+		uint32_t want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
+		if (retry_brightness && want != DCS_NO_DBV && want != dcs.sent) {
 			thread_call_enter(dcs.call);
 		}
 	}
@@ -748,7 +748,7 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 		return EBUSY;
 	}
 	if (!flip.ready || flip.intf != 1 || flip.needStart || dim.ready || dpuScale.active ||
-	    dcs.state != DCS_READY) {
+	    dcs_state() != DCS_READY) {
 		return ENOTSUP;
 	}
 	uint32_t gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
@@ -764,7 +764,7 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	}
 	bool timed = pause_seconds != 0;
 	if (timed || until_wake) {
-		if (flip.pending || dcs.sent != DCS_PANEL_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_PANEL_MIN ||
+		if (flip.pending || dcs.sent != 0 || MiniIOMobileFramebufferDCSWanted() != 0 ||
 		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0 ||
 		    (dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0) {
 			return EBUSY;
@@ -825,17 +825,15 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 extern "C" bool
 MiniIOMobileFramebufferQuiesce(void)
 {
-	if (dcs.dsi != 0 && dcs.state != DCS_OFF &&
-	    ((dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0 || dcs_rd(DSI_TPG_CTRL) != 0)) {
-		annibale_tl("fb return: DCS command path still in use\n");
-		return false;
-	}
 	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false);
 	if (!flip_restore_autorefresh() || !dim_quiesce()) {
 		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
+		return false;
+	}
+	if (!dcs_restore_firmware()) {
 		return false;
 	}
 	if (!flip.ready) {

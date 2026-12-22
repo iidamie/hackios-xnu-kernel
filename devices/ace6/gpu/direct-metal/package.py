@@ -38,7 +38,7 @@ REGISTER = '/hakios/' + LIBS[2] + ' SpringBoard backboardd iconservicesagent Mer
 GPU_ARGS = ('ace6_usb=1 adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 '
             'adreno8_keep=1 adreno8_return=0 adreno8_speed=14 adreno8_secure_preflight=4 '
             'adreno8_inflight=4 gpu_coherent=1 metal=1 metal_native=1 '
-            'fb_dcs=0 fb_flip=2 fb_rows=0 fb_beat=0 fb_threads=2 fb_hz=120 fb_ca_hz=120 '
+            'fb_dcs=4 fb_flip=2 fb_rows=0 fb_beat=0 fb_threads=2 fb_hz=120 fb_ca_hz=120 '
             'fbwidth=1272 fbheight=2800 fbpitch=455 dl_max=1 sample=0 ace6_direct_capture=1')
 
 
