@@ -659,6 +659,10 @@ flip_present(uint32_t swap)
 	}
 }
 
+/* Published by the presenter and read by VSync clients. Pausing the
+ * interface invalidates its last TE even for a sub-frame pause. */
+static uint64_t panelScanEdge;
+
 static bool
 flip_restore_autorefresh(void)
 {
@@ -830,6 +834,7 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	struct flip_refresh_sample before = (timed || until_wake) ? flip_refresh_sample{} : flip_sample_refresh(base);
 	flip.probe_te = flip_rd(base + FLIP_INTF_TEAR_VSYNC);
 	__atomic_store_n(&flip.probe_auto, refresh, __ATOMIC_RELEASE);
+	__atomic_store_n(&panelScanEdge, 0, __ATOMIC_RELEASE);
 	/* MiCode's SM8750 command encoder disconnects external TE while disabling auto-refresh. */
 	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.probe_te & ~FLIP_EXTERNAL_TE);
 	flip_wr(base + FLIP_INTF_AUTOREFRESH, refresh & ~FLIP_AUTOREFRESH_ENABLE);

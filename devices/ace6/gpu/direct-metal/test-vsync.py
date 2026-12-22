@@ -14,6 +14,8 @@ fixture = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include "MiniFramebufferScanTiming.h"
+static uint64_t panelScanEdge, panelScanPeriod;
 using IOReturn = int;
 using mach_port_t = void *;
 using UInt32 = uint32_t;
@@ -104,11 +106,27 @@ int main() {
         c.callback(4);
         assert(!c.fVSyncRunning && !locked);
     }
-    puts("VSync registration, late callbacks, full ports and shutdown passed");
+    IOMobileFramebufferUserClient c;
+    hz = 120;
+    panelScanPeriod = 8284000;
+    panelScanEdge = clockTicks - 5000000;
+    c.callback(1);
+    c.registerNotificationPort(&c, 5, 0);
+    assert(deadline == panelScanEdge + panelScanPeriod);
+    clockTicks = deadline + 300000;
+    panelScanEdge = deadline + 100000;
+    c.vsync();
+    assert(sent == panelScanEdge - 100000 && deadline == panelScanEdge + panelScanPeriod);
+    panelScanEdge = 0;
+    clockTicks = deadline + 3 * panelScanPeriod;
+    c.vsync();
+    assert(sent == clockTicks && count == 5 && deadline == clockTicks + panelScanPeriod);
+    puts("VSync registration, scan phase, late callbacks, full ports and shutdown passed");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'vsync'
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Werror', '-x', 'c++', '-', '-o', exe],
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Werror',
+                    '-I', Path(__file__).resolve().parents[4] / 'xnu26/files/iokit/Kernel', '-x', 'c++', '-', '-o', exe],
                    input=fixture + methods + checks, text=True, check=True)
     subprocess.run([exe], check=True)

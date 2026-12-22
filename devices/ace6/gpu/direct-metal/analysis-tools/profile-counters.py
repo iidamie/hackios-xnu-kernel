@@ -602,6 +602,16 @@ def dpu_report(text, frames, latches, describe):
     admissions = [row for row in frames if row.get('queue_depth') and row.get('submit_us') is not None
                   and row.get('queued_us') is not None and row['queued_us'] >= row['submit_us']]
     depth = {str(n): sum(row['queue_depth'] == n for row in admissions) for n in (1, 2)}
+    measured = [row for row in admissions if row.get('consumed_us') is not None]
+    queue = dict(samples=len(measured),
+                 occupied={str(i): sum(r['queue_occupied'] == i for r in measured) for i in range(3)},
+                 replacements=sum(r['queue_replacements'] for r in measured),
+                 lock=describe([r['queue_locked_us'] - r['queue_lock_start_us'] for r in measured]),
+                 residence=describe([r['consumed_us'] - r['queued_us'] for r in measured]),
+                 surface_checks=describe([r['ready_us'] - r['surface_check_us'] for r in measured]),
+                 ctl_to_observation=describe([latches[r['swap']][0] - r['ctl_programmed_us'] for r in measured
+                                              if r['ctl_programmed_us'] and r['swap'] in latches
+                                              and latches[r['swap']][0] >= r['ctl_programmed_us']]))
     by_mode = {}
     for row in frames:
         mode = row['source_mode']
@@ -623,7 +633,7 @@ def dpu_report(text, frames, latches, describe):
                 early_video=dict(samples=len(video), copy=describe([v[0] for v in video]),
                                  release=describe([v[1] for v in video]),
                                  release_to_ui=describe([v[2] for v in video])),
-                queue_depth_samples=depth,
+                queue_depth_samples=depth, presenter_queue=queue,
                 submit_to_queued=describe([row['queued_us'] - row['submit_us'] for row in admissions]),
                 after_draw_to_prior_latch=describe(waits), timed_out=len(lost),
                 refresh_failures=len(refresh_failures))

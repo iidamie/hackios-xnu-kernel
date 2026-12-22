@@ -178,7 +178,7 @@ struct IOMobileFramebuffer {
     uint64_t fSwapTime;
     uint8_t fSwap[SWAP_QUEUE][SWAP_SIZE];
     MiniIOSurface *fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS];
-    struct SwapTiming { uint64_t queued, waited; } fSwapTiming[SWAP_QUEUE];
+''' + section(presenter, 'struct SwapTiming {', 'uint8_t         fSwap[') + r'''
     uint8_t fSwapPending[SWAP_SIZE];
     MiniIOSurface *fSwapPendingSurfaces[SWAP_LAYERS];
     struct SwapTiming fSwapPendingTiming;
@@ -279,12 +279,15 @@ static void check_producer() {
         for (unsigned i = 1; i <= limit; ++i) {
             pool[i].sid = i;
             assert(send(i, i == 2 && limit == 2 ? 1 : 0) == kIOReturnSuccess);
-            assert(!queueSleeps && pool[i].shownReading == 1 && !fb.fSwapTiming[i-1].waited);
+            assert(!queueSleeps && pool[i].shownReading == 1);
+            assert(fb.fSwapTiming[i-1].occupied == i-1 && !fb.fSwapTiming[i-1].replacements);
         }
         pool[3].sid = 3;
         assert(send(3, limit == 1 ? 1 : 0) == kIOReturnSuccess && queueSleeps == 0 && fb.fStatLost == 0);
         assert(fb.fSwapsWaiting == limit && pool[3].refs == 2 && pool[3].shownReading == 1);
         assert(fb.fSwapPendingValid == (limit == 1));
+        auto &timing = limit == 1 ? fb.fSwapPendingTiming : fb.fSwapTiming[1];
+        assert(timing.occupied == limit && timing.replacements == (limit == 2));
         auto *newest = limit == 1 ? fb.fSwapPending : fb.fSwap[1];
         uint8_t saved[SWAP_SIZE];
         memcpy(saved, newest, sizeof(saved));
@@ -299,9 +302,12 @@ static void check_producer() {
         }
         if (limit == 1) {
             assert(send(1, 0) == kIOReturnSuccess && fb.fSwapPendingValid && fb.fStatCoalesced == 1);
+            assert(timing.replacements == 1);
             assert(fb.fSwapPendingSurfaces[0] == pool + 1 && fb.fSwapPendingSurfaces[1] == pool + 3);
             finish();
+            assert(fb.fSwapTiming[fb.fSwapFirst].replacements == 1);
             assert(send(3, 0) == kIOReturnSuccess && fb.fSwapPendingValid);
+            assert(timing.replacements == 0);
             finish();
         } else {
             finish();
@@ -1248,7 +1254,7 @@ def main():
                     section(dim, '#define DIM_LMS', 'static struct {'),
                     '#include "MiniFramebufferDpuMix.inc"\n',
                     section(yuv, '/* Crop into', 'static inline uint32_t\nfbSurfaceYCbCrMatrix'),
-                    section(flip, 'static void\nflip_map_third', 'static bool\nflip_restore_autorefresh'),
+                    section(flip, 'static void\nflip_map_third', 'static uint64_t panelScanEdge'),
                     section(rows, 'static inline int64_t\nsample_at', 'static uint32_t\nfb_clock_mhz'),
                     section(rows, '#define DRAW_MIN_PARALLEL_ROWS', 'void\nIOMobileFramebuffer::hashRows'),
                     section(presenter, 'struct RowTiming {', 'class IOMobileFramebuffer :'), shims,

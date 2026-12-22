@@ -291,7 +291,10 @@ public:
 	 * on that surface alone.
 	 */
 	IOLock *        fSwapLock;              /* protects queue contents, indices and timestamps */
-	struct SwapTiming { uint64_t queued, waited; } fSwapTiming[SWAP_QUEUE];
+	struct SwapTiming {
+		uint64_t lockStart, locked, queued, consumed;
+		unsigned occupied, replacements;
+	} fSwapTiming[SWAP_QUEUE];
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
 	unsigned        fSwapFirst, fSwapsWaiting;
@@ -693,7 +696,9 @@ IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayer *layers)
 		direct_schedule_sample(swapWord(swap, SWAP_ID), true, refreshHz());
 #endif
 	}
+	uint64_t lockStart = gTouchLat ? mach_absolute_time() : 0;
 	IOLockLock(fSwapLock);
+	uint64_t locked = gTouchLat ? mach_absolute_time() : 0;
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
 	bool full = fSwapsWaiting >= swapQueue();
@@ -725,7 +730,10 @@ IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayer *layers)
 	memcpy(owners, incomingSurfaces, sizeof(incomingSurfaces));
 	if (gTouchLat) {
 		SwapTiming &timing = mailbox ? fSwapPendingTiming : fSwapTiming[slot];
-		timing = { mach_absolute_time(), 0 };
+		/* The ring includes the presenting head. At depth one a full
+		 * ring can accept a mailbox entry before replacing any swap. */
+		unsigned replacements = releaseReplaced ? timing.replacements + 1 : 0;
+		timing = { lockStart, locked, mach_absolute_time(), 0, fSwapsWaiting, replacements };
 	}
 	if (mailbox) fSwapPendingValid = true;
 	if (!full) {
@@ -769,6 +777,7 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 	uint64_t latched = 0, nanos;
 	uint32_t latch_swap = 0, latch_frame = 0;
 	bool has_latch = flip_latch(&latch_swap, &latched, &latch_frame);
+	if (has_latch) observePanelEdge(latch_frame);
 
 	if (has_latch || !flip.ready) {
 		uint64_t frame_at = has_latch ? latched : frame_when;
@@ -883,6 +892,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		IOLockUnlock(fLock);
 	}
 
+	uint64_t checkStarted = gTouchLat ? mach_absolute_time() : 0;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface *s = surfaces[layer];
 		if (s && !MiniIOSurfaceDrawn(s, SWAP_GPU_MS, true, swap_id)) {
@@ -905,9 +915,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
-		uint64_t period, aim, next;
+		uint64_t period = panelScanPeriod, aim, next;
 
-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		if (!period) nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
 		aim = period * 3 / 8;
 		next = fReady;
 		fReady = began;
@@ -1019,6 +1029,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		prior_latch = flip.taken;
 	}
 	flip_present(swap_id);
+	uint64_t programmed = gTouchLat && flip.pending && flip.pending_swap == swap_id ? mach_absolute_time() : 0;
     auto capture = [&] {
         if (!gDirectCapture || !drew_panel) return;
         const uint64_t nowUs = micros(mach_absolute_time());
@@ -1057,9 +1068,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID));
 	}
 	if (gTouchLat) {
-		annibale_tl("tl: v %u ready %llu shown %llu done %llu queued %llu wait %llu depth %u\n",
-		    swap_id, micros(ready), micros(copy_began), micros(drawn), micros(timing.queued),
-		    micros(timing.waited), swapQueue());
+		annibale_tl("tl: v %u ready %llu shown %llu done %llu queued %llu capacity %u\n",
+		    swap_id, micros(ready), micros(copy_began), micros(drawn), micros(timing.queued), swapQueue());
+		annibale_tl("tl: pq %u %llu %llu %llu %u %u %llu %llu %llu end\n", swap_id,
+		    micros(timing.lockStart), micros(timing.locked), micros(timing.queued), timing.occupied,
+		    timing.replacements, micros(timing.consumed), micros(checkStarted), micros(programmed));
 	}
 	if (layers != fLayersShown) {
 		IOLog("MiniIOMobileFramebuffer: swap #%u: surfaces in layers 0x%x now (0x%x before): %u %u %u %u\n", fSwapsShown, layers,
