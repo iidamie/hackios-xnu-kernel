@@ -738,6 +738,7 @@ def scene_pipeline(text, scenes):
 
 def gpu_vote_report(text):
     pattern = r'tl: gx (\d+) to (\d+) start (\d+) ack (\d+) early ([01]) touch ([01]) age (\d+)\b'
+    hwsched = r'tl: gx (\d+) to (\d+) start (\d+) ack (\d+) hwsched=1 seq=\d+\b'
     events, first_touch = set(), {}
     for segment in text.split('\n--- snapshot discontinuity ---\n'):
         votes = {tuple(map(int, values)) for values in re.findall(pattern, segment)}
@@ -762,6 +763,8 @@ def gpu_vote_report(text):
         if early and touch and new > old:
             early_touch.append(ack - start)
             touch_age.append(age)
+    runtime_votes = {tuple(map(int, fields)) for fields in re.findall(hwsched, text)}
+    votes.extend(ack - start for old, new, start, ack in runtime_votes if ack >= start and new > old)
     return dict(vote_to_ack=describe(votes), early_touch_vote_to_ack=describe(early_touch),
                 last_touch_age_at_vote=describe(touch_age),
                 first_touch_to_upvote=describe(list(first_touch.values())))

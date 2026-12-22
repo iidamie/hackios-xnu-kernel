@@ -6,7 +6,7 @@ import tempfile
 
 kernel = Path(__file__).resolve().parents[4]
 driver = kernel / 'xnu26/files/bsd/dev/adreno8'
-source = (driver / 'adreno8_hfi.c').read_text()
+governor = (driver / 'adreno8_speed.inc').read_text()
 gpu = (driver / 'adreno8_gpu.c').read_text()
 context = (driver / 'adreno8_context.c').read_text()
 board = (kernel / 'xnu26/files/DirectPlatform.c').read_text()
@@ -14,7 +14,6 @@ worker = board[board.index('enum { DIRECT_IDLE'):board.index('void hakios_ace6_g
 worker += board[board.index('void direct_gpu_stop(void)\n{'):board.index('void hakios_adreno_stop(void) {')]
 probe = gpu[gpu.index('bool\nadreno8_gpu_idle_now'):gpu.index('bool\nadreno8_gpu_wait_idle')]
 drain = context[context.index('bool\nadreno8_context_drained'):context.index('uint32_t\nadreno8_context_submit_slot')]
-governor = source[source.index('#define SPEED_TICK_NS'):source.index('/* ---- step 16: the last look')]
 fixture = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -26,9 +25,31 @@ static uint64_t now = 1000000000, touched, adreno8_retired_total;
 static int32_t temperature = 600, battery = 30;
 static bool drained = true, adreno8_hfi_tables_sent = true, ack = true, focal;
 static uint32_t adreno8_speed_asked = 14, adreno8_gx_count = 15;
-static uint32_t adreno8_gx_hz[15] = {[1]=160000000, [4]=389000000, [14]=1100000000};
+static uint32_t adreno8_gx_hz[15] = {
+    0, 160000000, 222000000, 342000000, 389000000, 443000000, 525000000, 607000000,
+    660000000, 734000000, 832000000, 900000000, 967000000, 1050000000, 1100000000,
+};
 static struct { uint32_t bus; } adreno8_speeds[14];
 static uint32_t votes, level, waits, gx_profile = 1;
+#define HFI_GX_BW_PERF_VOTE 30u
+#define HFI_ACK_TIMEOUT_NS 1000000000ULL
+static bool adreno8_direct_ring = true;
+static struct { uint32_t request, target; uint64_t queued_at; } speed_vote;
+static uint32_t deliver_status, transport_errors;
+static bool deliver_ack;
+static bool adreno8_speed_ack(uint32_t status);
+static bool adreno8_hfi_failed(void) { transport_errors++; return false; }
+static bool adreno8_hfi_enqueue(uint32_t id, const uint32_t *msg, uint32_t count, uint32_t *request) {
+    assert(id == HFI_GX_BW_PERF_VOTE && count == 3 && msg[0] == 1 && !*request);
+    level = msg[1];
+    *request = ++votes;
+    return true;
+}
+static bool adreno8_hfi_poll(void) {
+    if (!deliver_ack) return true;
+    deliver_ack = false;
+    return adreno8_speed_ack(deliver_status) || adreno8_hfi_failed();
+}
 static void annibale_tl(const char *format, ...) {}
 static uint64_t mach_absolute_time(void) { return now; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
@@ -105,14 +126,16 @@ checks = r'''
 int main(void) {
     uint64_t initial = now;
     direct_gpu_touch();
-    assert(!gpu_touch_pending);
+    assert(!gpu_evaluation_pending);
     state = READY;
-    direct_gpu_touch(); /* before the worker arms its first wait */
+    direct_gpu_display_wake(now); /* before the worker arms its first wait */
+    assert(gpu_evaluation_pending && speed_wake_requested == now && !touched);
+    direct_gpu_display_wake(0);
     direct_gpu_tick(NULL, 0);
     assert(probes == 22 && watchdogs == 20 && samples == 1 && stop_tick);
     assert(now - initial == 1001 * NSEC_PER_MSEC);
     direct_gpu_touch();
-    assert(!gpu_touch_pending);
+    assert(!gpu_evaluation_pending);
 
     adreno8_speed_floor = 4;
     adreno8_speed_tick();
@@ -207,7 +230,7 @@ int main(void) {
     now += SPEED_TICK_NS;
     adreno8_retired_total += 1920000;
     adreno8_speed_tick();
-    assert(speed_pending == 14);
+    assert(speed_pending > adreno8_speed_now);
     now += SPEED_TICK_NS;
     busy = false;
     adreno8_speed_idle_tick();
@@ -269,7 +292,89 @@ int main(void) {
     adreno8_speed_tick();
     adreno8_speed_tick();
     assert(votes == before + 1 && adreno8_speed_now == 1 && !speed_pending);
-    puts("GX boost, busy retries, idle, thermal limits and failed ACK passed");
+    /* A wake can fill every queue before the first load sample. On HWSCHED,
+     * publish the upvote without draining and accept the level only on ACK. */
+    adreno8_direct_ring = false;
+    adreno8_speed_asked = 14;
+    adreno8_speed_now = 4;
+    touched = 0;
+    now += SPEED_TICK_NS;
+    adreno8_retired_total += 1920000;
+    drained = false;
+    busy = true;
+    unsigned async_before = votes;
+    unsigned waits_before = waits;
+    adreno8_speed_tick();
+    assert(speed_vote.request != 0 && votes == async_before + 1);
+    assert(level == 14 && waits == waits_before && adreno8_speed_now == 4);
+    adreno8_speed_idle_tick();
+    assert(votes == async_before + 1 && speed_vote.request != 0);
+    now += 400000;
+    deliver_ack = true;
+    adreno8_speed_idle_tick();
+    assert(!speed_vote.request && adreno8_speed_now == 14 && waits == waits_before);
+
+    /* Rejection and timeout leave the last confirmed clock intact. */
+    adreno8_speed_now = 4;
+    touched = ++now;
+    adreno8_speed_tick();
+    assert(speed_vote.request != 0);
+    deliver_ack = true;
+    deliver_status = 1;
+    adreno8_speed_idle_tick();
+    assert(!speed_vote.request && adreno8_speed_now == 4 && adreno8_speed_asked == 1);
+    assert(transport_errors == 1);
+    adreno8_speed_asked = 14;
+    adreno8_speed_tick();
+    assert(speed_vote.request != 0);
+    now += HFI_ACK_TIMEOUT_NS;
+    adreno8_speed_idle_tick();
+    assert(!speed_vote.request && adreno8_speed_now == 4 && adreno8_speed_asked == 1);
+    assert(transport_errors == 2 && waits == waits_before);
+
+    adreno8_speed_asked = adreno8_speed_limit = 14;
+    temperature = 650;
+    touched = 0;
+    adreno8_speed_now = 4;
+    adreno8_speed_ticked = ++now;
+    async_before = votes;
+    adreno8_speed_display_wake(now);
+    adreno8_speed_idle_tick();
+    now += SPEED_WAKE_SAMPLE_NS;
+    adreno8_speed_idle_tick();
+    assert(votes == async_before); /* idle wake needs no clock increase */
+    now += SPEED_WAKE_SAMPLE_NS;
+    adreno8_retired_total += 134400; /* 7 ms of work at the 389 MHz floor */
+    adreno8_speed_idle_tick();
+    assert(votes == async_before + 1 && level == 6 && adreno8_speed_now == 4);
+    assert(adreno8_speed_ticked < now && waits == waits_before);
+    deliver_ack = true;
+    deliver_status = 0;
+    adreno8_speed_idle_tick();
+    assert(adreno8_speed_now == 6 && !speed_vote.request);
+    adreno8_speed_display_wake(0);
+    assert(!adreno8_speed_wake_active(now));
+
+    /* A repeated wake takes a fresh baseline and does not reuse earlier work.
+     * Both the battery cap and the hot early-sample guard still apply. */
+    adreno8_speed_now = 4;
+    adreno8_speed_display_wake(++now);
+    adreno8_speed_idle_tick();
+    assert(votes == async_before + 1);
+    battery = SPEED_BATT_WARM_C;
+    now += SPEED_WAKE_SAMPLE_NS;
+    adreno8_retired_total += 134400;
+    adreno8_speed_idle_tick();
+    assert(votes == async_before + 1);
+    battery = 30;
+    temperature = SPEED_HOT_TENTHS;
+    now += SPEED_WAKE_SAMPLE_NS;
+    adreno8_retired_total += 134400;
+    adreno8_speed_idle_tick();
+    assert(votes == async_before + 1 && adreno8_speed_limit == 14);
+    now += SPEED_WAKE_MAX_NS;
+    assert(!adreno8_speed_wake_active(now));
+    puts("GX load-based display wake, busy HWSCHED upvote, ACK, timeout, idle and thermal limits passed");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

@@ -56,6 +56,7 @@ extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
 extern "C" void direct_stats(const char * format, ...) __printflike(1, 2);
 extern "C" int cpu_number(void);
 extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */
+extern "C" void direct_gpu_display_wake(uint64_t at);
 extern "C" uint32_t annibale_frames_shown;        /* (bsd/sys/annibale_input.h) */
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
@@ -332,6 +333,7 @@ public:
 	uint32_t        fLastFrameRefresh;
 	bool            fTraceNextPowerLatch;  /* first observed latch after a power request, under fLock */
 	bool            fPowerOffRequested;    /* under fLock */
+	uint64_t        fGpuWakeStarted;       /* under fLock, until the first resumed latch */
 	thread_call_t   fScreenOffCall;
 	uint64_t        fScreenOffLimit;
 	uint64_t        fScreenOffDeadline;    /* under fLock */
@@ -790,6 +792,10 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 		}
 		fLastFrame = frame_at;
 		fLastFrameRefresh = has_latch ? latch_frame : 0;
+	}
+	if (has_latch && fGpuWakeStarted != 0 && latched >= fGpuWakeStarted) {
+		fGpuWakeStarted = 0;
+		direct_gpu_display_wake(0);
 	}
 	if (gTouchLat && has_latch && gFlip == 4) {
 		static unsigned previousMix;

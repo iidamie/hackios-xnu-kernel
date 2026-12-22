@@ -553,6 +553,14 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(report['early_touch_vote_to_ack']['mean_ms'], .564)
         self.assertEqual(report['last_touch_age_at_vote']['mean_ms'], 6.411)
 
+    def test_hwsched_upvote_ack_has_no_touch_attribution(self):
+        line = 'tl: gx 4 to 14 start 40283004 ack 40283572 hwsched=1 seq=38\n'
+        log = line * 2 + line.replace('40283572', '40283003')
+        report = P['gpu_vote_report'](log)
+        self.assertEqual(report['vote_to_ack']['n'], 1)
+        self.assertEqual(report['vote_to_ack']['mean_ms'], .568)
+        self.assertIsNone(report['early_touch_vote_to_ack'])
+
     def test_touch_bursts_require_prior_history_and_one_vote(self):
         before = 'tl: p 3 2 120 160 at 100\n'
         burst = ('tl: p 1 2 110 120 at 300100\ntl: p 1 3 140 100 at 301100\n'

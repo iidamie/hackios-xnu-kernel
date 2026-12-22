@@ -89,6 +89,7 @@ void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */
 uint64_t annibale_cpufreq_touched(void);        /* mach_absolute_time() of the last touch, 0 for none */
 void direct_gpu_touch(void);                    /* wake the board's GX worker at the start of a touch burst */
+void direct_gpu_display_wake(uint64_t at);      /* request evaluation at wake, or end it with zero */
 void AnnibaleGPUIdleSpeed(void);                /* iokit/Kernel/AnnibaleGPU.cpp: try the GX vote between submissions */
 void annibale_freeze_check(uint64_t touched);    /* bsd/dev/annibale_threads.c: thread dumps when a touched screen gets no frame */
 uint32_t annibale_touch_unread(void);              /* bsd/dev/annibale_input.c: touch samples the input service has not read */
