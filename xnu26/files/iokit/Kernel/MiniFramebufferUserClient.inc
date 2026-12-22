@@ -97,9 +97,10 @@ void
 IOMobileFramebufferUserClient::armVSync(void)
 {
 	if (fClosed || fVSyncRunning || !fCallbacks[kFBNotifyVSync] || !fPorts[kFBNotifyVSync]) return;
-	uint64_t period;
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
-	fVSyncTime = mach_absolute_time() + period;
+	uint64_t period = panelScanPeriod;
+	if (!period) nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+	fVSyncTime = panelNextVSync(mach_absolute_time(), 0, period,
+	    __atomic_load_n(&panelScanEdge, __ATOMIC_ACQUIRE));
 	fVSyncRunning = true;
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 }
@@ -119,12 +120,12 @@ IOMobileFramebufferUserClient::vsync(void)
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
 	} else {
-		/* Coalesce missed ticks into one notification. Keep the timestamp,
-		 * counter and next deadline on the original refresh grid. */
-		uint64_t period;
+		/* Account for missed ticks on the armed grid. Apply any new TE
+		 * observation to the next deadline only. */
+		uint64_t period = panelScanPeriod;
 		fired = mach_absolute_time();
 		due = fVSyncTime;
-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		if (!period) nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
 		missed = fired > due ? (fired - due) / period : 0;
 		if (missed) __atomic_fetch_add(&gFBVSyncMissed, missed, __ATOMIC_RELAXED);
 		uint64_t now = fVSyncTime + missed * period;
@@ -136,7 +137,7 @@ IOMobileFramebufferUserClient::vsync(void)
 		args[3] = now >> 32;
 		args[4] = (uint32_t) fVSyncCount;
 		args[5] = fVSyncCount >> 32;
-		fVSyncTime = now + period;
+		fVSyncTime = panelNextVSync(fired, now, period, __atomic_load_n(&panelScanEdge, __ATOMIC_ACQUIRE));
 		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 		/* Port replacement releases the old send right after dropping fLock.
 		 * Keep it valid through the zero-timeout IOKit send. */

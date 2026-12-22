@@ -1248,7 +1248,7 @@ def main():
                     section(dim, '#define DIM_LMS', 'static struct {'),
                     '#include "MiniFramebufferDpuMix.inc"\n',
                     section(yuv, '/* Crop into', 'static inline uint32_t\nfbSurfaceYCbCrMatrix'),
-                    section(flip, 'static void\nflip_map_third', 'static bool\nflip_restore_autorefresh'),
+                    section(flip, 'static void\nflip_map_third', 'static uint64_t panelScanEdge'),
                     section(rows, 'static inline int64_t\nsample_at', 'static uint32_t\nfb_clock_mhz'),
                     section(rows, '#define DRAW_MIN_PARALLEL_ROWS', 'void\nIOMobileFramebuffer::hashRows'),
                     section(presenter, 'struct RowTiming {', 'class IOMobileFramebuffer :'), shims,

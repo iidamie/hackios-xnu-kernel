@@ -769,6 +769,7 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 	uint64_t latched = 0, nanos;
 	uint32_t latch_swap = 0, latch_frame = 0;
 	bool has_latch = flip_latch(&latch_swap, &latched, &latch_frame);
+	if (has_latch) observePanelEdge(latch_frame);
 
 	if (has_latch || !flip.ready) {
 		uint64_t frame_at = has_latch ? latched : frame_when;
@@ -905,9 +906,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
 	if (gOnTheBeat) {
-		uint64_t period, aim, next;
+		uint64_t period = panelScanPeriod, aim, next;
 
-		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+		if (!period) nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
 		aim = period * 3 / 8;
 		next = fReady;
 		fReady = began;

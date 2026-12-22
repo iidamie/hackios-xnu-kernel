@@ -13,9 +13,12 @@
  * The three intervals are in 2^-32 s (32.32 fixed point), and only displayRefreshStepMachTime is in
  * mach_absolute_time ticks: given ticks, CoreAnimation on 16.5 took a 120 Hz panel for a 26844 Hz one
  * (oosexgang/hakios-xnu-kernel 0dedaec). Minimum and maximum are the same interval: the panel does not
- * vary its rate. The refreshes this driver paces itself by still come at fb_hz.
+ * vary its rate. Use the measured display period for matching 120 Hz modes when
+ * scan calibration succeeds. fb_scan=0 selects nominal timing.
  */
 static TUNABLE(uint32_t, gCARefreshHz, "fb_ca_hz", 0);
+
+#include "MiniFramebufferScanTiming.inc"
 
 static void
 publish_refresh(IOService * fb)
@@ -31,14 +34,16 @@ publish_refresh(IOService * fb)
 	if (refresh == NULL) {
 		return;
 	}
-	interval = (1ULL << 32) / told;                 /* below 2^32 for every allowed rate: setNumber() is 32-bit */
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / told, &ticks);
+	uint64_t measured = probePanelRefreshPeriod(told);
+	interval = measured ? panelRefreshInterval(measured) : (1ULL << 32) / told;
+	nanoseconds_to_absolutetime(measured ? measured : NSEC_PER_SEC / told, &ticks);
 	setNumber(refresh, "displayMinRefreshInterval", interval);
 	setNumber(refresh, "displayMaxRefreshInterval", interval);
 	setNumber(refresh, "displayRefreshStep", interval);
 	setNumber(refresh, "displayRefreshStepMachTime", ticks);
 	fb->setProperty("IOMFBDisplayRefresh", refresh);
 	refresh->release();
+	if (measured) annibale_tl("fb scan: measured_period_ns=%llu published_ticks=%llu\n", measured, ticks);
 	IOLog("MiniIOMobileFramebuffer: IOMFBDisplayRefresh: %u Hz (frames paced at %u: fb_hz), an interval of %llu "
 	    "(2^-32 s), %llu ticks\n", told, refreshHz(), interval, ticks);
 }
