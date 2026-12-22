@@ -16,6 +16,11 @@ def section(start, end):
     return context[begin:context.index(end, begin)]
 
 
+def hfi_section(start, end):
+    begin = hfi.index(start)
+    return hfi[begin:hfi.index(end, begin)]
+
+
 fixture = r'''
 #include <cassert>
 #include <cstdio>
@@ -45,27 +50,48 @@ static bool adreno8_hfi_poll() {
 }
 static bool context_queue_indices(adreno8_context_slot *, uint32_t, uint32_t *, uint32_t *) { return true; }
 static void adreno8_settle() {}
+enum { GMU_ALWAYS_ON_HI, GMU_ALWAYS_ON_LO = 4, GMU_GMU2HOST_INFO = 8,
+       GMU_FW_INIT_RESULT, GMU_GMU2HOST_CLR, GMU_GMU2HOST_MASK, GMU_FW_FAILED = 1 };
+static struct { vm_offset_t base; } adreno8_gmu;
+static uint32_t gmu_info, gmu_init, gmu_mask;
 static uint32_t adreno8_rd(vm_offset_t address) {
+    if (address == GMU_GMU2HOST_INFO) return gmu_info;
+    if (address == GMU_FW_INIT_RESULT) return gmu_init;
     reads++;
     for (unsigned i = 0; i < 2; ++i)
         if (address == context_slots[i].timestamp_view + CONTEXT_EOP) return eop[i];
     assert(false);
     return 0;
 }
-static void adreno8_wr(vm_offset_t, uint32_t) {}
+static void adreno8_wr(vm_offset_t address, uint32_t value) {
+    if (address == GMU_GMU2HOST_CLR) gmu_info &= ~value;
+    if (address == GMU_GMU2HOST_MASK) gmu_mask = value;
+}
 void adreno8_gpu_hang_dump() { assert(false); }
 static void adreno8_sleep_us(unsigned us) {
     sleeps++;
     now += us * 1000;
     eop[0]++;
 }
-static constexpr vm_offset_t GMU_ALWAYS_ON_HI = 0, GMU_ALWAYS_ON_LO = 4;
-static struct { vm_offset_t base; } adreno8_gmu;
 static bool PE_parse_boot_argn(const char *, void *, int) { return false; }
 static void annibale_tl(const char *, ...) {}
 #define __printflike(a, b)
+#define __unused __attribute__((unused))
+#define NSEC_PER_MSEC 1000000ULL
+using kern_return_t = int;
+using event_t = void *;
+static unsigned irq_wakes, masked_irq;
+void gic_v3_spi_mask(uint32_t irq) { masked_irq = irq; }
+static void thread_wakeup(event_t) { irq_wakes++; }
+static unsigned adreno8_step, adreno8_gpu8_secure_mode;
+static bool adreno8_direct_ring;
+static constexpr unsigned SECURE_MODE_TRANSLATION_B = 1;
+static bool adreno8_gpu_faulted() { return false; }
 #define printf annibale_tl
-''' + hfi[hfi.index('static uint64_t retired_ticks;'):hfi.index('/* What the notifications said')] + '\n#undef printf\n' + section(
+''' + hfi_section('#define HFI_IRQ_MESSAGE', 'static vm_offset_t') + hfi_section(
+    'static bool\nadreno8_hfi_health', '/*\n * How long') + hfi_section(
+    '#define ADRENO8_HFI_INTID', 'void\nadreno8_hfi_irq_attach') + hfi_section(
+    'static uint64_t retired_ticks;', '/* What the notifications said') + '\n#undef printf\n' + section(
     'static inline uint32_t\ncontext_encode_fence', 'static bool\ncontext_fail') + section(
     'static uint32_t completion_reads', '/* The GMU may advance') + section(
     'void\nadreno8_context_reset_for_recovery', 'bool\nadreno8_context_rebind_for_recovery') + r'''
@@ -74,7 +100,6 @@ static uint32_t advance(adreno8_context_slot *s) {
 ''' + section('timestamp = s->last + 1;', 's->sequence =') + r'''
     return timestamp;
 }
-#define NSEC_PER_MSEC 1000000ULL
 #define GPU_ASK_AGAIN_US 200
 #define GPU_ASK_LONGEST_US 2000
 #define GPU_STALL_MS 30000
@@ -99,6 +124,26 @@ static bool annibale_gpu_recover() { assert(false); return false; }
 static void annibale_gpu_report(const char *) { assert(false); }
 ''' + wait + r'''
 int main() {
+    gmu_info = HFI_IRQ_MESSAGE | HFI_IRQ_DEBUG;
+    assert(adreno8_hfi_health() && !gmu_info && !hfi_irqs && !irq_wakes);
+    hfi_irq_on = true;
+    gmu_info = HFI_IRQ_MESSAGE | HFI_IRQ_DEBUG;
+    assert(adreno8_hfi_health() && gmu_info == HFI_IRQ_MESSAGE && !hfi_irqs);
+    // Adjacent health/queue polls can run before the interrupt handler.
+    assert(adreno8_hfi_health() && gmu_info == HFI_IRQ_MESSAGE);
+    adreno8_hfi_interrupt(nullptr, ADRENO8_HFI_INTID);
+    assert(!gmu_info && hfi_irqs == 1 && irq_wakes == 1);
+    gmu_init = GMU_FW_FAILED;
+    assert(!adreno8_hfi_health());
+    gmu_init = 0;
+    hfi_irq_in_window = HFI_IRQ_FLOOD;
+    gmu_info = HFI_IRQ_MESSAGE;
+    adreno8_hfi_interrupt(nullptr, ADRENO8_HFI_INTID);
+    assert(!hfi_irq_on && gmu_mask == UINT32_MAX && masked_irq == ADRENO8_HFI_INTID);
+    assert(!gmu_info && hfi_irqs == 2 && irq_wakes == 2);
+    gmu_info = HFI_IRQ_MESSAGE;
+    assert(adreno8_hfi_health() && !gmu_info && irq_wakes == 2);
+
     adreno8_retire_timing timing = {};
     retire_lines = 0;
     retire_trace = 1;
@@ -173,7 +218,7 @@ int main() {
         assert(adreno8_context_done(1));
         assert(adreno8_context_done(preempt ? CONTEXT_FENCE_TS_MASK : UINT32_MAX));
     }
-    puts("A830 retire timing, EOP reads, isolated slots, health, recovery, wrap, pause and relock passed");
+    puts("A830 HFI acknowledgement, retire timing, EOP, isolation, recovery, wrap, pause and relock passed");
 }
 '''
 

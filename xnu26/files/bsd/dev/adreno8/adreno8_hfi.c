@@ -13,6 +13,10 @@ static unsigned adreno8_hfi_seq;
 static bool adreno8_ordinary_attempted, adreno8_ordinary_started;
 bool adreno8_hfi_tables_sent;
 
+#define HFI_IRQ_MESSAGE         (1u << 0)
+#define HFI_IRQ_DEBUG           (1u << 2)
+static bool hfi_irq_on;
+
 static vm_offset_t
 adreno8_queue_header(unsigned queue)
 {
@@ -123,7 +127,14 @@ adreno8_hfi_health(void)
 	uint32_t irq = adreno8_rd(adreno8_gmu.base + GMU_GMU2HOST_INFO);
 	uint32_t init = adreno8_rd(adreno8_gmu.base + GMU_FW_INIT_RESULT);
 
-	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, irq & 5u);
+	/* Leave the message bit pending for the ISR. A submitter can drain the
+	 * queue before the ISR runs, but a sleeping fence waiter still needs
+	 * the wake even if the queue is already empty. */
+	uint32_t clear = irq & HFI_IRQ_DEBUG;
+	if (!__atomic_load_n(&hfi_irq_on, __ATOMIC_ACQUIRE)) {
+		clear |= irq & HFI_IRQ_MESSAGE;
+	}
+	if (clear) adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, clear);
 	if ((irq & (1u << 15)) || (init & GMU_FW_FAILED)) {
 		printf("adreno8: %u: GMU fault during HFI: interrupt %#x init %#x\n", adreno8_step, irq, init);
 		return false;
@@ -252,7 +263,6 @@ adreno8_hfi_worked(uint64_t *microseconds, uint32_t *count, uint32_t by[7])
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 static uint32_t hfi_irqs;                 /* (atomic) */
-static bool hfi_irq_on;
 static uint64_t hfi_irq_window;
 static uint32_t hfi_irq_in_window;
 
@@ -262,7 +272,7 @@ adreno8_hfi_interrupt(void *context __unused, uint32_t intid)
 	uint64_t now = mach_absolute_time(), ns;
 	uint32_t info = adreno8_rd(adreno8_gmu.base + GMU_GMU2HOST_INFO);
 
-	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, info & 5u);
+	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_CLR, info & (HFI_IRQ_MESSAGE | HFI_IRQ_DEBUG));
 	absolutetime_to_nanoseconds(now - hfi_irq_window, &ns);
 	if (ns >= 100 * NSEC_PER_MSEC) {
 		hfi_irq_window = now;
@@ -271,7 +281,7 @@ adreno8_hfi_interrupt(void *context __unused, uint32_t intid)
 	if (++hfi_irq_in_window > HFI_IRQ_FLOOD) {
 		adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~0u);
 		gic_v3_spi_mask(intid);
-		hfi_irq_on = false;
+		__atomic_store_n(&hfi_irq_on, false, __ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&hfi_irqs, 1, __ATOMIC_RELAXED);
 	thread_wakeup((event_t)&hfi_irqs);
@@ -291,8 +301,8 @@ adreno8_hfi_irq_attach(void)
 		printf("adreno8: the GMU's interrupt %u could not be attached; waits look every 200 us\n", ADRENO8_HFI_INTID);
 		return;
 	}
-	hfi_irq_on = true;
-	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~1u);     /* the message queue's bit only */
+	__atomic_store_n(&hfi_irq_on, true, __ATOMIC_RELEASE);
+	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~HFI_IRQ_MESSAGE);
 	printf("adreno8: waits for the GPU sleep until the GMU's message interrupt %u\n", ADRENO8_HFI_INTID);
 }
 
@@ -306,7 +316,7 @@ adreno8_hfi_irq_count(void)
 void
 adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 {
-	if (!hfi_irq_on) {
+	if (!__atomic_load_n(&hfi_irq_on, __ATOMIC_ACQUIRE)) {
 		delay_for_interval(poll_us, NSEC_PER_USEC);
 		return;
 	}
@@ -1088,9 +1098,9 @@ adreno8_hfi_reset_for_recovery(void)
 void
 adreno8_hfi_irq_resume(void)
 {
-	if (!hfi_irq_on || adreno8_gmu.base == 0) {
+	if (!__atomic_load_n(&hfi_irq_on, __ATOMIC_ACQUIRE) || adreno8_gmu.base == 0) {
 		return;
 	}
 	hfi_irq_in_window = 0;
-	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~1u);
+	adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~HFI_IRQ_MESSAGE);
 }
