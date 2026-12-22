@@ -23,7 +23,7 @@
  *               speaker route without a second virtual device of its own (its type 'vhaw', a
  *               mandatory companion of the default one in the iPhone X's routing tables) whose
  *               only port is this input; without it everything stays on the null port.
- *   "Actuator"  one output of one channel: the iPhone's Taptic Engine, on which Darwin plays its
+ *   "Actuator"  the iPhone's Taptic Engine, on which Darwin plays its
  *               haptics as waveforms (through the chain 'd22_actuator_general'); its samples go to
  *               the kernel's motor driver, /dev/hakios-haptic (see actuator_write())
  *   "Codec"     one input of one channel: on an iPhone, the audio codec that the built-in
@@ -238,11 +238,18 @@ static UInt32 mic_selected_count = 1;
 #define CUSTOM_MAX_INPUT_CHANNELS 'MCCs'        /* the codec's custom property: { "MaxInputChannelCount": N } */
 #define CUSTOM_TYPE_PROPERTY_LIST 'plst'        /* kAudioServerPlugInCustomPropertyDataTypeCFPropertyList */
 
+#ifdef HAKIOS_ACE6_ACTUATOR
+#define ACTUATOR_CHANNELS 2
+static void actuator_initialize(void);
+#else
+#define ACTUATOR_CHANNELS 1
+#endif
+
 static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
 	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
-	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
+	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = ACTUATOR_CHANNELS },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
@@ -384,6 +391,9 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	mach_timebase_info_data_t timebase;
 
 	host = the_host;
+#ifdef HAKIOS_ACE6_ACTUATOR
+	actuator_initialize();
+#endif
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
@@ -433,6 +443,18 @@ struct value {
 		AudioStreamRangedDescription ranged;
 	} u;
 };
+
+#ifdef HAKIOS_ACE6_ACTUATOR
+#include "audio_plugin_ace6_actuator.inc"
+
+static void
+actuator_initialize(void)
+{
+	if (actuator_accessories == NULL) {
+		actuator_accessories = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	}
+}
+#endif
 
 static struct value
 property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
@@ -575,6 +597,11 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 			break;
 		}
 	} else if (object == d->object) {
+#ifdef HAKIOS_ACE6_ACTUATOR
+		if (object == OBJECT_ACTUATOR && actuator_property(address, &v)) {
+			return v;
+		}
+#endif
 		switch (selector) {
 		case kAudioObjectPropertyManufacturer:
 			STRING(MANUFACTURER);
@@ -781,6 +808,12 @@ is_property_settable(AudioServerPlugInDriverRef driver, AudioObjectID object, pi
 		return kAudioHardwareUnknownPropertyError;
 	}
 	/* the rate and the formats can be "set", to the ones there are; the volume can be set */
+#ifdef HAKIOS_ACE6_ACTUATOR
+	if (object == OBJECT_ACTUATOR && actuator_settable(address)) {
+		*settable = true;
+		return 0;
+	}
+#endif
 	if (object == OBJECT_SPEAKER_VOLUME) {
 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
@@ -861,6 +894,11 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	if (!settable) {
 		return kAudioHardwareIllegalOperationError;
 	}
+#ifdef HAKIOS_ACE6_ACTUATOR
+	if (object == OBJECT_ACTUATOR && actuator_settable(address)) {
+		return actuator_set(address, size, data);
+	}
+#endif
 	if (object == OBJECT_SPEAKER_VOLUME) {
 		AudioObjectPropertyAddress changed[2] = {
 			{ kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, 0 },
@@ -1151,7 +1189,14 @@ haptic_open(void)
 	if (__atomic_load_n(&haptic, __ATOMIC_ACQUIRE) == -1) {
 		int fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
 
+#ifdef HAKIOS_ACE6_ACTUATOR
+		if (fd >= 0) {
+			__atomic_store_n(&haptic, fd, __ATOMIC_RELEASE);
+		}
+		say("hakios: audio: Actuator route started (%s)\n", fd < 0 ? strerror(errno) : "PCM16 device open");
+#else
 		__atomic_store_n(&haptic, fd >= 0 ? fd : -2, __ATOMIC_RELEASE);
+#endif
 	}
 	haptic_played = 0;
 	haptic_peak = 0;
@@ -1172,6 +1217,33 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	static bool said;
 	int peak = 0, fd = __atomic_load_n(&haptic, __ATOMIC_ACQUIRE);
 
+#ifdef HAKIOS_ACE6_ACTUATOR
+	int peaks[ACTUATOR_CHANNELS] = { 0 };
+	for (UInt32 i = 0; i < frames; i++) {
+		for (unsigned c = 0; c < ACTUATOR_CHANNELS; c++) {
+			int sample = samples[i * ACTUATOR_CHANNELS + c];
+			int magnitude = sample < 0 ? -sample : sample;
+			peaks[c] = magnitude > peaks[c] ? magnitude : peaks[c];
+		}
+	}
+	unsigned channel = peaks[1] > peaks[0] ? 1 : 0;
+	peak = peaks[channel];
+	if (fd >= 0 && !__atomic_load_n(&actuator_muted, __ATOMIC_RELAXED)) {
+		Float32 gain;
+		__atomic_load(&actuator_gain, &gain, __ATOMIC_RELAXED);
+		int16_t mono[256];
+		for (UInt32 done = 0; done < frames;) {
+			UInt32 n = frames - done > 256 ? 256 : frames - done;
+			for (UInt32 i = 0; i < n; i++) {
+				mono[i] = (int16_t)lrintf(samples[(done + i) * ACTUATOR_CHANNELS + channel] * gain);
+			}
+			if (write(fd, mono, (size_t)n * sizeof(mono[0])) != (ssize_t)(n * sizeof(mono[0]))) {
+				break;
+			}
+			done += n;
+		}
+	}
+#else
 	for (UInt32 i = 0; i < frames; i++) {
 		int v = samples[i] < 0 ? -samples[i] : samples[i];
 
@@ -1180,6 +1252,7 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	if (fd >= 0) {
 		(void)write(fd, samples, (size_t)frames * 2);
 	}
+#endif
 	if (peak > 0) {
 		haptic_played++;
 		haptic_peak = peak > haptic_peak ? peak : haptic_peak;

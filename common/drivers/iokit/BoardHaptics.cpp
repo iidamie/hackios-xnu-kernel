@@ -27,38 +27,52 @@ OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService);
 
 extern "C" void HakiosHapticsReady(void);
 extern "C" void HakiosHapticsGone(void);
+extern "C" bool HakiosHapticsReadyOnResources(void);
 
 static AHSFirmwareReadyNotifier * notifier;
 
 /* Once the motor plays for iOS: the service registered under the platform, until the motor is given up on. */
-void
-HakiosHapticsReady(void)
+static bool
+publish_haptics(IOService *provider)
 {
 	AHSFirmwareReadyNotifier * made;
-	IOService * platform;
 
 	if (notifier != NULL) {
-		return;
+		return true;
 	}
 	made = OSTypeAlloc(AHSFirmwareReadyNotifier);
-	if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
+	if (provider == NULL || made == NULL || !made->init()) {
 		OSSafeReleaseNULL(made);
 		IOLog("HakiosHaptics: AHSFirmwareReadyNotifier cannot be made: iOS's haptic server will not start\n");
-		return;
+		return false;
 	}
-	if (!made->attach(platform)) {
+	if (!made->attach(provider)) {
 		made->release();
-		return;
+		return false;
 	}
 	made->setName("AHSFirmwareReadyNotifier");
-	if (!made->start(platform)) {
-		made->detach(platform);
+	if (!made->start(provider)) {
+		made->detach(provider);
 		made->release();
-		return;
+		return false;
 	}
 	made->registerService();
 	notifier = made;
 	IOLog("HakiosHaptics: AHSFirmwareReadyNotifier registered: iOS's haptic server (com.apple.audio.hapticd) may start\n");
+	return true;
+}
+
+void
+HakiosHapticsReady(void)
+{
+	(void)publish_haptics(IOService::getPlatform());
+}
+
+bool
+HakiosHapticsReadyOnResources(void)
+{
+	/* Match the IOResources provider used by the working K90 route. */
+	return publish_haptics(IOService::getResourceService());
 }
 
 /* The motor given up on (a fault of the chip's): the service taken away, so that iOS's haptic server is not told of

@@ -407,6 +407,7 @@ identity_given(void)
 	blob_make("t8030", 828, 1792, 2, counts);
 	CHECK(identity_from_blob(blob, blob_size, &v) == 1, "a blob is read");
 	CHECK(v.given && strcmp(v.platform, "t8030") == 0 && v.width == 828 && v.height == 1792 && v.scale == 2, "its SoC and screen");
+	CHECK(v.acoustic_id == 0, "v1 identity has no acoustic ID");
 	CHECK(v.root.count == 3 && v.product.count == 5 && v.haptics.count == 1 && v.camera.count == 2 && v.root.data == blob, "its sections");
 	CHECK(strcmp(v.product.props[4].name, "section-104") == 0 && v.product.props[4].length == 1 + (4 + 1) % 6 &&
 	    v.product.data[v.product.props[4].offset] == 'a' + 5, "a property's name, length and value: %s", v.product.props[4].name);
@@ -429,7 +430,7 @@ identity_given(void)
 	blob[0] ^= 1;
 	CHECK(identity_from_blob(blob, blob_size, &v) == 0 && memcmp(&v, &before, sizeof(v)) == 0, "another magic");
 	blob_make("t8030", 828, 1792, 2, counts);
-	blob[4] = 2;
+	blob[4] = 3;
 	CHECK(identity_from_blob(blob, blob_size, &v) == 0, "another version");
 	blob_make("t8030", 828, 1792, 2, counts);
 	CHECK(identity_from_blob(blob, blob_size - 4, &v) == 0 && identity_from_blob(blob, blob_size + 4, &v) == 0, "a size other than its own");
@@ -575,6 +576,10 @@ identity_from_mkidentity(void)
 	dt_begin(&w, "camera");
 	dt_prop(&w, "flash", &one, 4);
 	dt_end(&w);
+	dt_begin(&w, "audio");
+	dt_prop_u32(&w, "acoustic-id", 8021);
+	dt_prop_u32(&w, "other-audio-property", 1);
+	dt_end(&w);
 	dt_end(&w);
 	dt_end(&w);
 
@@ -588,7 +593,7 @@ identity_from_mkidentity(void)
 	    "the device tree written");
 	snprintf(tools, sizeof(tools), "%s", __FILE__);
 	*strrchr(tools, '/') = 0;
-	snprintf(command, sizeof(command), "cd '%s' && python3 '%s/../arch/arm64/boot/mkidentity.py' --blob identity.bin tree.bin 2> /dev/null",
+	snprintf(command, sizeof(command), "cd '%s' && python3 '%s/../arch/arm64/boot/mkidentity.py' --audio --blob identity.bin tree.bin 2> /dev/null",
 	    directory, tools);
 	CHECK(system(command) == 0, "mkidentity.py --blob ran");
 	snprintf(path, sizeof(path), "%s/identity.bin", directory);
@@ -603,6 +608,22 @@ identity_from_mkidentity(void)
 	    "of the root, the model alone (%u)", v.root.count);
 	CHECK(v.product.count == 3 && v.haptics.count == 1 && strcmp(v.haptics.props[0].name, "closed-loop") == 0 && v.camera.count == 1 &&
 	    strcmp(v.camera.props[0].name, "flash") == 0, "/product's three, its haptics' and its camera's");
+	CHECK(v.acoustic_id == 8021, "the acoustic ID from /product/audio");
+	w = (struct dt_writer){ .base = tree, .cur = tree };
+	dt_begin(&w, "product");
+	identity_audio_node(&w, &v);
+	dt_end(&w);
+	seen_count = 0;
+	CHECK(walk(tree, "") == w.cur, "the product and audio nodes read back whole");
+	const struct seen *acoustic = found("/product/audio", "acoustic-id");
+	CHECK(acoustic && acoustic->length == 4 && identity_u32(acoustic->value) == 8021, "audio node publishes the ID");
+	CHECK(found("/product/audio", "other-audio-property") == NULL, "no other audio properties copied");
+	uint32_t valid_size = blob_size;
+	blob_resize(valid_size - 1);
+	CHECK(!taken(blob_size), "an incomplete v2 acoustic ID is rejected");
+	blob_resize(valid_size);
+	memset(blob + valid_size - 4, 0, 4);
+	CHECK(!taken(blob_size), "a zero v2 acoustic ID is rejected");
 	snprintf(command, sizeof(command), "rm -rf '%s'", directory);
 	CHECK(system(command) == 0, "the directory removed");
 }

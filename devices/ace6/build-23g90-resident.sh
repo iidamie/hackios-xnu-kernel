@@ -117,7 +117,7 @@ if [[ $audio_route == 1 ]]; then
     mkdir -p "$hal"
     "$clang" -target arm64e-apple-ios26.5 -isysroot "$sdk" -Os \
         -fuse-ld="$dylib_ld" -bundle -Wl,-adhoc_codesign -framework CoreFoundation \
-        -DHAKIOS_IOS27 "$port/components/audio/audio_plugin.c" -o "$hal/HakiosAudio"
+        -DHAKIOS_IOS27 -DHAKIOS_ACE6_ACTUATOR "$port/components/audio/audio_plugin.c" -o "$hal/HakiosAudio"
     cp "$port/components/audio/audio_plugin.plist" "$hal/Info.plist"
     allowed_jobs="audio bluetooth $allowed_jobs"
 fi
