@@ -50,7 +50,8 @@ static void check_rgb_mix() {
         memcpy(swap + SWAP_SOURCE(i), src, sizeof(src));
         memcpy(swap + SWAP_DEST(i), dst, sizeof(dst));
     };
-    auto show = [&](unsigned mask, const char *mode, unsigned promotedPixels = 0, unsigned dmaMask = MIX_DMA_PAIR) {
+    auto show = [&](unsigned mask, const char *mode, unsigned promotedPixels = 0, unsigned dmaMask = MIX_DMA_PAIR,
+                    bool nativeRgb10 = false) {
         target();
         std::fill(expected.begin(), expected.end(), 0);
         for (int i = 3; i >= 0; --i) {
@@ -75,7 +76,7 @@ static void check_rgb_mix() {
         assert(timing.mode && !strcmp(timing.mode, mode));
         flip_present(++sequence);
         const auto &g = dpuMix.current;
-        assert(dpuMix.active && g.rgb && g.rows * g.pitch <= MIX_VIDEO_BYTES);
+        assert(dpuMix.active && g.rgb && g.rgb10 == nativeRgb10 && g.rows * g.pitch <= MIX_VIDEO_BYTES);
         assert(timing.stagedBytes == bytes + g.rows * g.pitch && timing.dpuPixels);
         if (promotedPixels) assert(timing.dpuPixels == promotedPixels);
         assert((timing.cpuPixels > 0) == (timing.path == RowTiming::Hybrid));
@@ -93,6 +94,7 @@ static void check_rgb_mix() {
             uint32_t route[] = {0xc0c0, 0xc000, 0x01c0, 0x0100};
             assert(flip_rd(dpuMix.boot[p].stage + 0x30 + DIM_STAGE_SRC_SEL) == route[dmaMask]);
             if (!(dmaMask & (1u << p))) continue;
+            assert(flip_rd(dma + FLIP_SSPP_SRC_FORMAT) == (MIX_BGRA | (nativeRgb10 ? FLIP_SRC_FORMAT_DX_BIT : 0)));
             assert(flip_rd(dma + FLIP_SSPP_SRC0_ADDR) == dpuMix.video_pa + flip.shown * MIX_VIDEO_BYTES);
             assert(flip_rd(dma + FLIP_SSPP_YSTRIDE0) == g.pitch);
             unsigned left = p && dmaMask == MIX_DMA_PAIR ? MIX_HALF : g.left;
@@ -134,6 +136,26 @@ static void check_rgb_mix() {
     video();
     layer(0, 613, 51, 73, 211, 35, 137, true);
     show(9, "rgb_dpu");
+    gDpuRgb10 = 1;
+    show(9, "rgb_dpu", 73 * 211, MIX_DMA_PAIR, true);
+    layer(0, 612, 60, 80, 58, 80, 58, true);
+    show(9, "rgb_dpu", 80 * 58, MIX_DMA_PAIR, true);
+    const auto *staged10 = (const uint32_t *)(dpuMix.video + flip.shown * MIX_VIDEO_BYTES);
+    assert(staged10[0] == pixels[0][2 + input[0].info.bytesPerRow / 4]);
+    // Changing only the format must invalidate the programmed DMA state.
+    layer(0, 612, 60, 80, 58, 80, 58);
+    show(9, "rgb_dpu", 80 * 58);
+    // The one promoted plane cannot reinterpret a disjoint BGRA neighbor as packed RGB10.
+    layer(1, 612, 118, 80, 58, 80, 58);
+    layer(0, 612, 60, 80, 58, 80, 58, true);
+    show(11, "rgb_dpu", 80 * 116);
+    layer(1, 612, 118, 80, 58, 80, 58, true);
+    show(11, "rgb_dpu", 80 * 116, MIX_DMA_PAIR, true);
+    surfaces[1] = nullptr;
+    memset(swap + SWAP_SURFACE(1), 0, sizeof(input[1].sid));
+    layer(0, 0, 0, width, height, width, height, true);
+    show(9, "rgb_hybrid");
+    gDpuRgb10 = 0;
     video();
     layer(0, 0, 0, width, height, width, height);
     show(9, "rgb_hybrid");

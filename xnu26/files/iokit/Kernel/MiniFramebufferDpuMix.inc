@@ -18,12 +18,17 @@
 #define MIX_WIDTH             (FLIP_ACE6_ROW_BYTES / 4u)
 #define MIX_HALF              (MIX_WIDTH / 2u)
 
+#ifndef FB_DPU_SCALE_HOST_TEST
+static TUNABLE(uint32_t, gDpuRgb10, "fb_dpu_rgb10", 0);
+#endif
+
 struct mix_geometry {
 	uint32_t width, height, pitch, top, rows, matrix;
 	bool full, rgb;
 	uint32_t left, output_width;
 	uint32_t offset;  /* byte offset inside this primary slot's auxiliary half */
 	bool overlay;
+	bool rgb10;       /* linear ARGB2101010 on the DMA foreground */
 	/* VIG needs an even NV12 fetch height. QSEED uses the visible height. */
 	uint32_t fetch_rows() const { return (height + 1u) & ~1u; }
 };
@@ -217,14 +222,16 @@ mix_csc(uint32_t base, const mix_geometry &g)
 
 static void
 mix_pipe(uint32_t b, uint32_t size, uint32_t xy, uint32_t out, uint32_t at,
-    uint32_t pitch, bool video)
+    uint32_t pitch, bool video, bool rgb10 = false)
 {
 	flip_wr(b + FLIP_SSPP_SRC_SIZE, size);
 	flip_wr(b + FLIP_SSPP_SRC_XY, xy);
 	flip_wr(b + FLIP_SSPP_OUT_SIZE, out);
 	flip_wr(b + FLIP_SSPP_OUT_XY, at);
 	flip_wr(b + FLIP_SSPP_YSTRIDE0, pitch);
-	flip_wr(b + FLIP_SSPP_SRC_FORMAT, video ? MIX_NV12 : MIX_BGRA);
+	uint32_t format = video ? MIX_NV12 : MIX_BGRA;
+	if (rgb10) format |= FLIP_SRC_FORMAT_DX_BIT;
+	flip_wr(b + FLIP_SSPP_SRC_FORMAT, format);
 	flip_wr(b + FLIP_SSPP_SRC_UNPACK_PATTERN, video ? 0x0201u : MIX_BGRA_UNPACK);
 	flip_wr(b + FLIP_SSPP_OP_MODE, 1u << 31); /* linear, pixel extension override */
 	for (unsigned i = 0; i < 3; i++) {
@@ -290,7 +297,7 @@ mix_configure(unsigned p, const mix_geometry &g)
 			uint32_t right = g.left + g.width;
 			if (!p && right > MIX_HALF) right = MIX_HALF;
 			uint32_t rect = (g.rows << 16) | (right - left);
-			mix_pipe(mix_dma(p), rect, left - g.left, rect, (g.top << 16) | left, g.pitch, false);
+			mix_pipe(mix_dma(p), rect, left - g.left, rect, (g.top << 16) | left, g.pitch, false, g.rgb10);
 		}
 	} else {
 		mix_configure_nv12(p, g);
@@ -336,7 +343,7 @@ dpu_mix_commit(void)
 	if (!dpuMix.active && !dpuMix.prepared) return;
 	flip.flush |= flipPipe[4].flush | flipPipe[5].flush | dimFlush[0] | dimFlush[1];
 	const auto &a = dpuMix.current, &b = dpuMix.next;
-	bool changed = a.rgb != b.rgb || a.left != b.left || a.output_width != b.output_width ||
+	bool changed = a.rgb != b.rgb || a.rgb10 != b.rgb10 || a.left != b.left || a.output_width != b.output_width ||
 	    a.pitch != b.pitch || a.width != b.width || a.height != b.height || a.top != b.top ||
 	    a.rows != b.rows || a.matrix != b.matrix || a.full != b.full || a.overlay != b.overlay;
 	if (dpuMix.active != dpuMix.prepared || changed) {
