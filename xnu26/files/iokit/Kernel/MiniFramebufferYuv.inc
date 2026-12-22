@@ -483,7 +483,7 @@ dpu_mix_plan(YuvJob &job, bool early = false)
 	uint32_t seam = (MIX_HALF - left) * w;
 	if (seam % (2 * output) || seam / output < 8 || w - seam / output < 8) return false;
 	mix_geometry plan = {w, h, pitch, (uint32_t)job.py0, (uint32_t)job.dh, v.matrix, v.fullRange,
-	    false, left, output, 0, false};
+	    false, left, output, 0, false, false};
 	plan.overlay = job.overlay != nullptr;
 	uint32_t fetch = plan.fetch_rows();
 	if (pitch * (fetch + fetch / 2) > MIX_VIDEO_BYTES || (job.sx + w) / 2 > v.uvW ||
@@ -516,7 +516,9 @@ dpu_mix_sample(uint32_t x, uint32_t y, uint32_t ui)
 	const uint8_t *base = dpuMix.video + flip.shown * MIX_VIDEO_BYTES + g.offset;
 	if (g.rgb) {
 		const uint32_t *overlay = (const uint32_t *)(base + (y - g.top) * g.pitch);
-		return fbBlendPremulSrcOver(ui, overlay[x - g.left]);
+		uint32_t foreground = overlay[x - g.left];
+		if (g.rgb10) foreground = dpu_scale_l10r_to_bgra(foreground);
+		return fbBlendPremulSrcOver(ui, foreground);
 	}
 	uint32_t sx = (x - g.left) * g.width / g.output_width, sy = (y - g.top) * g.height / g.rows;
 	const uint8_t *uv = base + (g.fetch_rows() + sy / 2) * g.pitch + (sx & ~1u);

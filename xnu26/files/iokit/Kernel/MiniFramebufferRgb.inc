@@ -99,7 +99,7 @@ fbRgbPlane(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom)
 	uint32_t pitch = (right - left) * 4;
 	uint32_t height = bottom - top;
 	uint32_t rows = height > MIX_VIDEO_BYTES / pitch ? MIX_VIDEO_BYTES / pitch : height;
-	return {right - left, height, pitch, top, rows, 0, false, true, left, right - left, 0, true};
+	return {right - left, height, pitch, top, rows, 0, false, true, left, right - left, 0, true, false};
 }
 
 static bool
@@ -145,7 +145,11 @@ fbPlanRgb(RgbJob &job, const uint8_t *swap, MiniIOSurface **surfaces, uint32_t l
 		job.plane = plane;
 		job.firstOverlay--;
 	}
+	/* One SSPP format covers the staged plane. Keep packed 10-bit only
+	 * when all promoted inputs agree and none spills into the CPU band. */
+	job.plane.rgb10 = gDpuRgb10 && job.plane.rows == job.plane.height;
 	for (unsigned i = job.firstOverlay; i < job.count; ++i) {
+		job.plane.rgb10 &= job.layers[i].l10r;
 		unsigned pos = i;
 		while (pos > job.firstOverlay && job.layers[job.overlayOrder[pos - 1]].left > job.layers[i].left) {
 			job.overlayOrder[pos] = job.overlayOrder[pos - 1];
@@ -160,11 +164,12 @@ fbPlanRgb(RgbJob &job, const uint8_t *swap, MiniIOSurface **surfaces, uint32_t l
 /* An intermediate layer or an overflow band is merged from cacheable
  * IOSurfaces in short tiles. Never read back a write-combined destination. */
 static void
-fbRgbSpan(uint32_t *dst, const RgbLayer &layer, const uint8_t *row, uint32_t x, uint32_t count, bool blend)
+fbRgbSpan(uint32_t *dst, const RgbLayer &layer, const uint8_t *row, uint32_t x, uint32_t count, bool blend,
+    bool native = false)
 {
 	uint64_t start = (int64_t)x - layer.x;
 	uint32_t i = 0;
-	if (!layer.l10r && (uint32_t)layer.dw == layer.width) {
+	if ((!layer.l10r || native) && (uint32_t)layer.dw == layer.width) {
 		const uint8_t *src = row + start * 4;
 		if (!blend) {
 			direct_panel_copy(dst, src, count);
@@ -182,7 +187,7 @@ fbRgbSpan(uint32_t *dst, const RgbLayer &layer, const uint8_t *row, uint32_t x, 
 		uint32_t pixel;
 		uint64_t sx = (start + i) * layer.width / layer.dw;
 		memcpy(&pixel, row + sx * 4, sizeof(pixel));
-		if (layer.l10r) pixel = dpu_scale_l10r_to_bgra(pixel);
+		if (layer.l10r && !native) pixel = dpu_scale_l10r_to_bgra(pixel);
 		dst[i] = blend ? fbBlendPremulSrcOver(dst[i], pixel) : pixel;
 	}
 }
@@ -203,20 +208,38 @@ fbDrawRgbRows(const RgbJob *job, int32_t begin, int32_t end)
 		if ((uint32_t)begin < plane.top) begin = plane.top;
 		if ((uint32_t)end > planeEnd) end = planeEnd;
 	}
+	/* Full-width, unscaled single foreground spans can be staged in one
+	 * row copy per worker. Preserve padding and crop boundaries otherwise. */
+	bool batchOverlay = job->firstOverlay + 1 == job->count &&
+	    plane.left == foreground.left && plane.left + plane.width == foreground.right &&
+	    (uint32_t)foreground.dw == foreground.width && (uint32_t)foreground.dh == foreground.height &&
+	    (!foreground.l10r || plane.rgb10);
+	if (batchOverlay) {
+		uint32_t top = (uint32_t)begin > plane.top ? begin : plane.top;
+		uint32_t bottom = (uint32_t)end < planeEnd ? end : planeEnd;
+		if (top < bottom) {
+			const uint8_t *src = foreground.row(top) + ((int64_t)foreground.left - foreground.x) * 4;
+			direct_panel_copy_rows(job->overlay + (top - plane.top) * plane.pitch, plane.pitch, src,
+			    foreground.stride, plane.width, bottom - top);
+		}
+		if (copyBase) return;
+	}
 	for (uint32_t y = begin; y < (uint32_t)end; y++) {
 		unsigned count = job->count;
 		if (y >= plane.top && y < planeEnd) {
-			uint32_t *dst = (uint32_t *)(job->overlay + (y - plane.top) * plane.pitch);
-			uint32_t end = 0;
-			for (unsigned i = job->firstOverlay; i < job->count; ++i) {
-				const auto &layer = job->layers[job->overlayOrder[i]];
-				if (y < layer.top || y >= layer.bottom) continue;
-				uint32_t left = layer.left - plane.left, right = layer.right - plane.left;
-				direct_panel_clear(dst + end, (left - end) * 4);
-				fbRgbSpan(dst + left, layer, layer.row(y), layer.left, right - left, false);
-				end = right;
+			if (!batchOverlay) {
+				uint32_t *dst = (uint32_t *)(job->overlay + (y - plane.top) * plane.pitch);
+				uint32_t end = 0;
+				for (unsigned i = job->firstOverlay; i < job->count; ++i) {
+					const auto &layer = job->layers[job->overlayOrder[i]];
+					if (y < layer.top || y >= layer.bottom) continue;
+					uint32_t left = layer.left - plane.left, right = layer.right - plane.left;
+					direct_panel_clear(dst + end, (left - end) * 4);
+					fbRgbSpan(dst + left, layer, layer.row(y), layer.left, right - left, false, plane.rgb10);
+					end = right;
+				}
+				direct_panel_clear(dst + end, (plane.width - end) * 4);
 			}
-			direct_panel_clear(dst + end, (plane.width - end) * 4);
 			if (copyBase) continue;
 			count = job->firstOverlay;
 		}
