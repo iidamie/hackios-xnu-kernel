@@ -64,8 +64,7 @@ extern bool ace6_wifi_quiesce(void);
 #endif /* Ace 6 build profile */
 extern void hakios_wifi_quiesce(void);
 extern void hakios_adsp_stop(void);
-extern void ace6_adsp_speaker_stop(void);
-extern bool ace6_adsp_speaker_can_return(void);
+#include <sys/ace6_adsp.h>
 extern void hakios_adsp_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
@@ -688,7 +687,7 @@ loader_return(void)
 #endif /* Ace 6 build profile */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
-	if (!ace6_adsp_speaker_can_return()) loader_reset_unquiesced();
+	if (!ace6_adsp_can_return()) loader_reset_unquiesced();
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
@@ -872,7 +871,7 @@ loader_return_orderly(enum loader_exit_reason reason)
 		hakios_ace6_buttons_stop();
 		direct_cpu_stop();
 		hakios_ace6_s3910_stop();
-		ace6_adsp_speaker_stop();
+		ace6_adsp_stop();
 		direct_gpu_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 #if defined(ACE6_WIFI)
 		ace6_wifi_stop();

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* PLQ110 registry snapshot with a bounded, boot-local writable persist tree. */
+/* PLQ110 registry snapshot and boot-local persist tree for apps_std and RFS. */
 #define FRPC_REG_ROOT "/mnt/vendor/persist/sensors/registry"
 #define FRPC_REG_BUNDLE_MAX (4u << 20)
 #define FRPC_REG_FILE_MAX (1u << 20)

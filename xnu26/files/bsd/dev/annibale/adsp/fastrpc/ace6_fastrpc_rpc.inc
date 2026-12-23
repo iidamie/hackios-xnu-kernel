@@ -306,7 +306,7 @@ adsp_fastrpc_build_get_in_bufs2(struct adsp_fastrpc_sess *s, uint32_t *size)
 	return true;
 }
 
-#include "ace6_fastrpc_registry.inc"
+#include "../ace6_ssc_registry.inc"
 #include "ace6_fastrpc_apps_std.inc"
 
 static bool

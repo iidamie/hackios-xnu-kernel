@@ -4,10 +4,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <mach/vm_types.h>
-
-typedef bool (*ace6_audio_event_fn)(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
-    uint32_t token, const void *payload, uint32_t len);
+#include "../adsp/ace6_adsp_services.h"
 
 #define ACE6_AUDIO_PLAYBACK_PORT 0x2001u
 #define ACE6_AUDIO_CAPTURE_PORT  0x2002u
@@ -18,7 +15,7 @@ struct ace6_audio_transport {
 	    uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 	/* NULL detaches the handler and drains callbacks for the given port. Event
 	 * handlers run while RX is serialized and must not call send or set_event. */
-	void (*set_event)(uint32_t port, ace6_audio_event_fn handler);
+	void (*set_event)(uint32_t port, ace6_gpr_event_fn handler);
 };
 
 /* The adapter owns a 64 KiB DMA mapping for the LPASS stream.
@@ -70,29 +67,7 @@ void ace6_audio_mic_service(void);
 void ace6_audio_mic_remove(void);
 extern const struct ace6_mic_input ace6_plq110_mic;
 
-void ace6_audio_dma_publish(const volatile void *address, uint32_t size);
-extern const struct ace6_audio_transport ace6_adsp_transport;
-bool ace6_adsp_glink_open(vm_offset_t smem, vm_offset_t ipcc, uint32_t desc,
-    uint32_t tx, uint32_t tx_size, uint32_t rx, uint32_t rx_size);
-bool ace6_adsp_glink_poll(void);
-bool ace6_adsp_glink_watch(uint32_t *generation);
-void ace6_motion_start(void);
-void ace6_motion_poll(void);
-void ace6_motion_stop(void);
-void ace6_adsp_glink_abort(void);
-void ace6_adsp_glink_close(void);
-bool ace6_adsp_sysmon_stop(bool (*shutdown_ack)(void));
-void ace6_adsp_speaker_init(void);
-void ace6_adsp_speaker_stop(void);
-bool ace6_adsp_speaker_can_return(void);
 void annibale_audio_amp_release(void);
 void ace6_audio_playback_release(void);
-
-/* FastRPC is opt-in with ace6_motion=1. Its private context has two invoke slots. */
-#define ACE6_FASTRPC_SLOT_BYTES 0x20000u
-void ace6_adsp_fastrpc_start(void);
-void ace6_adsp_fastrpc_stop(void);
-bool ace6_fastrpc_dma_start(vm_offset_t *memory, uint64_t *iova);
-bool ace6_motion_service_online(void);
 
 #endif

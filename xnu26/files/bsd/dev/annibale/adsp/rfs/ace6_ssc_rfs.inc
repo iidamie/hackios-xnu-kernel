@@ -1,8 +1,8 @@
 /*
  * Qualcomm ADSP remote filesystem transfer over internal QRTR. The option
  * and transfer layout follows iola1999's K90 TFTP service (af7b884, APSL 2.0).
- * Receive callbacks only copy datagrams. The FastRPC worker owns transfer
- * state and the private SSC file tree, shared with apps_std.
+ * Receive callbacks only copy datagrams. RFS and apps_std run in the same
+ * service worker to serialize changes to the private SSC file tree.
  */
 #define RFS_NODE 5u
 #define RFS_SERVICE 0x1000u

@@ -39,6 +39,7 @@ static bool frpc_enabled, frpc_open_sent, frpc_open_ack, frpc_peer_closed, frpc_
 static uint16_t frpc_remote_cid;
 static _Atomic bool frpc_live, frpc_stop_requested;
 static uint32_t frpc_worker_event;
+static bool (*frpc_sensors_online)(void);
 
 static void
 frpc_wake_worker(void)
@@ -47,7 +48,7 @@ frpc_wake_worker(void)
 	thread_wakeup((event_t)&frpc_worker_event);
 }
 
-#include "ace6_ssc_rfs.inc"
+#include "../rfs/ace6_ssc_rfs.inc"
 
 static void
 frpc_receive(uint16_t cmd, uint32_t intent, uint32_t r, uint32_t chunk, uint32_t left)
@@ -547,7 +548,7 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 				adsp_fastrpc_queue_tx(&adsp_fastrpc_root, FASTRPC_TX_ATTACH_ROOT);
 			if (adsp_fastrpc_sns.stage == FASTRPC_STAGE_IDLE && !adsp_fastrpc_sns.pending_tx &&
 			    adsp_fastrpc_root.stage == FASTRPC_STAGE_WAIT_LISTENER_NEXT2 &&
-			    now >= adsp_fastrpc_sns.next_attempt_us && ace6_motion_service_online())
+			    now >= adsp_fastrpc_sns.next_attempt_us && frpc_sensors_online())
 				adsp_fastrpc_queue_tx(&adsp_fastrpc_sns, FASTRPC_TX_ATTACH_ROOT);
 		}
 		lck_mtx_lock(&glink_rx_lock);
@@ -585,20 +586,24 @@ out:
 	thread_terminate(current_thread());
 }
 
-void
-ace6_adsp_fastrpc_start(void)
+bool
+ace6_adsp_fastrpc_start(bool (*sensors_online)(void))
 {
-	uint32_t enabled = 0;
-	if (!PE_parse_boot_argn("ace6_motion", &enabled, sizeof(enabled)) || enabled != 1) return;
+	frpc_sensors_online = sensors_online;
+	lck_mtx_lock(&glink_rx_lock);
 	frpc_live = frpc_enabled = true;
+	lck_mtx_unlock(&glink_rx_lock);
 	thread_t thread;
-	if (kernel_thread_start(frpc_service, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "ace6-adsp-fastrpc");
-		thread_deallocate(thread);
-	} else {
+	if (kernel_thread_start(frpc_service, NULL, &thread) != KERN_SUCCESS) {
+		lck_mtx_lock(&glink_rx_lock);
 		frpc_live = frpc_enabled = false;
+		lck_mtx_unlock(&glink_rx_lock);
 		say("fastrpc: could not start service thread\n");
+		return false;
 	}
+	thread_set_thread_name(thread, "ace6-adsp-fastrpc");
+	thread_deallocate(thread);
+	return true;
 }
 
 void
