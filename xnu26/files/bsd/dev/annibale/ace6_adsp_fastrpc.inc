@@ -233,6 +233,17 @@ adsp_fastrpc_send_listener_init2(struct adsp_fastrpc_sess *s)
 }
 
 static bool
+adsp_fastrpc_send_get_in_bufs2(struct adsp_fastrpc_sess *s)
+{
+	uint32_t size;
+	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_GET_IN_BUFS2, 1, 2);
+	if (!adsp_fastrpc_build_get_in_bufs2(s, &size) ||
+	    !adsp_fastrpc_send_invoke(s, ADSP_FASTRPC_LISTENER_HANDLE, sc, size, false)) return false;
+	s->stage = FASTRPC_STAGE_WAIT_LISTENER_GET_IN_BUFS2;
+	return true;
+}
+
+static bool
 adsp_fastrpc_send_listener_next2(struct adsp_fastrpc_sess *s)
 {
 	uint32_t cap = ADSP_FASTRPC_IO_MAX_BYTES;
@@ -286,6 +297,9 @@ adsp_fastrpc_flush_pending_tx(struct adsp_fastrpc_sess *s)
 	case FASTRPC_TX_LISTENER_NEXT2:
 		ok = adsp_fastrpc_send_listener_next2(s);
 		break;
+	case FASTRPC_TX_LISTENER_GET_IN_BUFS2:
+		ok = adsp_fastrpc_send_get_in_bufs2(s);
+		break;
 	default:
 		return;
 	}
@@ -315,6 +329,28 @@ adsp_fastrpc_sns_attach_failed(struct adsp_fastrpc_sess *s, const char *why)
 	} else {
 		adsp_fastrpc_stop(s, why);
 	}
+}
+
+static void
+adsp_fastrpc_finish_reverse(struct adsp_fastrpc_sess *s, int32_t rc, uint32_t out_used)
+{
+	if (s->reverse_input) {
+		kfree_data(s->reverse_input, s->reverse_size);
+		s->reverse_input = NULL;
+	}
+	s->prev_rev_rc = rc;
+	s->prev_outbufs_len = rc == 0 ? out_used : 0;
+	adsp_fastrpc_queue_tx(s, FASTRPC_TX_LISTENER_NEXT2);
+}
+
+static void
+adsp_fastrpc_serve_reverse(struct adsp_fastrpc_sess *s, const uint8_t *input)
+{
+	uint32_t out_used = 0;
+	apps_std_session = s->pd == ADSP_FASTRPC_SENSORS_PD;
+	int32_t rc = adsp_fastrpc_dispatch_rev(s->reverse_handle, s->reverse_sc,
+	    input, s->reverse_size, s->prev_outbufs, sizeof(s->prev_outbufs), &out_used);
+	adsp_fastrpc_finish_reverse(s, rc, out_used);
 }
 
 static void
@@ -372,7 +408,7 @@ adsp_fastrpc_handle_rsp(const struct fastrpc_wire_rsp *rsp)
 		    (uint32_t)rsp->retval);
 		if (rsp->retval == 0) {
 			s->prev_rev_ctx = 0;
-			s->prev_rev_rc = 0;
+			s->prev_rev_rc = -1; /* Qualcomm listener's first next2 has no previous response. */
 			s->prev_outbufs_len = 0;
 			adsp_fastrpc_queue_tx(s, FASTRPC_TX_LISTENER_NEXT2);
 		} else {
@@ -388,25 +424,39 @@ adsp_fastrpc_handle_rsp(const struct fastrpc_wire_rsp *rsp)
 		const uint8_t *base = (const uint8_t *)(uintptr_t)s->buf_va;
 		uint32_t out0[4] = { 0, 0, 0, 0 };
 		memcpy(out0, base + s->next2_out0_off, 16u);
-		uint32_t rev_ctx = out0[0];
-		uint32_t rev_handle = out0[1];
-		uint32_t rev_sc = out0[2];
-		uint32_t rev_req = out0[3];
-		uint32_t out_used = 0;
-		int32_t rc = ENOMEM;
-		if (rev_req <= s->next2_out1_cap) {
-			apps_std_session = s->pd == ADSP_FASTRPC_SENSORS_PD;
-			rc = adsp_fastrpc_dispatch_rev(rev_handle, rev_sc,
-			    base + s->next2_out1_off, rev_req,
-			    s->prev_outbufs, sizeof(s->prev_outbufs), &out_used);
+		s->prev_rev_ctx = out0[0];
+		s->reverse_handle = out0[1];
+		s->reverse_sc = out0[2];
+		s->reverse_size = out0[3];
+		const uint8_t *input = base + s->next2_out1_off;
+		if (s->reverse_size <= s->next2_out1_cap) {
+			adsp_fastrpc_serve_reverse(s, input);
+		} else if (s->reverse_size > ADSP_FASTRPC_REV_IN_MAX) {
+			say("fastrpc: %s next2 request exceeds input limit (%u bytes)\n", s->name, s->reverse_size);
+			adsp_fastrpc_finish_reverse(s, FRPC_AEE_EBADSIZE, 0);
 		} else {
-			say("fastrpc: %s listener_next2 req=%u exceeds cap=%u\n", s->name,
-			    rev_req, s->next2_out1_cap);
+			s->reverse_input = kalloc_data(s->reverse_size, Z_WAITOK);
+			if (!s->reverse_input) {
+				adsp_fastrpc_finish_reverse(s, FRPC_AEE_ENORPCMEMORY, 0);
+				return;
+			}
+			s->reverse_prefix = s->next2_out1_cap;
+			memcpy(s->reverse_input, input, s->reverse_prefix);
+			adsp_fastrpc_queue_tx(s, FASTRPC_TX_LISTENER_GET_IN_BUFS2);
 		}
-		s->prev_rev_ctx = rev_ctx;
-		s->prev_rev_rc = rc;
-		s->prev_outbufs_len = rc == 0 ? out_used : 0u;
-		adsp_fastrpc_queue_tx(s, FASTRPC_TX_LISTENER_NEXT2);
+	} else if (s->stage == FASTRPC_STAGE_WAIT_LISTENER_GET_IN_BUFS2) {
+		const uint8_t *base = (const uint8_t *)(uintptr_t)s->buf_va;
+		uint32_t required;
+		memcpy(&required, base + s->next2_out0_off, sizeof(required));
+		if (rsp->retval != 0 || required > s->reverse_size) {
+			say("fastrpc: %s get_in_bufs2 failed: retval=%#x, requested=%u, allocated=%u\n",
+			    s->name, (uint32_t)rsp->retval, required, s->reverse_size);
+			adsp_fastrpc_finish_reverse(s, rsp->retval ? rsp->retval : FRPC_AEE_EBADPARM, 0);
+			return;
+		}
+		memcpy(s->reverse_input + s->reverse_prefix, base + s->next2_out1_off,
+		    s->reverse_size - s->reverse_prefix);
+		adsp_fastrpc_serve_reverse(s, s->reverse_input);
 	}
 }
 
@@ -510,6 +560,10 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 	}
 out:
 	rfs_stop();
+	if (adsp_fastrpc_root.reverse_input)
+		kfree_data(adsp_fastrpc_root.reverse_input, adsp_fastrpc_root.reverse_size);
+	if (adsp_fastrpc_sns.reverse_input)
+		kfree_data(adsp_fastrpc_sns.reverse_input, adsp_fastrpc_sns.reverse_size);
 	for (apps_std_session = 0; apps_std_session < 2; apps_std_session++) adsp_fastrpc_close_all_fds();
 	frpc_registry_reset();
 	lck_mtx_lock(&glink_rx_lock);

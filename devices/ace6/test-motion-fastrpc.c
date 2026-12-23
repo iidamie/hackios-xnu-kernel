@@ -76,6 +76,27 @@ test_invoke(void)
 	args[3].len = sizeof(memory);
 	assert(!adsp_fastrpc_build_invoke(&adsp_fastrpc_root, sc, args, offsets, &size));
 
+	/* A maximal accepted continuation must fit the same slot and keep the
+	 * original reverse context, with offset equal to next2's input capacity. */
+	struct adsp_fastrpc_sess *session = &adsp_fastrpc_root;
+	session->prev_rev_ctx = 0x12345678;
+	session->reverse_prefix = ADSP_FASTRPC_IO_MAX_BYTES;
+	session->reverse_size = ADSP_FASTRPC_REV_IN_MAX;
+	assert(adsp_fastrpc_build_get_in_bufs2(session, &size));
+	struct fastrpc_remote_buf continuation[3];
+	memcpy(continuation, memory, sizeof(continuation));
+	assert(continuation[0].len == 12 && continuation[1].len == 4);
+	uint32_t input_off = (uint32_t)continuation[0].pv - (uint32_t)session->buf_iova;
+	uint32_t input[3];
+	memcpy(input, memory + input_off, sizeof(input));
+	assert(input[0] == 0x12345678 && input[1] == ADSP_FASTRPC_IO_MAX_BYTES);
+	assert(input[2] == ADSP_FASTRPC_REV_IN_MAX - ADSP_FASTRPC_IO_MAX_BYTES);
+	assert(continuation[2].len == input[2] && session->next2_out1_off + input[2] == size);
+	session->reverse_size++;
+	assert(!adsp_fastrpc_build_get_in_bufs2(session, &size));
+	session->reverse_size = session->reverse_prefix;
+	assert(!adsp_fastrpc_build_get_in_bufs2(session, &size));
+
 	uint32_t reply[6] = {42, 0, 0, 1, 0, 2};
 	struct fastrpc_wire_rsp rsp;
 	assert(!frpc_reply_decode(reply, sizeof(reply), &rsp));

@@ -21,6 +21,12 @@
 #define ADSP_FASTRPC_LISTENER_REGISTER       2u
 #define ADSP_FASTRPC_LISTENER_INIT2          3u
 #define ADSP_FASTRPC_LISTENER_NEXT2          4u
+#define ADSP_FASTRPC_LISTENER_GET_IN_BUFS2   5u
+
+/* Qualcomm listener_android.c / adsp_listener_stub.c HLOS results. */
+#define FRPC_AEE_EBADPARM     14
+#define FRPC_AEE_EBADSIZE     77
+#define FRPC_AEE_ENORPCMEMORY 104
 
 /*
  * The root PD registers the adsp_default_listener1 skel (handle_invoke, 0xf0274540) in its static
@@ -52,6 +58,8 @@
 
 #define ADSP_FASTRPC_INVOKE_BUF_SZ  ACE6_FASTRPC_SLOT_BYTES
 #define ADSP_FASTRPC_IO_MAX_BYTES   32768u
+/* The first 32 KiB comes from next2, the remainder from one DMA invoke. */
+#define ADSP_FASTRPC_REV_IN_MAX     (96u * 1024u)
 
 #define ADSP_FASTRPC_SCALARS(method, in, out) \
 	((((uint32_t)(method) & 0x1fu) << 24) | (((uint32_t)(in) & 0xffu) << 16) | (((uint32_t)(out) & 0xffu) << 8))
@@ -136,6 +144,7 @@ enum adsp_fastrpc_stage {
 	FASTRPC_STAGE_WAIT_LISTENER_REGISTER,
 	FASTRPC_STAGE_WAIT_LISTENER_INIT2,
 	FASTRPC_STAGE_WAIT_LISTENER_NEXT2,
+	FASTRPC_STAGE_WAIT_LISTENER_GET_IN_BUFS2,
 	FASTRPC_STAGE_FAILED,
 };
 
@@ -146,6 +155,7 @@ enum adsp_fastrpc_tx_pending {
 	FASTRPC_TX_LISTENER_REGISTER,
 	FASTRPC_TX_LISTENER_INIT2,
 	FASTRPC_TX_LISTENER_NEXT2,
+	FASTRPC_TX_LISTENER_GET_IN_BUFS2,
 };
 
 /* One HLOS process attached to one PD: its invoke buffer, bring-up stage and listener state. */
@@ -173,6 +183,11 @@ struct adsp_fastrpc_sess {
 	uint32_t prev_rev_ctx;
 	int32_t  prev_rev_rc;
 	uint32_t prev_outbufs_len;
+	uint8_t *reverse_input;
+	uint32_t reverse_size;
+	uint32_t reverse_prefix;
+	uint32_t reverse_handle;
+	uint32_t reverse_sc;
 	uint8_t  prev_outbufs[ADSP_FASTRPC_IO_MAX_BYTES];
 };
 
@@ -270,6 +285,24 @@ adsp_fastrpc_build_invoke(struct adsp_fastrpc_sess *s, uint32_t sc, const struct
 
 	frpc_cache(s->buf_va, aligned_pkt, true);
 	*pkt_size_out = total_sz;
+	return true;
+}
+
+/* The continuation shares the invoke slot with next2. Its prefix is held in AP memory. */
+static bool
+adsp_fastrpc_build_get_in_bufs2(struct adsp_fastrpc_sess *s, uint32_t *size)
+{
+	if (s->reverse_size <= s->reverse_prefix || s->reverse_size > ADSP_FASTRPC_REV_IN_MAX) return false;
+	uint32_t remaining = s->reverse_size - s->reverse_prefix;
+	uint32_t fields[] = { s->prev_rev_ctx, s->reverse_prefix, remaining };
+	struct adsp_fastrpc_host_arg args[] = {
+		{ fields, sizeof(fields) }, { NULL, 4u }, { NULL, remaining },
+	};
+	uint32_t offsets[3];
+	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_LISTENER_GET_IN_BUFS2, 1, 2);
+	if (!adsp_fastrpc_build_invoke(s, sc, args, offsets, size)) return false;
+	s->next2_out0_off = offsets[1];
+	s->next2_out1_off = offsets[2];
 	return true;
 }
 
