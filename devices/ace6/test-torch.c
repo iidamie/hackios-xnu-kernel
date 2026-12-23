@@ -42,15 +42,16 @@ main(void)
 	memcpy(registers, initial, sizeof(registers));
 
 	for (uint32_t level = 1; level <= TORCH_MAX_LEVEL; level++) {
-		assert(torch_current_code(level) <= 4);
+		assert(torch_current_code(level) <= 7);
 		assert(torch_current_code(level) >= torch_current_code(level - 1));
 	}
-	assert(torch_current_code(250) == 0 && torch_current_code(1000) == 4);
-	assert(torch_hardware_on(&io, &hardware, 4));
+	assert(torch_current_code(250) == 1 && torch_current_code(500) == 3);
+	assert(torch_current_code(750) == 5 && torch_current_code(1000) == 7);
+	assert(torch_hardware_on(&io, &hardware, torch_current_code(1000)));
 	unsigned on_writes = writes;
 	assert(registers[TORCH_CHANNELS] == 0xa9 && registers[TORCH_MODULE] == 0x90);
 	assert(registers[TORCH_RESOLUTION] == 0x06);
-	assert(registers[TORCH_CURRENT] == 0x84 && registers[TORCH_CURRENT + 3] == 0x84);
+	assert(registers[TORCH_CURRENT] == 0x87 && registers[TORCH_CURRENT + 3] == 0x87);
 	assert(torch_set_current(&io, 1));
 	assert(registers[TORCH_CHANNELS] == 0xa9 && registers[TORCH_MODULE] == 0x90);
 	assert(registers[TORCH_CURRENT] == 0x81 && registers[TORCH_CURRENT + 3] == 0x81);

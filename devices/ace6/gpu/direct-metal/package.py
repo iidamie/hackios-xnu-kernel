@@ -711,7 +711,8 @@ def main():
                         help='Use the serialized UFS data path with --joint-perf-full')
     parser.add_argument('--boot-dictionaries', action='store_true',
                         help='Supply missing 23G90 input dictionaries on a package-local Boot volume')
-    parser.add_argument('--torch', action='store_true', help='Enable the PLQ110 flashlight candidate')
+    parser.add_argument('--torch', action=argparse.BooleanOptionalAction,
+                        help='Include the PLQ110 flashlight bridge (default: on with a compatible kernel)')
     parser.add_argument('--tap-script', type=Path,
                         help='Embed a scripted touch sequence in the auxiliary APFS image')
     parser.add_argument('--kernel-taps', action='store_true',
@@ -939,8 +940,10 @@ def main():
         cmd += ' speaker=1'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
-    if args.torch:
-        require(b'ace6-torch: /dev/hakios-torch ready' in raw, 'kernel lacks the PLQ110 flashlight driver')
+    has_torch = b'ace6-torch: /dev/hakios-torch ready' in raw
+    torch = has_torch if args.torch is None else args.torch
+    if torch:
+        require(has_torch, 'kernel lacks the PLQ110 flashlight driver')
         cmd += ' torch=3'
     limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
     if wifi:
@@ -968,7 +971,7 @@ def main():
                                                 latency_perf, grouped_io, presentation_perf, delivery_perf,
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
-                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, args.torch)
+                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch)
         for ext in ('.img', '.json'):
             shutil.copy2(args.stage1 / (stage + ext), target)
         identity = target / 'identity.bin'

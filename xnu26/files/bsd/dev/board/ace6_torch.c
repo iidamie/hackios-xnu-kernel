@@ -12,7 +12,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
-#include <sys/fcntl.h>
+#include <sys/proc_internal.h>
 #include <sys/uio.h>
 #include <vm/memory_types.h>
 
@@ -32,7 +32,7 @@ extern void hakios_spmi_unlock(void);
 extern int hakios_battery_temperature(void);
 extern bool hakios_battery_went_quiet(void);
 
-enum { FLASH_PPID = 0x1ee, ALARM_PPID = 0x10a, WATCH_MS = 100, MAX_ON_SECONDS = 30, MOBILE_GID = 501 };
+enum { FLASH_PPID = 0x1ee, ALARM_PPID = 0x10a, WATCH_MS = 100, MOBILE_GID = 501 };
 enum torch_gate { TORCH_IDLE, TORCH_ACTIVE, TORCH_CLOSED };
 static enum torch_gate gate;
 static struct hakios_spmi arb;
@@ -40,7 +40,8 @@ static vm_offset_t flash_observer, alarm_observer, flash_writer;
 static uint8_t alarm_subtype;
 static struct torch_hardware hardware;
 static uint32_t shown;
-static uint64_t expires;
+static uint64_t lit_since;
+static struct proc_ident owner;
 static bool blocked, stopping, online;
 
 static LCK_GRP_DECLARE(torch_group, "ace6-torch");
@@ -112,6 +113,12 @@ switch_off_locked(void)
 	if (!torch_hardware_off(&flash_io, &hardware)) {
 		return false;
 	}
+	if (lit_since != 0) {
+		uint64_t elapsed;
+		absolutetime_to_nanoseconds(mach_absolute_time() - lit_since, &elapsed);
+		hakios_say("ace6-torch: off confirmed after %llu ms\n", (unsigned long long)(elapsed / NSEC_PER_MSEC));
+		lit_since = 0;
+	}
 	os_atomic_store(&gate, TORCH_IDLE, release);
 	return true;
 }
@@ -138,10 +145,9 @@ set_level_locked(uint32_t level)
 	const uint8_t code = torch_current_code(level);
 	bool good = temperature_safe();
 	if (good && shown == 0) {
-		clock_interval_to_deadline(MAX_ON_SECONDS, NSEC_PER_SEC, &expires);
 		good = torch_hardware_on(&flash_io, &hardware, code);
 	} else if (good) {
-		good = mach_absolute_time() < expires && light_confirmed() && torch_module_healthy(&flash_io) &&
+		good = light_confirmed() && torch_module_healthy(&flash_io) &&
 		    (torch_current_code(shown) == code || torch_set_current(&flash_io, code));
 	}
 	if (!good || !light_confirmed() || !torch_module_healthy(&flash_io)) {
@@ -150,6 +156,11 @@ set_level_locked(uint32_t level)
 		hakios_say("ace6-torch: request failed, PMIC claim retained=%d\n", hardware.claimed);
 		return EIO;
 	}
+	if (shown == 0) {
+		lit_since = mach_absolute_time();
+		hakios_say("ace6-torch: on at %u uA total\n", 2 * (code + 1) * TORCH_STEP_UA);
+	}
+	owner = proc_ident_with_policy(current_proc_EXTERNAL(), 0);
 	shown = level;
 	return 0;
 }
@@ -171,9 +182,9 @@ torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused s
 }
 
 static int
-torch_close(__unused dev_t dev, int flags, __unused int type, __unused struct proc *proc)
+torch_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *proc)
 {
-	return (flags & FWRITE) ? set_level(0) : 0;
+	return set_level(0);
 }
 
 static int
@@ -209,16 +220,30 @@ static const struct cdevsw torch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0,
 };
 
+/* specfs calls d_close only on the last open. Another daemon can still hold the node. */
+static bool
+owner_alive(void)
+{
+	proc_t proc = proc_find_ident(&owner);
+	if (proc == PROC_NULL) {
+		return false;
+	}
+	proc_rele(proc);
+	return true;
+}
+
 static void
 torch_watch(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
 		lck_mtx_lock(&torch_lock);
-		if (hardware.claimed && (shown == 0 || mach_absolute_time() >= expires ||
-		    !temperature_safe() || !torch_module_healthy(&flash_io) || !light_confirmed())) {
-			if (shown != 0) {
-				hakios_say("ace6-torch: watchdog ended lighting\n");
-			}
+		if (hardware.claimed && shown == 0) {
+			(void)switch_off_locked();
+		} else if (shown != 0 && !owner_alive()) {
+			hakios_say("ace6-torch: controlling process exited\n");
+			(void)switch_off_locked();
+		} else if (shown != 0 && (!temperature_safe() || !torch_module_healthy(&flash_io) || !light_confirmed())) {
+			hakios_say("ace6-torch: temperature or PMIC guard ended lighting\n");
 			blocked = true;
 			(void)switch_off_locked();
 		}
@@ -229,9 +254,6 @@ torch_watch(__unused void *parameter, __unused wait_result_t result)
 		if (hardware.claimed) {
 			uint64_t deadline;
 			clock_interval_to_deadline(WATCH_MS, NSEC_PER_MSEC, &deadline);
-			if (shown != 0 && expires < deadline) {
-				deadline = expires;
-			}
 			assert_wait_deadline((event_t)&hardware, THREAD_UNINT, deadline);
 		} else {
 			assert_wait((event_t)&hardware, THREAD_UNINT);
