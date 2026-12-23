@@ -109,7 +109,9 @@ motion_event(void *context __unused, struct ssc_suid sender, const struct ssc_ev
 		sample.sample.received_at = mach_absolute_time();
 		bool first = stream->sample.sample.received_at == 0;
 		stream->sample = sample;
-		if (first) hakios_tl("ace6-motion: first %s sample accepted\n", types[i]);
+		if (first) hakios_tl("ace6-motion: first %s sample accepted, milli xyz=%d/%d/%d status=%u\n",
+		    types[i], sample.sample.sensor_xyz_milli[0], sample.sample.sensor_xyz_milli[1],
+		    sample.sample.sensor_xyz_milli[2], sample.sample.ssc_status);
 		return;
 	}
 }
@@ -209,6 +211,15 @@ ace6_motion_poll(void)
 		}
 		lck_mtx_unlock(&motion_lock);
 	}
+}
+
+bool
+ace6_motion_service_online(void)
+{
+	lck_mtx_lock(&motion_lock);
+	bool online = service_port != 0;
+	lck_mtx_unlock(&motion_lock);
+	return online;
 }
 
 static int

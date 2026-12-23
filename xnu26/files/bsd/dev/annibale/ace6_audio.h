@@ -87,4 +87,11 @@ bool ace6_adsp_speaker_can_return(void);
 void annibale_audio_amp_release(void);
 void ace6_audio_playback_release(void);
 
+/* FastRPC is opt-in with ace6_motion=1. Its private context has two invoke slots. */
+#define ACE6_FASTRPC_SLOT_BYTES 0x20000u
+void ace6_adsp_fastrpc_start(void);
+void ace6_adsp_fastrpc_stop(void);
+bool ace6_fastrpc_dma_start(vm_offset_t *memory, uint64_t *iova);
+bool ace6_motion_service_online(void);
+
 #endif

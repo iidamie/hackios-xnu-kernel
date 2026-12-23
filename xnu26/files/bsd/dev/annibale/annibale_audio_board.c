@@ -18,6 +18,7 @@
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
+extern uint64_t kvtophys(vm_offset_t);
 extern const uint8_t *annibale_image_file(const char *, const char *, uint64_t *, int *);
 extern kern_return_t thread_terminate(thread_t);
 
@@ -242,6 +243,7 @@ static int speaker_run(void *ctx)
 		return 1;
 	}
 
+	ace6_adsp_fastrpc_start();
 	uint64_t end = xu_uptime_ms() + 5000;
 	while (!speaker_stop_requested && !ace6_adsp_transport.ready() && xu_uptime_ms() < end) {
 		if (!speaker_poll_state() || !ace6_adsp_glink_poll()) break;
@@ -274,6 +276,7 @@ static int speaker_run(void *ctx)
 	} else {
 		hakios_tl("ace6-speaker: GPR or amplifier initialization incomplete\n");
 	}
+	ace6_adsp_fastrpc_stop();
 	ace6_motion_stop();
 	ace6_audio_mic_remove();
 	if (!speaker_stop_requested) pcm_dma_report_fault();
@@ -410,8 +413,9 @@ static void speaker_worker(__unused void *arg, __unused wait_result_t result)
 		bool crypto_released = !speaker_crypto.requested || speaker_icc_vote(&speaker_crypto, false);
 		bool proxy_released = speaker_release_proxy();
 		bool dma_released = pcm_dma_release();
+		bool fastrpc_released = fastrpc_dma_release();
 		speaker_unmap();
-		speaker_return_safe = crypto_released && proxy_released && dma_released;
+		speaker_return_safe = crypto_released && proxy_released && dma_released && fastrpc_released;
 	}
 	hakios_tl("ace6-speaker: exit phase=%u code=%u ready=%u ack=%u PAS=%u/%u safe=%u\n",
 	    ma_state.phase, ma_state.code, ma_state.ready, ma_state.stop_ack,

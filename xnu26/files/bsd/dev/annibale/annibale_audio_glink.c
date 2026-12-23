@@ -5,7 +5,10 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <sys/annibale_qmi.h>
 #include <sys/annibale_qrtr.h>
 #include <sys/param.h>
@@ -13,6 +16,8 @@
 #include "ace6_audio.h"
 #include "Ace6AudioPrm.h"
 
+extern const uint8_t *annibale_image_file(const char *, const char *, uint64_t *, int *);
+extern kern_return_t thread_terminate(thread_t);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define say(...) hakios_tl("ace6-gpr: " __VA_ARGS__)
 #define SMEM_SIZE 0x200000u
@@ -186,7 +191,9 @@ static bool glink_send_cmd2(uint16_t cmd, uint16_t p1, uint32_t p2)
 static bool glink_send_open(uint16_t cid, const char *name)
 {
 	uint8_t pkt[32] = { 0 };
-	uint16_t nlen = (uint16_t)(strlen(name) + 1), cmd = GLINK_OPEN;
+	size_t length = strlen(name) + 1;
+	if (length > sizeof(pkt) - 8) return false;
+	uint16_t nlen = (uint16_t)length, cmd = GLINK_OPEN;
 	memcpy(pkt + 0, &cmd, 2);
 	memcpy(pkt + 2, &cid, 2);
 	memcpy(pkt + 4, &nlen, 2);
@@ -380,6 +387,8 @@ static void glink_qrtr_announce_intents(void)
 	}
 }
 
+#include "ace6_adsp_fastrpc.inc"
+
 static void glink_poll_rx(void)
 {
 	uint8_t *router_packet = NULL;
@@ -401,7 +410,9 @@ static void glink_poll_rx(void)
 		uint16_t cmd = (uint16_t)w0, cid = (uint16_t)(w0 >> 16);
 		bool audio = cid != 0 && cid == glink_gpr_their_cid;
 		bool router = cid != 0 && cid == qrtr_remote_cid;
-		struct glink_intent_pool *intents = audio ? &glink_gpr_intents : router ? &glink_qrtr_intents : NULL;
+		bool rpc = cid != 0 && cid == frpc_remote_cid;
+		struct glink_intent_pool *intents = audio ? &glink_gpr_intents : router ? &glink_qrtr_intents :
+		    rpc ? &frpc_intents : NULL;
 		uint32_t step = 8;
 		if (cmd == GLINK_VERSION) {
 			glink_send_cmd2(GLINK_VERSION_ACK, MIN(cid, 1), w1 & 1u);
@@ -409,19 +420,24 @@ static void glink_poll_rx(void)
 			uint32_t length = w1 & 0xffffu;
 			step += roundup(length, 8);
 			if (step > available) break;
-			if (!gpr_closing && cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR"))) {
-				char name[sizeof("adsp_apps")] = {0};
+			if (!gpr_closing && cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR") ||
+			    (frpc_enabled && length == sizeof(FRPC_CHAN)))) {
+				char name[sizeof(FRPC_CHAN)] = {0};
 				for (uint32_t i = 0; i < length; i++) {
 					smem_peek(glink_their_q + ((r + 8 + i) % glink_their_q_size), &name[i], 1);
 				}
-				if (memcmp(name, "adsp_apps", sizeof(name)) == 0 &&
+				if (memcmp(name, "adsp_apps", sizeof("adsp_apps")) == 0 &&
 				    glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) {
 					glink_gpr_their_cid = cid;
 					if (!glink_gpr_our_cid && glink_send_open(2, name)) glink_gpr_our_cid = 2;
 				} else if (memcmp(name, "IPCRTR", sizeof("IPCRTR")) == 0 &&
 				    glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) {
 					qrtr_remote_cid = cid;
-				if (!qrtr_open_sent) qrtr_open_sent = glink_send_open(ADSP_QRTR_CID, name);
+					if (!qrtr_open_sent) qrtr_open_sent = glink_send_open(ADSP_QRTR_CID, name);
+				} else if (frpc_enabled && !frpc_stop_requested && !frpc_remote_cid &&
+				    length == sizeof(FRPC_CHAN) && memcmp(name, FRPC_CHAN, length) == 0) {
+					if (!glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) break;
+					frpc_remote_cid = cid;
 				}
 			}
 		} else if (!gpr_closing && cmd == GLINK_OPEN_ACK && cid && cid == glink_gpr_our_cid) {
@@ -430,11 +446,20 @@ static void glink_poll_rx(void)
 		} else if (cmd == GLINK_OPEN_ACK && cid == ADSP_QRTR_CID) {
 			if (!qrtr_open_ack) glink_qrtr_announce_intents();
 			qrtr_open_ack = true;
+		} else if (cmd == GLINK_OPEN_ACK && cid == FRPC_CID && frpc_open_sent) {
+			frpc_open_ack = true;
+		} else if (cmd == GLINK_CLOSE_ACK && cid == FRPC_CID) {
+			frpc_close_ack = true;
 		} else if (cmd == GLINK_CLOSE) {
 			if (!glink_send_cmd2(GLINK_CLOSE_ACK, cid, 0)) break;
 			if (audio) {
 				glink_gpr_their_cid = 0;
 				adsp_hw_up = false;
+			}
+			if (rpc) {
+				frpc_remote_cid = 0;
+				frpc_peer_closed = true;
+				thread_wakeup((event_t)&frpc_worker_event);
 			}
 			if (router) {
 				qrtr_ready = false;
@@ -452,7 +477,8 @@ static void glink_poll_rx(void)
 			}
 		} else if (cmd == GLINK_RX_INTENT_REQ) {
 			/* The graph's incoming events fit the eight resident 2 KiB intents. */
-			glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, cid, 0);
+			if (rpc) frpc_intent_request(w1);
+			else glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, cid, 0);
 		} else if (cmd == GLINK_RX_DONE || cmd == GLINK_DONE_REUSE) {
 			if (intents) glink_complete_their_intent(intents, w1, cmd == GLINK_DONE_REUSE);
 		} else if (cmd == GLINK_TX_DATA || cmd == GLINK_TX_DATA_CONT) {
@@ -462,6 +488,7 @@ static void glink_poll_rx(void)
 			if (chunk > available - 16) break;
 			step = 16 + roundup(chunk, 8);
 			if (step > available) break;
+			if (rpc) frpc_receive(cmd, w1, r, chunk, left);
 			if (audio && w1 >= 1 && w1 <= 8) {
 				if (cmd == GLINK_TX_DATA) {
 					gpr_rx.used = 0;
