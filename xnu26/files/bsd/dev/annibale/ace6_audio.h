@@ -75,6 +75,7 @@ extern const struct ace6_audio_transport ace6_adsp_transport;
 bool ace6_adsp_glink_open(vm_offset_t smem, vm_offset_t ipcc, uint32_t desc,
     uint32_t tx, uint32_t tx_size, uint32_t rx, uint32_t rx_size);
 bool ace6_adsp_glink_poll(void);
+bool ace6_adsp_glink_watch(uint32_t *generation);
 void ace6_motion_start(void);
 void ace6_motion_poll(void);
 void ace6_motion_stop(void);

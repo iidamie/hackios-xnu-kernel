@@ -244,7 +244,7 @@ rfs_receive(void *ctx __unused, uint32_t node, uint32_t peer, const void *data, 
 		item->length = (uint32_t)len;
 		memcpy(item->data, data, len);
 		rfs_tail = next;
-		thread_wakeup((event_t)&frpc_worker_event);
+		frpc_wake_worker();
 	}
 	lck_mtx_unlock(&rfs_queue_lock);
 }

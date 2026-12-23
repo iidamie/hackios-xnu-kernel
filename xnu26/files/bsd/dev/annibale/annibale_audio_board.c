@@ -59,7 +59,7 @@ static void speaker_wait(unsigned ms);
 static _Atomic bool speaker_stop_requested;
 static _Atomic bool speaker_worker_live;
 static _Atomic bool speaker_return_safe = true;
-static char speaker_wakeup;
+static uint32_t speaker_wakeup;
 static unsigned speaker_rails_requested;
 static bool speaker_handover_seen;
 static bool speaker_crypto_ready;
@@ -210,6 +210,18 @@ static void speaker_wait(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+/* Sample before polling so a doorbell between draining the ring and arming
+ * the wait cannot leave incoming messages for the next timer interval. */
+static void speaker_wait_for_rx(uint32_t seen, unsigned ms)
+{
+	assert_wait_timeout((event_t)&speaker_wakeup, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (speaker_stop_requested || __atomic_load_n(&speaker_wakeup, __ATOMIC_ACQUIRE) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
 static bool speaker_glink_start(void)
 {
 	uint64_t end = xu_uptime_ms() + 5000;
@@ -243,11 +255,14 @@ static int speaker_run(void *ctx)
 		return 1;
 	}
 
+	bool rx_irq = ace6_adsp_glink_watch(&speaker_wakeup);
+	hakios_tl("ace6-speaker: GLINK RX uses %s\n", rx_irq ? "LPASS IPCC" : "timer polling");
 	ace6_adsp_fastrpc_start();
 	uint64_t end = xu_uptime_ms() + 5000;
 	while (!speaker_stop_requested && !ace6_adsp_transport.ready() && xu_uptime_ms() < end) {
+		uint32_t seen = __atomic_load_n(&speaker_wakeup, __ATOMIC_ACQUIRE);
 		if (!speaker_poll_state() || !ace6_adsp_glink_poll()) break;
-		speaker_wait(5);
+		speaker_wait_for_rx(seen, 5);
 	}
 	if (!speaker_stop_requested && ace6_adsp_transport.ready() &&
 	    ace6_audio_playback_start(&ace6_adsp_transport, (void *)pcm_dma.memory, (UINT64_C(1) << 32) | pcm_dma.pa)) {
@@ -258,7 +273,9 @@ static int speaker_run(void *ctx)
 		(void)PE_parse_boot_argn("ace6_mic", &mic_mode, sizeof(mic_mode));
 		bool offer_mic = mic_mode == 1 || mic_mode == 2;
 		uint64_t sample = 0;
-		while (!speaker_stop_requested && ace6_audio_playback_alive() && ace6_adsp_glink_poll()) {
+		while (!speaker_stop_requested && ace6_audio_playback_alive()) {
+			uint32_t seen = __atomic_load_n(&speaker_wakeup, __ATOMIC_ACQUIRE);
+			if (!ace6_adsp_glink_poll()) break;
 			if (offer_mic && ace6_audio_capture_ready()) {
 				offer_mic = false;
 				if (!ace6_audio_mic_publish(&ace6_plq110_mic)) hakios_tl("ace6-mic: device registration failed\n");
@@ -271,7 +288,7 @@ static int speaker_run(void *ctx)
 				if (!speaker_poll_state()) break;
 				sample = now + 250;
 			}
-			speaker_wait(ace6_audio_playback_active() || ace6_audio_capture_active() ? 1 : 25);
+			speaker_wait_for_rx(seen, ace6_audio_playback_active() || ace6_audio_capture_active() ? 1 : 25);
 		}
 	} else {
 		hakios_tl("ace6-speaker: GPR or amplifier initialization incomplete\n");

@@ -38,7 +38,14 @@ static uint64_t frpc_next_intent_us, frpc_ctx_seq;
 static bool frpc_enabled, frpc_open_sent, frpc_open_ack, frpc_peer_closed, frpc_close_ack;
 static uint16_t frpc_remote_cid;
 static _Atomic bool frpc_live, frpc_stop_requested;
-static char frpc_worker_event;
+static uint32_t frpc_worker_event;
+
+static void
+frpc_wake_worker(void)
+{
+	__atomic_add_fetch(&frpc_worker_event, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&frpc_worker_event);
+}
 
 #include "ace6_ssc_rfs.inc"
 
@@ -67,7 +74,7 @@ frpc_receive(uint16_t cmd, uint32_t intent, uint32_t r, uint32_t chunk, uint32_t
 		if (next != frpc_read) {
 			frpc_responses[frpc_write] = rsp;
 			frpc_write = next;
-			thread_wakeup((event_t)&frpc_worker_event);
+			frpc_wake_worker();
 		} else {
 			frpc_peer_closed = true;
 			say("fastrpc: GLINK receive queue overflow\n");
@@ -530,6 +537,7 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 	adsp_fastrpc_sns.buf_ready = true;
 	say("fastrpc: %u PLQ110 registry entries available\n", registry_count);
 	while (!frpc_stop_requested) {
+		uint32_t seen = __atomic_load_n(&frpc_worker_event, __ATOMIC_ACQUIRE);
 		uint64_t now = now_us();
 		rfs_tick(now);
 		if (frpc_channel_ready(now)) {
@@ -555,7 +563,11 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 		} else {
 			assert_wait_timeout((event_t)&frpc_worker_event, THREAD_UNINT, 25, NSEC_PER_MSEC);
 			lck_mtx_unlock(&glink_rx_lock);
-			thread_block(THREAD_CONTINUE_NULL);
+			if (__atomic_load_n(&frpc_worker_event, __ATOMIC_ACQUIRE) != seen) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		}
 	}
 out:
@@ -595,7 +607,7 @@ ace6_adsp_fastrpc_stop(void)
 	if (!frpc_enabled) return;
 	lck_mtx_lock(&glink_rx_lock);
 	frpc_stop_requested = true;
-	thread_wakeup((event_t)&frpc_worker_event);
+	frpc_wake_worker();
 	while (frpc_live) {
 		assert_wait((event_t)&frpc_live, THREAD_UNINT);
 		lck_mtx_unlock(&glink_rx_lock);
