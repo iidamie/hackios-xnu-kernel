@@ -1,6 +1,6 @@
 /*
  * LPASS GLINK/GPR transport adapted from REDMI K90 HakiOS (80ace49).
- * AudioReach and PRM use adsp_apps. SysMon shutdown uses IPCRTR.
+ * Owns the shared queues, channel handshakes, intents and IPCC RX doorbell.
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -8,20 +8,19 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
-#include <pexpert/pexpert.h>
-#include <sys/annibale_qmi.h>
 #include <sys/annibale_qrtr.h>
 #include <sys/param.h>
 #include <sys/errno.h>
-#include "ace6_audio.h"
-#include "Ace6AudioPrm.h"
+#include "ace6_adsp_dma.h"
+#include "ace6_adsp_glink.h"
+#include "ace6_adsp_services.h"
 
 extern const uint8_t *annibale_image_file(const char *, const char *, uint64_t *, int *);
 extern kern_return_t thread_terminate(thread_t);
 extern kern_return_t gic_v3_spi_attach(uint32_t, bool, void (*)(void *, uint32_t), void *);
 extern void gic_v3_spi_detach(uint32_t);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
-#define say(...) hakios_tl("ace6-gpr: " __VA_ARGS__)
+#define say(...) hakios_tl("ace6-adsp-glink: " __VA_ARGS__)
 #define SMEM_SIZE 0x200000u
 #define IPCC_CLIENT_LPASS 3u
 #define IPCC_SIGNAL_GLINK 0u
@@ -48,22 +47,8 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define GLINK_READ_NOTIF          13u
 #define GLINK_SIGNALS            15u
 #define GLINK_DONE_REUSE          14u
-#define ADSP_QRTR_NODE             5u
 #define ADSP_QRTR_CID              4u
-#define SSCTL_SERVICE             43u
-#define SSCTL_ADSP_INSTANCE     0x14u
-#define SSCTL_SHUTDOWN          0x21u
-#define SSCTL_SHUTDOWN_TXN         1u
-#define APM_CMD_GET_SPF_STATE     0x01001021u
-#define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
-#define OP_MEM_MAP                0x0100100cu
-#define OP_MEM_MAP_DONE           0x02001001u
-#define OP_WRITE                  0x0400100au
-#define OP_WRITE_DONE             0x05001004u
-
 static LCK_GRP_DECLARE(aadsp_lck_grp, "ace6-adsp-glink");
-static LCK_MTX_DECLARE(aadsp_gpr_lock, &aadsp_lck_grp);
-static LCK_MTX_DECLARE(aadsp_tx_lock, &aadsp_lck_grp);
 static LCK_MTX_DECLARE(glink_tx_lock, &aadsp_lck_grp);
 static LCK_MTX_DECLARE(glink_rx_lock, &aadsp_lck_grp);
 static LCK_MTX_DECLARE(glink_intent_lock, &aadsp_lck_grp);
@@ -93,17 +78,8 @@ struct glink_intent_pool {
 
 static struct glink_intent_pool glink_gpr_intents;
 static struct glink_intent_pool glink_qrtr_intents;
-static _Atomic uint32_t sysmon_service_port;
-static _Atomic bool sysmon_shutdown_ack;
-static _Atomic uint32_t sysmon_shutdown_reply;
 static uint32_t glink_our_read_at, glink_our_write_at, glink_their_read_at, glink_their_write_at;
 static uint32_t glink_our_q, glink_their_q, glink_our_q_size, glink_their_q_size, glink_tx_write_pos;
-/* Protected by glink_rx_lock, which also covers dispatch. */
-static ace6_audio_event_fn playback_event, capture_event;
-static uint32_t waited_token, waited_request, waited_opcode, waited_words[32], waited_word_count;
-static uint32_t waited_response_src, waited_response_dst;
-static bool waited_done;
-
 static uint64_t now_us(void)
 {
 	uint64_t ns = 0;
@@ -147,7 +123,7 @@ bool
 ace6_adsp_glink_watch(uint32_t *generation)
 {
 	if (!adsp_hw_up || adsp_doorbell_attached) return false;
-	/* The audio worker also services work left by a synchronous GPR poll. */
+	/* The ADSP worker also services work left by a synchronous GPR poll. */
 	lck_mtx_lock(&glink_rx_lock);
 	glink_rx_generation = generation;
 	lck_mtx_unlock(&glink_rx_lock);
@@ -282,58 +258,6 @@ static void glink_queue_intents(uint16_t cid)
 	}
 }
 
-static void handle_incoming_gpr(const uint8_t *data, uint32_t len)
-{
-	if (len < 24) {
-		return;
-	}
-	uint32_t hdr = 0, domains = 0;
-	memcpy(&hdr, data, 4);
-	memcpy(&domains, data + 4, 4);
-	if ((hdr & 0xffu) != 0x60u || (hdr >> 8) != len || (domains & 0xffffu) != 0x0203u) {
-		return;
-	}
-	uint32_t src_port, dst_port, token, opcode;
-	memcpy(&src_port, data + 8, 4);
-	memcpy(&dst_port, data + 12, 4);
-	memcpy(&token, data + 16, 4);
-	memcpy(&opcode, data + 20, 4);
-	const uint8_t *payload = data + 24;
-	uint32_t plen = len - 24;
-
-	lck_mtx_lock(&aadsp_gpr_lock);
-	if (waited_token != 0 && !waited_done && token == waited_token && src_port == waited_response_src &&
-	    dst_port == waited_response_dst) {
-		if (ace6_prm_expected_reply(waited_request)) {
-			uint32_t result[2] = {0};
-			if (plen >= sizeof(result)) memcpy(result, payload, sizeof(result));
-			if (!ace6_prm_reply_completes(waited_request, opcode, result, plen / 4u)) {
-				lck_mtx_unlock(&aadsp_gpr_lock);
-				return;
-			}
-		}
-		waited_opcode = opcode;
-		waited_word_count = MIN(plen / 4u, 32u);
-		if (waited_word_count > 0) {
-			memcpy(waited_words, payload, waited_word_count * 4u);
-		}
-		waited_done = true;
-		lck_mtx_unlock(&aadsp_gpr_lock);
-		return;
-	}
-	ace6_audio_event_fn fn = NULL;
-	if (dst_port == ACE6_AUDIO_PLAYBACK_PORT) fn = playback_event;
-	if (dst_port == ACE6_AUDIO_CAPTURE_PORT) fn = capture_event;
-	if (waited_token != 0 && fn == NULL) {
-		say("unmatched GPR src %#x dst %#x token %u opcode %#x bytes %u; waiting src %#x dst %#x token %u\n",
-		    src_port, dst_port, token, opcode, len, waited_response_src, waited_response_dst, waited_token);
-	}
-	lck_mtx_unlock(&aadsp_gpr_lock);
-	if (fn != NULL) {
-		(void)fn(src_port, dst_port, opcode, token, payload, plen);
-	}
-}
-
 static void glink_poll_rx(void);
 
 /* Remote GLINK intents retain their advertised capacity until RX_DONE. */
@@ -460,7 +384,8 @@ static void glink_qrtr_announce_intents(void)
 	}
 }
 
-#include "ace6_adsp_fastrpc.inc"
+#include "ace6_adsp_gpr.inc"
+#include "fastrpc/ace6_adsp_fastrpc.inc"
 
 static void glink_poll_rx(void)
 {
@@ -481,10 +406,10 @@ static void glink_poll_rx(void)
 		uint32_t w0 = glink_q_read32(glink_their_q, glink_their_q_size, r);
 		uint32_t w1 = glink_q_read32(glink_their_q, glink_their_q_size, r + 4);
 		uint16_t cmd = (uint16_t)w0, cid = (uint16_t)(w0 >> 16);
-		bool audio = cid != 0 && cid == glink_gpr_their_cid;
+		bool gpr = cid != 0 && cid == glink_gpr_their_cid;
 		bool router = cid != 0 && cid == qrtr_remote_cid;
 		bool rpc = cid != 0 && cid == frpc_remote_cid;
-		struct glink_intent_pool *intents = audio ? &glink_gpr_intents : router ? &glink_qrtr_intents :
+		struct glink_intent_pool *intents = gpr ? &glink_gpr_intents : router ? &glink_qrtr_intents :
 		    rpc ? &frpc_intents : NULL;
 		uint32_t step = 8;
 		if (cmd == GLINK_VERSION) {
@@ -493,13 +418,13 @@ static void glink_poll_rx(void)
 			uint32_t length = w1 & 0xffffu;
 			step += roundup(length, 8);
 			if (step > available) break;
-			if (!gpr_closing && cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR") ||
+			if (cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR") ||
 			    (frpc_enabled && length == sizeof(FRPC_CHAN)))) {
 				char name[sizeof(FRPC_CHAN)] = {0};
 				for (uint32_t i = 0; i < length; i++) {
 					smem_peek(glink_their_q + ((r + 8 + i) % glink_their_q_size), &name[i], 1);
 				}
-				if (memcmp(name, "adsp_apps", sizeof("adsp_apps")) == 0 &&
+				if (!gpr_closing && memcmp(name, "adsp_apps", sizeof("adsp_apps")) == 0 &&
 				    glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) {
 					glink_gpr_their_cid = cid;
 					if (!glink_gpr_our_cid && glink_send_open(2, name)) glink_gpr_our_cid = 2;
@@ -527,9 +452,8 @@ static void glink_poll_rx(void)
 			frpc_close_ack = true;
 		} else if (cmd == GLINK_CLOSE) {
 			if (!glink_send_cmd2(GLINK_CLOSE_ACK, cid, 0)) break;
-			if (audio) {
+			if (gpr) {
 				glink_gpr_their_cid = 0;
-				adsp_hw_up = false;
 			}
 			if (rpc) {
 				frpc_remote_cid = 0;
@@ -566,7 +490,7 @@ static void glink_poll_rx(void)
 			step = 16 + roundup(chunk, 8);
 			if (step > available) break;
 			if (rpc) frpc_receive(cmd, w1, r, chunk, left);
-			if (audio && w1 >= 1 && w1 <= 8) {
+			if (gpr && w1 >= 1 && w1 <= 8) {
 				if (cmd == GLINK_TX_DATA) {
 					gpr_rx.used = 0;
 					gpr_rx.intent = w1;
@@ -624,13 +548,13 @@ static void glink_poll_rx(void)
 		if (attach_router || router_bytes) break;
 		smem_peek(glink_their_write_at, &w, 4);
 	}
-	/* Keep delivery ordered across the audio worker and synchronous GPR polls.
+	/* Keep delivery ordered across the ADSP worker and synchronous GPR polls.
 	 * The RX gate also keeps the reassembly buffer owned until QRTR returns. */
 	bool dispatch = attach_router || router_bytes;
 	glink_qrtr_dispatching = dispatch;
 	if (dispatch) {
 		lck_mtx_unlock(&glink_rx_lock);
-		if (attach_router) annibale_qrtr_attach_node(ADSP_QRTR_NODE, glink_qrtr_send);
+		if (attach_router) annibale_qrtr_attach_node(ACE6_ADSP_QRTR_NODE, glink_qrtr_send);
 		if (router_bytes) annibale_qrtr_input(qrtr_rx.data, router_bytes);
 		lck_mtx_lock(&glink_rx_lock);
 		glink_qrtr_dispatching = false;
@@ -641,137 +565,6 @@ static void glink_poll_rx(void)
 		glink_wake_rx(glink_rx_generation);
 	lck_mtx_unlock(&glink_rx_lock);
 }
-static bool glink_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
-    uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words)
-{
-	if (pkt == NULL || len < 24 || len > 544 || !adsp_hw_up ||
-	    glink_our_q == 0 || glink_gpr_our_cid == 0 || glink_gpr_their_cid == 0) {
-		return false;
-	}
-	lck_mtx_lock(&aadsp_tx_lock);
-	const uint8_t *bytes = (const uint8_t *)pkt;
-	uint32_t token = 0, request_opcode = 0, request_src = 0, request_dst = 0;
-	memcpy(&request_src, bytes + 8, 4);
-	memcpy(&request_dst, bytes + 12, 4);
-	memcpy(&token, bytes + 16, 4);
-	memcpy(&request_opcode, bytes + 20, 4);
-	bool sent = false;
-
-	lck_mtx_lock(&aadsp_gpr_lock);
-	if (wait_ms > 0) {
-		waited_token = token;
-		waited_request = request_opcode;
-		waited_done = false;
-		waited_opcode = 0;
-		waited_word_count = 0;
-		waited_response_src = request_dst;
-		waited_response_dst = request_src;
-	}
-	lck_mtx_unlock(&aadsp_gpr_lock);
-
-	ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
-
-	if (adsp_hw_up && glink_our_q != 0 && glink_gpr_our_cid != 0) {
-		uint8_t tx[560];
-		uint32_t iid = 0;
-		if (16u + len <= sizeof(tx) &&
-		    glink_take_their_intent(&glink_gpr_intents, glink_gpr_our_cid, len, &iid)) {
-			uint32_t w0 = GLINK_TX_DATA | ((uint32_t)glink_gpr_our_cid << 16);
-			uint32_t left = 0;
-			memcpy(tx + 0, &w0, 4);
-			memcpy(tx + 4, &iid, 4);
-			memcpy(tx + 8, &len, 4);
-			memcpy(tx + 12, &left, 4);
-			memcpy(tx + 16, bytes, len);
-			sent = glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, tx, 16u + len);
-			if (!sent) {
-				glink_complete_their_intent(&glink_gpr_intents, iid, true);
-				say("GPR queue full request %#x token %u intent %u bytes %u\n", request_opcode, token, iid, len);
-			}
-		} else {
-			say("GPR intent unavailable request %#x token %u bytes %u\n", request_opcode, token, len);
-		}
-	}
-	if (!sent) {
-		lck_mtx_lock(&aadsp_gpr_lock);
-		waited_token = 0;
-		lck_mtx_unlock(&aadsp_gpr_lock);
-		lck_mtx_unlock(&aadsp_tx_lock);
-		return false;
-	}
-	if (wait_ms == 0) {
-		lck_mtx_unlock(&aadsp_tx_lock);
-		return true;
-	}
-
-	uint64_t t0 = now_us();
-	bool ok = false;
-	while (adsp_hw_up && now_us() - t0 < (uint64_t)wait_ms * 1000ULL) {
-		if (adsp_hw_up) {
-			glink_poll_rx();
-		}
-		lck_mtx_lock(&aadsp_gpr_lock);
-		if (waited_done) {
-			if (rsp_opcode != NULL) {
-				*rsp_opcode = waited_opcode;
-			}
-			if (rsp_words != NULL && max_words > 0) {
-				memcpy(rsp_words, waited_words, MIN(waited_word_count, max_words) * 4u);
-			}
-			waited_token = 0;
-			ok = waited_opcode == ACE6_GPR_BASIC_RESULT && waited_word_count >= 2 &&
-			    waited_words[0] == request_opcode && waited_words[1] == 0;
-			if (request_opcode == APM_CMD_GET_SPF_STATE)
-				ok = waited_opcode == APM_CMD_RSP_GET_SPF_STATE && waited_word_count >= 1;
-			else if (request_opcode == OP_MEM_MAP)
-				ok = waited_opcode == OP_MEM_MAP_DONE && waited_word_count >= 1;
-			else if (request_opcode == OP_WRITE)
-				ok = waited_opcode == OP_WRITE_DONE && waited_word_count >= 8;
-			else if (ace6_prm_expected_reply(request_opcode))
-				ok = ace6_prm_reply_succeeded(request_opcode, waited_opcode, waited_words, waited_word_count);
-			lck_mtx_unlock(&aadsp_gpr_lock);
-			break;
-		}
-		lck_mtx_unlock(&aadsp_gpr_lock);
-		sleep_us(200);
-	}
-	lck_mtx_lock(&aadsp_gpr_lock);
-	if (!ok) {
-		say("GPR wait failed request %#x token %u matched %u rsp %#x words %u first %#x second %#x elapsed %llu us\n",
-		    request_opcode, token, waited_done, waited_opcode, waited_word_count,
-		    waited_word_count > 0 ? waited_words[0] : 0, waited_word_count > 1 ? waited_words[1] : 0,
-		    now_us() - t0);
-	} else if (request_opcode == APM_CMD_GET_SPF_STATE) {
-		say("GPR state reply token %u elapsed %llu us\n", token, now_us() - t0);
-	}
-	waited_token = 0;
-	lck_mtx_unlock(&aadsp_gpr_lock);
-	lck_mtx_unlock(&aadsp_tx_lock);
-	return ok;
-}
-
-static void glink_set_event(uint32_t port, ace6_audio_event_fn handler)
-{
-	lck_mtx_lock(&glink_rx_lock);
-	if (port == ACE6_AUDIO_PLAYBACK_PORT) playback_event = handler;
-	if (port == ACE6_AUDIO_CAPTURE_PORT) capture_event = handler;
-	lck_mtx_unlock(&glink_rx_lock);
-}
-
-static bool glink_gpr_ready(void)
-{
-	bool ready = false;
-	lck_mtx_lock(&glink_intent_lock);
-	ready = glink_gpr_intents.head != NULL;
-	lck_mtx_unlock(&glink_intent_lock);
-	return adsp_hw_up && glink_our_q != 0 && glink_gpr_our_cid != 0 && glink_gpr_their_cid != 0 && gpr_open_ack && ready;
-}
-
-
-const struct ace6_audio_transport ace6_adsp_transport = {
-	glink_gpr_ready, glink_gpr_send, glink_set_event
-};
-
 bool
 ace6_adsp_glink_open(vm_offset_t smem, vm_offset_t ipcc, uint32_t desc,
     uint32_t tx, uint32_t tx_size, uint32_t rx, uint32_t rx_size)
@@ -811,17 +604,16 @@ ace6_adsp_glink_abort(void)
 	adsp_hw_up = false;
 }
 
-static void
-glink_close_audio(void)
+void
+ace6_adsp_glink_close_gpr(void)
 {
-	/* The playback feeder has exited and there are no remaining senders. */
-	adsp_hw_up = false;
+	/* The GPR clients have drained their senders. Other channels stay live. */
 	gpr_closing = true;
 	uint16_t cid = glink_gpr_our_cid;
-	if (cid) {
+	if (cid && adsp_hw_up) {
 		bool sent = glink_send_cmd2(GLINK_CLOSE, cid, 0);
 		uint64_t deadline = now_us() + 500000;
-		while (sent && (!gpr_close_ack || glink_gpr_their_cid) && now_us() < deadline) {
+		while (sent && adsp_hw_up && (!gpr_close_ack || glink_gpr_their_cid) && now_us() < deadline) {
 			glink_poll_rx();
 			if (!gpr_close_ack || glink_gpr_their_cid) sleep_us(500);
 		}
@@ -829,86 +621,25 @@ glink_close_audio(void)
 	}
 	glink_gpr_our_cid = 0;
 	glink_gpr_their_cid = 0;
-	while (glink_gpr_intents.head) {
-		glink_complete_their_intent(&glink_gpr_intents, glink_gpr_intents.head->id, false);
-	}
+	gpr_open_ack = false;
 }
 
-static void sysmon_server(__unused void *context, bool arrived, uint32_t service, uint32_t version,
-    uint32_t instance, uint32_t node, uint32_t port)
+bool
+ace6_adsp_glink_qrtr_ready(void)
 {
-	if (service == SSCTL_SERVICE && version == 2 && instance == SSCTL_ADSP_INSTANCE && node == ADSP_QRTR_NODE) {
-		sysmon_service_port = arrived ? port : 0;
-	}
-}
-
-static void sysmon_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
-{
-	const uint8_t *message = data;
-	if (node != ADSP_QRTR_NODE || port != sysmon_service_port || length < QMI_HEADER_SIZE ||
-	    message[3] != SSCTL_SHUTDOWN || message[4] != 0 ||
-	    (size_t)(message[5] | (message[6] << 8)) != length - QMI_HEADER_SIZE) return;
-	if (message[0] == QMI_INDICATION && length == QMI_HEADER_SIZE) {
-		sysmon_shutdown_ack = true;
-	} else if (message[0] == QMI_RESPONSE && message[1] == SSCTL_SHUTDOWN_TXN && message[2] == 0 &&
-	    length == QMI_HEADER_SIZE + 7 && message[7] == 2 && message[8] == 4 && message[9] == 0) {
-		/* Standard QMI result TLV 0x02: two little-endian u16 values. Zero is reserved for no reply. */
-		uint32_t result = message[10] | ((uint32_t)message[11] << 8);
-		uint32_t error = message[12] | ((uint32_t)message[13] << 8);
-		sysmon_shutdown_reply = result || error ? (error << 16) | 2u : 1u;
-	}
-}
-
-bool ace6_adsp_sysmon_stop(bool (*shutdown_ack)(void))
-{
-	glink_close_audio();
-	if (!qrtr_ready) return false;
-	sysmon_service_port = 0;
-	sysmon_shutdown_ack = false;
-	sysmon_shutdown_reply = 0;
-	bool confirmed = false;
-	struct annibale_qrtr_port *sysmon_port = annibale_qrtr.open(sysmon_receive, sysmon_server, NULL);
-	if (!sysmon_port) return false;
-	if (annibale_qrtr.lookup(sysmon_port, SSCTL_SERVICE, 2, SSCTL_ADSP_INSTANCE) != 0) goto out;
-	annibale_qrtr_fresh();
-	uint64_t deadline = now_us() + 500000;
-	while (!sysmon_service_port && qrtr_ready && now_us() < deadline) {
-		glink_poll_rx();
-		sleep_us(1000);
-	}
-	if (!sysmon_service_port) {
-		say("SSCTL service unavailable\n");
-		goto out;
-	}
-	static const uint8_t request[QMI_HEADER_SIZE] = { QMI_REQUEST, SSCTL_SHUTDOWN_TXN, 0, SSCTL_SHUTDOWN, 0, 0, 0 };
-	int error = annibale_qrtr.send(sysmon_port, ADSP_QRTR_NODE, sysmon_service_port, request, sizeof(request));
-	if (error) {
-		say("SSCTL shutdown request failed: %d\n", error);
-		goto out;
-	}
-	deadline = now_us() + 2000000;
-	do {
-		if (qrtr_ready) glink_poll_rx();
-		/* PLQ110 supplies shutdown-ack. As in qcom_sysmon, that event or the ready
-		 * indication establishes completion independently of the QMI response. */
-		confirmed |= sysmon_shutdown_ack || (shutdown_ack && shutdown_ack());
-		if (confirmed && sysmon_shutdown_reply) break;
-		sleep_us(1000);
-	} while (now_us() < deadline);
-	say("SSCTL shutdown response=%u error=%u ready=%u\n", sysmon_shutdown_reply & 0xffffu,
-	    sysmon_shutdown_reply >> 16, confirmed);
-out:
-	annibale_qrtr.close(sysmon_port);
-	return confirmed;
+	return adsp_hw_up && qrtr_ready;
 }
 
 void
 ace6_adsp_glink_close(void)
 {
-	glink_close_audio();
+	adsp_hw_up = false;
 	adsp_doorbell_unwatch();
 	qrtr_ready = false;
-	if (qrtr_attached) annibale_qrtr_attach_node(ADSP_QRTR_NODE, NULL);
+	if (qrtr_attached) annibale_qrtr_attach_node(ACE6_ADSP_QRTR_NODE, NULL);
+	while (glink_gpr_intents.head) {
+		glink_complete_their_intent(&glink_gpr_intents, glink_gpr_intents.head->id, false);
+	}
 	while (glink_qrtr_intents.head) {
 		glink_complete_their_intent(&glink_qrtr_intents, glink_qrtr_intents.head->id, false);
 	}

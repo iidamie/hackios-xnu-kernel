@@ -1,8 +1,8 @@
 /* Host regression for AudioReach capture completions, DMA bounds and HAL reads. */
 #include <assert.h>
 #include <stdio.h>
-#include "../../xnu26/files/bsd/dev/annibale/Ace6AudioCapture.h"
-#include "../../xnu26/files/bsd/dev/annibale/PLQ110MicRoute.h"
+#include "../../xnu26/files/bsd/dev/annibale/audio/Ace6AudioCapture.h"
+#include "../../xnu26/files/bsd/dev/annibale/audio/PLQ110MicRoute.h"
 
 /* Model complete 20 ms DSP deliveries and an equally clocked HAL. The
  * first read may race a delivery. Once started every request must fit. */

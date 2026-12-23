@@ -321,7 +321,7 @@ ace6_audio_capture_start(const struct ace6_audio_capture_client *client)
 	capture_reply_error.opcode = 0;
 	memset(capture_slots, 0, sizeof(capture_slots));
 	/* Flush dirty lines left by initialization of the shared DMA mapping. */
-	ace6_audio_dma_publish(reach_buffer + ACE6_CAPTURE_DMA_OFFSET, ACE6_CAPTURE_DMA_LIMIT - ACE6_CAPTURE_DMA_OFFSET);
+	ace6_adsp_dma_publish(reach_buffer + ACE6_CAPTURE_DMA_OFFSET, ACE6_CAPTURE_DMA_LIMIT - ACE6_CAPTURE_DMA_OFFSET);
 	/* PLQ110 starts the DSP graph before powering up the capture widgets. */
 	bool started = client->prepare_input() && capture_build_graphs() && client->start_input();
 	if (started) {

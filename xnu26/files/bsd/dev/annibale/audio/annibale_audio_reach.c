@@ -21,6 +21,7 @@
 #include <sys/board/audio.h>
 #include <vm/memory_types.h>
 #include "ace6_audio.h"
+#include "../adsp/ace6_adsp_dma.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -329,7 +330,7 @@ reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char *descr,
 			for (uint32_t i = 0; i < payload_len; i++) {
 				reach_buffer[CMD_OFFSET + i] = p.buf[40 + i];
 			}
-			ace6_audio_dma_publish(reach_buffer + CMD_OFFSET, payload_len);
+			ace6_adsp_dma_publish(reach_buffer + CMD_OFFSET, payload_len);
 			uint64_t at_addr = dsp_address + CMD_OFFSET;
 			uint32_t hdr[4] = {
 				(uint32_t)at_addr,
@@ -605,7 +606,7 @@ send_audio_period(uint32_t slot)
 	struct gpr_pkt p;
 	uint64_t period_addr = dsp_address + (uint64_t)slot * PERIOD_BYTES;
 
-	ace6_audio_dma_publish(reach_buffer + slot * PERIOD_BYTES, PERIOD_BYTES);
+	ace6_adsp_dma_publish(reach_buffer + slot * PERIOD_BYTES, PERIOD_BYTES);
 	gpr_begin(&p, OUR_PORT, IID_PLAY_SHMEM, OP_WRITE);
 	gpr_put32(&p, (uint32_t)period_addr);
 	gpr_put32(&p, (uint32_t)(period_addr >> 32));
@@ -691,7 +692,7 @@ queue_audio_period_async(uint32_t slot)
 	struct gpr_pkt p;
 	uint64_t period_addr = dsp_address + (uint64_t)slot * PERIOD_BYTES;
 
-	ace6_audio_dma_publish(reach_buffer + slot * PERIOD_BYTES, PERIOD_BYTES);
+	ace6_adsp_dma_publish(reach_buffer + slot * PERIOD_BYTES, PERIOD_BYTES);
 	gpr_begin(&p, OUR_PORT, IID_PLAY_SHMEM, OP_WRITE);
 	gpr_put32(&p, (uint32_t)period_addr);
 	gpr_put32(&p, (uint32_t)(period_addr >> 32));

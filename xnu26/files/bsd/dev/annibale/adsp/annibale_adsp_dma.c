@@ -1,10 +1,25 @@
-/* PLQ110 audio-ion streams and a single owned AudioReach IOVA window. */
+/* PLQ110 ADSP DMA domains for AudioReach and FastRPC. */
+#include <kern/clock.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <vm/memory_types.h>
+#include <vm/vm_kern.h>
+#include "ace6_adsp_dma.h"
+#include "ArmSmmu4K.inc"
+#include "ArmSmmu4KContext.inc"
+#include "../annibale_apps_smmu_private.h"
+
+extern void hakios_tl(const char *, ...) __printflike(1, 2);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
+extern uint64_t kvtophys(vm_offset_t);
 #include "ArmSmmu4KContext.h"
-#include "annibale_apps_smmu_private.h"
 
 #define PCM_BYTES 0x10000u
-#define PCM_TABLE_BYTES 0x4000u
-#define PCM_ALLOCATION (PCM_BYTES + PCM_TABLE_BYTES)
+#define ADSP_DMA_TABLE_BYTES 0x4000u
+#define PCM_ALLOCATION (PCM_BYTES + ADSP_DMA_TABLE_BYTES)
 #define APPS_SMMU_BYTES 0x100000u
 #define SMR(slot) (0x800u + 4u * (slot))
 #define S2CR(slot) (0xc00u + 4u * (slot))
@@ -21,7 +36,7 @@ struct adsp_dma_domain {
 extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
 
 void
-ace6_audio_dma_publish(const volatile void *address, uint32_t size)
+ace6_adsp_dma_publish(const volatile void *address, uint32_t size)
 {
 	vm_offset_t va = (vm_offset_t)address;
 	for (vm_offset_t line = va & ~(vm_offset_t)63; line < va + size; line += 64) {
@@ -155,7 +170,7 @@ adsp_dma_routes_start(struct adsp_dma_domain *dma, const uint16_t streams[4])
 	const ArmSmmu4KRange range = { dma->iova, dma->pa, dma->bytes, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2 };
 	ArmSmmu4KResult tables;
 	ArmSmmu4KStatus status = ArmSmmu4KBuild(&cfg, &range, 1, (void *)(dma->memory + dma->bytes),
-	    PCM_TABLE_BYTES / 4096, &tables);
+	    ADSP_DMA_TABLE_BYTES / 4096, &tables);
 	if (status) {
 		hakios_tl("ace6-adsp-dma: page table build failed (%u)\n", status);
 		return false;
@@ -167,7 +182,7 @@ adsp_dma_routes_start(struct adsp_dma_domain *dma, const uint16_t streams[4])
 		hakios_tl("ace6-adsp-dma: context encoding failed (%u)\n", status);
 		return false;
 	}
-	ace6_audio_dma_publish((void *)dma->memory, (dma->bytes + PCM_TABLE_BYTES));
+	ace6_adsp_dma_publish((void *)dma->memory, (dma->bytes + ADSP_DMA_TABLE_BYTES));
 	dma->saved = adsp_dma_context_read(dma);
 	dma->context_written = true;
 	adsp_dma_context_program(dma, &image);
@@ -222,8 +237,8 @@ adsp_dma_detach(struct adsp_dma_domain *dma)
 static const uint16_t pcm_streams[] = { 0x1001, 0x1081, 0x1041, 0x1061 };
 static struct adsp_dma_domain pcm_dma;
 
-static bool
-pcm_dma_start(void)
+bool
+ace6_adsp_pcm_dma_start(volatile uint8_t **memory, uint64_t *address)
 {
 	uint64_t low = 0, mb = 0;
 	if (!PE_parse_boot_argn("lowdma", &low, sizeof(low)) ||
@@ -239,10 +254,14 @@ pcm_dma_start(void)
 	annibale_apps_smmu_lock();
 	bool ready = adsp_dma_routes_start(&pcm_dma, pcm_streams);
 	annibale_apps_smmu_unlock();
+	if (ready) {
+		*memory = (volatile uint8_t *)pcm_dma.memory;
+		*address = (UINT64_C(1) << 32) | pcm_dma.iova;
+	}
 	return ready;
 }
 
-static void pcm_dma_report_fault(void)
+void ace6_adsp_pcm_dma_report_fault(void)
 {
 	uint32_t cb = pcm_dma.cb;
 	hakios_tl("ace6-speaker: SMMU CB%u FSR=%x FSYNR=%x FAR=%#llx GFSR=%x GFSYNR=%x/%x/%x\n",
@@ -250,12 +269,13 @@ static void pcm_dma_report_fault(void)
 	    adsp_dma_rd(&pcm_dma, 0x48), adsp_dma_rd(&pcm_dma, 0x50), adsp_dma_rd(&pcm_dma, 0x54), adsp_dma_rd(&pcm_dma, 0x58));
 }
 
-static bool
-pcm_dma_release(void)
+bool
+ace6_adsp_pcm_dma_release(void)
 {
 	if (!adsp_dma_detach(&pcm_dma)) return false;
 	if (pcm_dma.memory) ml_io_unmap(pcm_dma.memory, PCM_ALLOCATION);
 	if (pcm_dma.smmu) ml_io_unmap(pcm_dma.smmu, APPS_SMMU_BYTES);
+	pcm_dma = (struct adsp_dma_domain){ 0 };
 	return true;
 }
 
@@ -265,7 +285,7 @@ pcm_dma_release(void)
 static const uint16_t fastrpc_streams[] = { 0x1004, 0x1084, 0x1044, 0x1064 };
 static struct adsp_dma_domain fastrpc_dma;
 #define FASTRPC_DMA_BYTES (2u * ACE6_FASTRPC_SLOT_BYTES)
-#define FASTRPC_DMA_ALLOCATION (FASTRPC_DMA_BYTES + PCM_TABLE_BYTES)
+#define FASTRPC_DMA_ALLOCATION (FASTRPC_DMA_BYTES + ADSP_DMA_TABLE_BYTES)
 
 bool
 ace6_fastrpc_dma_start(vm_offset_t *memory, uint64_t *iova)
@@ -298,12 +318,13 @@ ace6_fastrpc_dma_start(vm_offset_t *memory, uint64_t *iova)
 	return ready;
 }
 
-static bool
-fastrpc_dma_release(void)
+bool
+ace6_fastrpc_dma_release(void)
 {
 	struct adsp_dma_domain *dma = &fastrpc_dma;
 	if (!adsp_dma_detach(dma)) return false;
 	if (dma->memory) kmem_free(kernel_map, dma->memory, FASTRPC_DMA_ALLOCATION);
 	if (dma->smmu) ml_io_unmap(dma->smmu, APPS_SMMU_BYTES);
+	*dma = (struct adsp_dma_domain){ 0 };
 	return true;
 }

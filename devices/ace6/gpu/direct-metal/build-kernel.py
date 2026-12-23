@@ -52,7 +52,7 @@ def compile_unit(unit, args, config, database):
         if path.suffix == ".c":
             flags.extend(("-include", "vm/vm_kern_xnu.h"))
         flags.extend(("-Dannibale_tl=hakios_tl", "-Dannibale_battery_temperature=hakios_battery_temperature"))
-        if path.name == "annibale_audio_board.c":
+        if path.name in {"annibale_adsp.c", "annibale_adsp_dma.c"}:
             flags.append(f"-I{BOARD / 'power'}")
         if path.name == "mhi_pcie_power.c":
             flags.append(f"-I{BOARD / 'power'}")
@@ -60,6 +60,8 @@ def compile_unit(unit, args, config, database):
             flags.append("-Dannibale_cpufreq_touched=ace6_gpu_touch_last")
         if unit in config["wifi_units"] and unit not in config["xnu_recipes"]:
             flags.extend(("-include", str(BOARD / "wifi/K90Namespace.h")))
+    if unit in {"bsd/dev/board/drivers.c", "loader_return.c"}:
+        flags.append(f"-I{SOURCE / 'bsd'}")
     for option, name in (
         (args.full_performance, "ACE6_FULL_PERFORMANCE"),
         (args.wifi_source, "ACE6_WIFI"),

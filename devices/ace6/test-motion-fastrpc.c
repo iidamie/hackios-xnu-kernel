@@ -41,10 +41,10 @@ static void frpc_cache(uint64_t va, uint32_t bytes, bool publish)
 	(void)publish;
 }
 
-#include "../../xnu26/files/bsd/dev/annibale/ace6_fastrpc_rpc.inc"
+#include "../../xnu26/files/bsd/dev/annibale/adsp/fastrpc/ace6_fastrpc_rpc.inc"
 #define ACE6_SSC_RFS_HOST_TEST
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
-#include "../../xnu26/files/bsd/dev/annibale/ace6_ssc_rfs.inc"
+#include "../../xnu26/files/bsd/dev/annibale/adsp/rfs/ace6_ssc_rfs.inc"
 
 static void
 test_invoke(void)

@@ -18,7 +18,7 @@
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
 
-extern void ace6_adsp_speaker_init(void);
+#include <sys/ace6_adsp.h>
 extern void ace6_haptics_init(void);
 extern void ace6_torch_init(void);
 #include <sys/board/input.h>
@@ -177,7 +177,10 @@ hakios_drivers_init(void)
 	if (hakios_board_has(HAKIOS_HAS_GPU_A830)) {
 		annibale_iris_init();  /* SM8750 Iris VPU: hardware starts only when a codec session opens */
 	}
-	ace6_adsp_speaker_init();
+	static const struct ace6_adsp_client *const ace6_adsp_clients[] = {
+		&ace6_adsp_motion_client, &ace6_adsp_audio_client,
+	};
+	ace6_adsp_init(ace6_adsp_clients, sizeof(ace6_adsp_clients) / sizeof(ace6_adsp_clients[0]));
 	ace6_haptics_init();
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */

@@ -12,7 +12,9 @@
 #include <sys/proc.h>
 #include <sys/systm.h>
 #include "Ace6SscProtobuf.h"
-#include "ace6_audio.h"
+#include <sys/ace6_adsp.h>
+#include "../adsp/ace6_adsp_services.h"
+#include "../adsp/ace6_adsp_dma.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
@@ -178,8 +180,8 @@ send_request(uint32_t port, struct motion_request request)
 	return qmi_len ? annibale_qrtr.send(motion_port, SSC_NODE, port, qmi, qmi_len) : EMSGSIZE;
 }
 
-/* The audio worker owns motion_port and runs start, poll and stop serially. */
-void
+/* The ADSP worker owns motion_port and runs start, poll and stop serially. */
+static void
 ace6_motion_poll(void)
 {
 	if (!motion_port) return;
@@ -213,7 +215,7 @@ ace6_motion_poll(void)
 	}
 }
 
-bool
+static bool
 ace6_motion_service_online(void)
 {
 	lck_mtx_lock(&motion_lock);
@@ -262,16 +264,23 @@ static const struct cdevsw motion_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0,
 };
 
-void
-ace6_motion_start(void)
+static void ace6_motion_stop(void);
+
+static bool
+ace6_motion_enabled(void)
 {
 	uint32_t requested = 0;
-	if (!PE_parse_boot_argn("ace6_motion", &requested, sizeof(requested)) || requested != 1 || motion_port) return;
+	return PE_parse_boot_argn("ace6_motion", &requested, sizeof(requested)) && requested == 1;
+}
+
+static bool
+ace6_motion_start(void)
+{
 	motion_port = annibale_qrtr.open(motion_receive, motion_server, NULL);
 	if (!motion_port || annibale_qrtr.lookup(motion_port, SSC_SERVICE, SSC_VERSION, 0) != 0) {
 		hakios_tl("ace6-motion: SSC lookup registration failed\n");
 		ace6_motion_stop();
-		return;
+		return false;
 	}
 	motion_major = cdevsw_add(-1, &motion_cdevsw);
 	if (motion_major >= 0) {
@@ -280,12 +289,17 @@ ace6_motion_start(void)
 	if (!motion_node) {
 		hakios_tl("ace6-motion: snapshot device registration failed\n");
 		ace6_motion_stop();
-		return;
+		return false;
+	}
+	if (!ace6_adsp_fastrpc_start(ace6_motion_service_online)) {
+		ace6_motion_stop();
+		return false;
 	}
 	ace6_motion_poll();
+	return true;
 }
 
-void
+static void
 ace6_motion_stop(void)
 {
 	if (!motion_port && !motion_node && motion_major < 0) return;
@@ -302,3 +316,25 @@ ace6_motion_stop(void)
 	}
 	if (motion_major >= 0 && cdevsw_remove(motion_major, &motion_cdevsw) == motion_major) motion_major = -1;
 }
+
+static unsigned
+motion_client_poll(void)
+{
+	ace6_motion_poll();
+	return 25;
+}
+
+static void
+motion_client_stop(void)
+{
+	ace6_adsp_fastrpc_stop();
+	ace6_motion_stop();
+}
+
+const struct ace6_adsp_client ace6_adsp_motion_client = {
+	.enabled = ace6_motion_enabled,
+	.start = ace6_motion_start,
+	.poll = motion_client_poll,
+	.stop = motion_client_stop,
+	.release = ace6_fastrpc_dma_release,
+};

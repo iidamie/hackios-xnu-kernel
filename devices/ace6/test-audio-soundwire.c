@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../xnu26/files/bsd/dev/annibale/PLQ110MicRoute.h"
+#include "../../xnu26/files/bsd/dev/annibale/audio/PLQ110MicRoute.h"
 
 enum { MIC_SWR };
 #define NSEC_PER_USEC 1000u
@@ -101,8 +101,8 @@ mic_update(unsigned window, uint16_t reg, uint32_t mask, uint32_t value)
 	return (mic_read(window, reg) & mask) == (value & mask);
 }
 
-#include "../../xnu26/files/bsd/dev/annibale/annibale_audio_mic_swr.inc"
-#include "../../xnu26/files/bsd/dev/annibale/annibale_audio_mic_wcd.inc"
+#include "../../xnu26/files/bsd/dev/annibale/audio/annibale_audio_mic_swr.inc"
+#include "../../xnu26/files/bsd/dev/annibale/audio/annibale_audio_mic_wcd.inc"
 
 static void
 test_handset_route(void)
