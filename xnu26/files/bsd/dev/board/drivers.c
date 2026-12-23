@@ -20,6 +20,7 @@
 
 extern void ace6_adsp_speaker_init(void);
 extern void ace6_haptics_init(void);
+extern void ace6_torch_init(void);
 #include <sys/board/input.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
@@ -190,9 +191,7 @@ hakios_drivers_init(void)
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}
-	if (CONFIG_TORCH) {
-		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
-	}
+	ace6_torch_init();
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}

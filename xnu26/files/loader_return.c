@@ -83,7 +83,8 @@ extern void hakios_ace6_usb_stop(void);
 extern bool hakios_ace6_usb_quiesce(void);
 extern void hakios_ace6_s3910_stop(void);
 extern void hakios_ace6_s3910_quiesce(void);
-extern void hakios_torch_quiesce(void);
+extern bool ace6_torch_prepare_return(void);
+extern void ace6_torch_stop_for_return(void);
 extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
@@ -638,6 +639,7 @@ loader_return(void)
 		loader_reset_unquiesced();
 	}
 	if (!ace6_haptics_prepare_return()) loader_reset_unquiesced();
+	if (!ace6_torch_prepare_return()) loader_reset_unquiesced();
 	if (!ace6_ufs_finish()) loader_reset_unquiesced();
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
@@ -696,7 +698,6 @@ loader_return(void)
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
 	hakios_ace6_s3910_quiesce();   /* restore the S3910 session, if it was enabled */
-	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
 	if (!MiniIOMobileFramebufferQuiesce()) loader_reset_unquiesced();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
 	if (!gpu_safe) loader_reset_unquiesced();
@@ -741,6 +742,7 @@ loader_checkpoint(uint64_t n)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (loader_stub_slot[2] == n) {
 		if (!hakios_ace6_gpu_probe_prepare_return() || !ace6_haptics_prepare_return() ||
+		    !ace6_torch_prepare_return() ||
 		    !ace6_ufs_finish() || !direct_gpu_quiesce()) {
 			loader_reset_unquiesced();
 		}
@@ -865,6 +867,7 @@ loader_return_orderly(enum loader_exit_reason reason)
 		if (!tasks_suspend_state) tasks_system_suspend(TRUE);
 		MiniIOMobileFramebufferPrepareReturn();
 		ace6_haptics_stop_for_return();
+		ace6_torch_stop_for_return();
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_ace6_buttons_stop();
 		direct_cpu_stop();

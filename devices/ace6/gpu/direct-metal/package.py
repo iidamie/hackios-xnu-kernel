@@ -29,6 +29,7 @@ FW = Path(os.environ.get('ACE6_DEVICE_INFO', PROJECT / 'device-info')) / 'gpu-an
 VT_SOURCE = KERNEL / 'common/userland/userland/src'
 VT_HEADER = KERNEL / 'xnu26/files/bsd/sys'
 VT_LIBRARY = 'lib/libhakios-vt.dylib'
+TORCH_LIBRARY = 'lib/libhakios-torch.dylib'
 VPU_FIRMWARE = 'fw/vpu35_4v.mbn'
 METAL = 'lib/AnnibaleMetal.bundle/AnnibaleMetal'
 LIBS = ('lib/libannibaleair.dylib', 'lib/libannibalemetal.dylib',
@@ -74,6 +75,29 @@ def build_video_toolbox(destination):
     subprocess.run(command, check=True)
     require(destination.is_file() and destination.stat().st_size > 0,
             'VideoToolbox bridge was not produced')
+
+
+def stage_torch_bridge(tree, enabled):
+    destination = tree / TORCH_LIBRARY
+    conf = tree / 'etc/inject.conf'
+    name = '/hakios/' + TORCH_LIBRARY
+    registrations = [line for line in conf.read_text().splitlines(keepends=True)
+                     if line.split(maxsplit=1)[:1] != [name]]
+    if enabled:
+        clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
+        sdk = Path(os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk'))
+        dylib_ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(clang), '-target', 'arm64e-apple-ios26.5', '-isysroot', str(sdk), '-Os',
+                        '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-dynamiclib', f'--ld-path={dylib_ld}',
+                        '-Wl,-adhoc_codesign', '-framework', 'Foundation', '-install_name', name,
+                        str(VT_SOURCE / 'ace6_torch_bridge.m'), '-o', str(destination)], check=True)
+        registrations.insert(0, f'{name} cameracaptured mediaserverd' + chr(10))
+    else:
+        destination.unlink(missing_ok=True)
+    conf.write_text(''.join(registrations))
+    require(conf.stat().st_size < 4096, 'inject.conf exceeds the XNU configuration buffer')
+    return sha(destination) if enabled else None
 
 
 def check_root(image, original, full=False):
@@ -541,7 +565,7 @@ def stage_wifi_test(tree, credentials):
 def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
               shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
               full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
-              vpu_firmware=None):
+              vpu_firmware=None, torch=False):
     tree = tmp / 'aux'
     tree.mkdir()
     P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
@@ -587,7 +611,9 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
         (tree / VT_LIBRARY).unlink(missing_ok=True)
         (tree / VPU_FIRMWARE).unlink(missing_ok=True)
     conf.write_text(registration + inherited)
-    require(conf.stat().st_size < 4096, 'inject.conf exceeds the XNU configuration buffer')
+    torch_digest = stage_torch_bridge(tree, torch)
+    if torch_digest:
+        files[TORCH_LIBRARY] = torch_digest
     for name in (*LIBS, 'lib/AnnibaleMetal.bundle/Info.plist'):
         dest = tree / name
         dest.parent.mkdir(exist_ok=True, parents=True)
@@ -685,6 +711,7 @@ def main():
                         help='Use the serialized UFS data path with --joint-perf-full')
     parser.add_argument('--boot-dictionaries', action='store_true',
                         help='Supply missing 23G90 input dictionaries on a package-local Boot volume')
+    parser.add_argument('--torch', action='store_true', help='Enable the PLQ110 flashlight candidate')
     parser.add_argument('--tap-script', type=Path,
                         help='Embed a scripted touch sequence in the auxiliary APFS image')
     parser.add_argument('--kernel-taps', action='store_true',
@@ -912,6 +939,9 @@ def main():
         cmd += ' speaker=1'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
+    if args.torch:
+        require(b'ace6-torch: /dev/hakios-torch ready' in raw, 'kernel lacks the PLQ110 flashlight driver')
+        cmd += ' torch=3'
     limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
     if wifi:
         limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')
@@ -938,7 +968,7 @@ def main():
                                                 latency_perf, grouped_io, presentation_perf, delivery_perf,
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
-                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware)
+                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, args.torch)
         for ext in ('.img', '.json'):
             shutil.copy2(args.stage1 / (stage + ext), target)
         identity = target / 'identity.bin'
