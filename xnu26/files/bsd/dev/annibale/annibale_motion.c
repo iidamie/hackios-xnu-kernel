@@ -1,0 +1,293 @@
+/* PLQ110 LSM6DSV snapshots over the ADSP SNS_CLIENT service. */
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <mach/mach_time.h>
+#include <miscfs/devfs/devfs.h>
+#include <pexpert/pexpert.h>
+#include <sys/annibale_qrtr.h>
+#include <sys/annibale_sensors.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
+#include <sys/systm.h>
+#include "Ace6SscProtobuf.h"
+#include "ace6_audio.h"
+
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+
+enum { SSC_NODE = 5, SSC_SERVICE = 400, SSC_VERSION = 1, SSC_DISABLE = 10, STREAMS = 2 };
+enum request_kind { MOTION_IDLE, MOTION_LOOKUP, MOTION_CONFIGURE, MOTION_DISABLE };
+static const char *const types[STREAMS] = { "accel", "gyro" };
+static const struct ssc_suid lookup_suid = { SSC_LOOKUP_SUID, SSC_LOOKUP_SUID };
+static const uint32_t rate_bits = 0x40a00000u; /* K90's initial 5 Hz stream request */
+
+struct motion_request {
+	enum request_kind kind;
+	struct ssc_suid id;
+	unsigned index;
+	uint16_t transaction;
+};
+
+static LCK_GRP_DECLARE(motion_group, "ace6-motion");
+static LCK_MTX_DECLARE(motion_lock, &motion_group);
+static struct motion_stream {
+	struct ssc_suid desired, subscribed;
+	struct annibale_motion_snapshot_v2 sample;
+	uint32_t sequence;
+	bool looked_up, first_empty;
+} streams[STREAMS];
+static struct motion_request pending;
+static uint32_t service_port;
+static uint16_t transaction;
+static unsigned next_stream;
+static uint64_t retry_at;
+static struct annibale_qrtr_port *motion_port;
+static void *motion_node;
+static int motion_major = -1;
+
+static bool
+valid_id(struct ssc_suid id)
+{
+	return id.low != 0 || id.high != 0;
+}
+
+static void
+reset_service(uint32_t port)
+{
+	service_port = port;
+	pending.kind = MOTION_IDLE;
+	retry_at = 0;
+	for (unsigned i = 0; i < STREAMS; i++) {
+		streams[i] = (struct motion_stream){ .sequence = streams[i].sequence };
+	}
+}
+
+static void
+motion_server(void *context __unused, bool added, uint32_t service, uint32_t version,
+    uint32_t instance, uint32_t node, uint32_t port)
+{
+	if (node != SSC_NODE || service != SSC_SERVICE || version != SSC_VERSION || instance != 0 || !port) {
+		return;
+	}
+	lck_mtx_lock(&motion_lock);
+	bool changed = added ? port != service_port : port == service_port;
+	if (changed) reset_service(added ? port : 0);
+	lck_mtx_unlock(&motion_lock);
+	if (changed) hakios_tl("ace6-motion: SSC %s, port %u\n", added ? "online" : "offline", port);
+}
+
+/* The router calls this under its callback lock. Requests are sent by the worker. */
+static void
+motion_event(void *context __unused, struct ssc_suid sender, const struct ssc_event *event)
+{
+	for (unsigned i = 0; i < STREAMS; i++) {
+		struct motion_stream *stream = &streams[i];
+		if (event->type == SSC_EVENT_LOOKUP && ssc_same_suid(sender, lookup_suid)) {
+			struct ssc_suid id;
+			if (!ssc_read_lookup(event, types[i], &id)) continue;
+			if (!ssc_same_suid(id, stream->desired)) {
+				stream->desired = id;
+				stream->sample = (struct annibale_motion_snapshot_v2){ 0 };
+			}
+			if (!valid_id(id) && !stream->first_empty) {
+				stream->first_empty = true;
+				hakios_tl("ace6-motion: waiting for %s in SSC registry\n", types[i]);
+			}
+			return;
+		}
+		if (event->type != SSC_EVENT_SAMPLE || !ssc_same_suid(sender, stream->desired) ||
+		    !ssc_same_suid(sender, stream->subscribed)) continue;
+		struct annibale_motion_snapshot_v2 sample = { 0 };
+		if (!ssc_read_axes(event, sample.sample.sensor_xyz_milli, &sample.sample.ssc_status)) return;
+		if (event->has_ticks) {
+			if ((stream->sample.flags & ANNIBALE_MOTION_HAS_SSC_TICKS) && event->ticks <= stream->sample.ssc_ticks) return;
+			sample.ssc_ticks = event->ticks;
+			sample.flags = ANNIBALE_MOTION_HAS_SSC_TICKS;
+		}
+		sample.sample.sequence = ++stream->sequence;
+		sample.sample.received_at = mach_absolute_time();
+		bool first = stream->sample.sample.received_at == 0;
+		stream->sample = sample;
+		if (first) hakios_tl("ace6-motion: first %s sample accepted\n", types[i]);
+		return;
+	}
+}
+
+static void
+motion_receive(void *context __unused, uint32_t node, uint32_t port, const void *bytes, size_t length)
+{
+	struct ssc_frame frame;
+	if (node != SSC_NODE || !ssc_read_frame(bytes, length, &frame)) return;
+	lck_mtx_lock(&motion_lock);
+	if (service_port != 0 && service_port == port) {
+		if (!frame.is_response) {
+			(void)ssc_read_report(&frame, motion_event, NULL);
+		} else if (pending.kind != MOTION_IDLE && frame.transaction == pending.transaction) {
+			struct motion_stream *stream = &streams[pending.index];
+			if (frame.success) {
+				if (pending.kind == MOTION_LOOKUP) stream->looked_up = true;
+				if (pending.kind == MOTION_CONFIGURE) stream->subscribed = pending.id;
+				if (pending.kind == MOTION_DISABLE) stream->subscribed = (struct ssc_suid){ 0 };
+				retry_at = 0;
+			}
+			pending.kind = MOTION_IDLE;
+		}
+	}
+	lck_mtx_unlock(&motion_lock);
+}
+
+static struct motion_request
+next_request(void)
+{
+	for (unsigned offset = 0; offset < STREAMS; offset++) {
+		unsigned i = (next_stream + offset) % STREAMS;
+		struct motion_stream *stream = &streams[i];
+		if (!stream->looked_up) return (struct motion_request){ MOTION_LOOKUP, lookup_suid, i, 0 };
+		if (ssc_same_suid(stream->desired, stream->subscribed)) continue;
+		if (valid_id(stream->subscribed)) return (struct motion_request){ MOTION_DISABLE, stream->subscribed, i, 0 };
+		return (struct motion_request){ MOTION_CONFIGURE, stream->desired, i, 0 };
+	}
+	return (struct motion_request){ 0 };
+}
+
+static int
+send_request(uint32_t port, struct motion_request request)
+{
+	uint8_t inner[32], protobuf[96], qmi[128];
+	struct pb_writer writer = { inner, sizeof(inner), 0, false };
+	uint32_t message = SSC_DISABLE;
+	if (request.kind == MOTION_LOOKUP) {
+		const char *name = types[request.index];
+		message = SSC_MSG_LOOKUP;
+		pb_put_len_delim(&writer, 1, name, strlen(name));
+		pb_put_tag(&writer, 2, 0);
+		pb_put_varint(&writer, 1); /* register_updates */
+		pb_put_tag(&writer, 3, 0);
+		pb_put_varint(&writer, 1); /* default_only */
+	} else if (request.kind == MOTION_CONFIGURE) {
+		message = SSC_MSG_CONFIG;
+		pb_put_fixed32(&writer, 1, rate_bits);
+	}
+	if (writer.overflow) return EMSGSIZE;
+	size_t pb_len = ssc_encode_client_req(protobuf, sizeof(protobuf), request.id.low, request.id.high,
+	    message, inner, writer.pos);
+	size_t qmi_len = pb_len ? ssc_encode_qmi_req(qmi, sizeof(qmi), request.transaction, protobuf, pb_len) : 0;
+	return qmi_len ? annibale_qrtr.send(motion_port, SSC_NODE, port, qmi, qmi_len) : EMSGSIZE;
+}
+
+/* The audio worker owns motion_port and runs start, poll and stop serially. */
+void
+ace6_motion_poll(void)
+{
+	if (!motion_port) return;
+	uint64_t now = mach_absolute_time();
+	lck_mtx_lock(&motion_lock);
+	if (now < retry_at) {
+		lck_mtx_unlock(&motion_lock);
+		return;
+	}
+	uint32_t port = service_port;
+	struct motion_request request = port ? next_request() : (struct motion_request){ 0 };
+	if (request.kind != MOTION_IDLE) {
+		request.transaction = ++transaction;
+		next_stream = (request.index + 1) % STREAMS;
+	}
+	pending = request;
+	uint64_t interval;
+	nanoseconds_to_absolutetime((request.kind != MOTION_IDLE ? 1000 : 250) * (uint64_t)NSEC_PER_MSEC, &interval);
+	retry_at = now + interval;
+	lck_mtx_unlock(&motion_lock);
+	if (!port) {
+		annibale_qrtr_fresh();
+	} else if (request.kind != MOTION_IDLE && send_request(port, request) != 0) {
+		lck_mtx_lock(&motion_lock);
+		if (pending.kind != MOTION_IDLE && pending.transaction == request.transaction) {
+			pending.kind = MOTION_IDLE;
+			nanoseconds_to_absolutetime(250 * (uint64_t)NSEC_PER_MSEC, &interval);
+			retry_at = now + interval;
+		}
+		lck_mtx_unlock(&motion_lock);
+	}
+}
+
+static int
+motion_open(dev_t dev __unused, int flags, int mode __unused, struct proc *proc __unused)
+{
+	return (flags & FWRITE) ? EACCES : 0;
+}
+
+static int
+motion_close(dev_t dev __unused, int flags __unused, int mode __unused, struct proc *proc __unused)
+{
+	return 0;
+}
+
+static int
+motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *proc __unused)
+{
+	unsigned index;
+	bool timed;
+	switch (cmd) {
+	case ANNIBALE_SENSORS_GET_ACCEL_V1: index = 0; timed = false; break;
+	case ANNIBALE_SENSORS_GET_ACCEL_V2: index = 0; timed = true; break;
+	case ANNIBALE_SENSORS_GET_GYRO_V1: index = 1; timed = false; break;
+	case ANNIBALE_SENSORS_GET_GYRO_V2: index = 1; timed = true; break;
+	default: return ENOTTY;
+	}
+	lck_mtx_lock(&motion_lock);
+	struct annibale_motion_snapshot_v2 sample = streams[index].sample;
+	lck_mtx_unlock(&motion_lock);
+	uint64_t max_age;
+	nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &max_age);
+	if (sample.sample.received_at == 0 || mach_absolute_time() - sample.sample.received_at > max_age) return EAGAIN;
+	memcpy(data, &sample, timed ? sizeof(sample) : sizeof(sample.sample));
+	return 0;
+}
+
+static const struct cdevsw motion_cdevsw = {
+	.d_open = motion_open, .d_close = motion_close, .d_read = eno_rdwrt, .d_write = eno_rdwrt,
+	.d_ioctl = motion_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0,
+};
+
+void
+ace6_motion_start(void)
+{
+	uint32_t requested = 0;
+	if (!PE_parse_boot_argn("ace6_motion", &requested, sizeof(requested)) || requested != 1 || motion_port) return;
+	motion_port = annibale_qrtr.open(motion_receive, motion_server, NULL);
+	if (!motion_port || annibale_qrtr.lookup(motion_port, SSC_SERVICE, SSC_VERSION, 0) != 0) {
+		hakios_tl("ace6-motion: SSC lookup registration failed\n");
+		ace6_motion_stop();
+		return;
+	}
+	motion_major = cdevsw_add(-1, &motion_cdevsw);
+	if (motion_major >= 0) {
+		motion_node = devfs_make_node(makedev(motion_major, 0), DEVFS_CHAR, UID_ROOT, 0, 0400, "annibale-sensors");
+	}
+	if (!motion_node) {
+		hakios_tl("ace6-motion: snapshot device registration failed\n");
+		ace6_motion_stop();
+		return;
+	}
+	ace6_motion_poll();
+}
+
+void
+ace6_motion_stop(void)
+{
+	if (!motion_port && !motion_node && motion_major < 0) return;
+	if (motion_port) {
+		annibale_qrtr.close(motion_port);
+		motion_port = NULL;
+	}
+	lck_mtx_lock(&motion_lock);
+	reset_service(0);
+	lck_mtx_unlock(&motion_lock);
+	if (motion_node) {
+		devfs_remove(motion_node);
+		motion_node = NULL;
+	}
+	if (motion_major >= 0 && cdevsw_remove(motion_major, &motion_cdevsw) == motion_major) motion_major = -1;
+}

@@ -1,0 +1,121 @@
+#include <assert.h>
+#include <stdio.h>
+#include "../../xnu26/files/bsd/dev/annibale/Ace6SscProtobuf.h"
+
+static const struct ssc_suid sample_id = { 0x1234, 0x5678 };
+
+static void
+receive_axes(void *context, struct ssc_suid id, const struct ssc_event *event)
+{
+	unsigned *received = context;
+	int32_t xyz[3];
+	uint64_t status;
+	assert(ssc_same_suid(id, sample_id));
+	assert(event->type == SSC_EVENT_SAMPLE && event->has_ticks && event->ticks == 125);
+	assert(ssc_read_axes(event, xyz, &status));
+	assert(xyz[0] == 9812 && xyz[1] == -1000 && xyz[2] == 0 && status == 3);
+	++*received;
+}
+
+static void
+test_encoding(void)
+{
+	const uint8_t config[] = { 0x0d, 0x00, 0x00, 0xa0, 0x40 };
+	uint8_t payload[64], qmi[96];
+	size_t size = ssc_encode_client_req(payload, sizeof(payload), sample_id.low, sample_id.high,
+	    SSC_MSG_CONFIG, config, sizeof(config));
+	assert(size > sizeof(config));
+	size_t frame_size = ssc_encode_qmi_req(qmi, sizeof(qmi), 0x1234, payload, size);
+	assert(frame_size == QMI_HDR_LEN + 9 + size);
+	assert(qmi[0] == QMI_HDR_TYPE_REQ && ssc_load16(qmi + 1) == 0x1234 && ssc_load16(qmi + 3) == 0x20);
+	assert(qmi[7] == 1 && ssc_load16(qmi + 8) == size + 2 && ssc_load16(qmi + 10) == size);
+	assert(memcmp(qmi + 12, payload, size) == 0);
+	assert(!ssc_encode_qmi_req(qmi, frame_size - 1, 1, payload, size));
+	assert(!ssc_encode_qmi_req(qmi, sizeof(qmi), 1, payload, SIZE_MAX));
+	assert(!ssc_encode_client_req(payload, size - 1, sample_id.low, sample_id.high, SSC_MSG_CONFIG, config, sizeof(config)));
+}
+
+static void
+test_responses(void)
+{
+	uint8_t response[] = { 2, 0x34, 0x12, 0x20, 0, 14, 0, 2, 4, 0, 0, 0, 0, 0, 0x11, 4, 0, 0, 0, 0, 0 };
+	struct ssc_frame frame;
+	assert(ssc_read_frame(response, sizeof(response), &frame));
+	assert(frame.is_response && frame.success && frame.transaction == 0x1234);
+	response[17] = 1;
+	assert(ssc_read_frame(response, sizeof(response), &frame) && !frame.success);
+	response[16] = 1;
+	assert(!ssc_read_frame(response, sizeof(response), &frame));
+	for (size_t length = 0; length < sizeof(response); length++) {
+		assert(!ssc_read_frame(response, length, &frame));
+	}
+}
+
+static void
+test_samples(void)
+{
+	uint8_t id_payload[24], sample_payload[24], event_payload[64], report_payload[128];
+	struct pb_writer id = { id_payload, sizeof(id_payload), 0, false };
+	struct pb_writer sample = { sample_payload, sizeof(sample_payload), 0, false };
+	struct pb_writer event = { event_payload, sizeof(event_payload), 0, false };
+	struct pb_writer report = { report_payload, sizeof(report_payload), 0, false };
+	pb_put_fixed64(&id, 1, sample_id.low);
+	pb_put_fixed64(&id, 2, sample_id.high);
+	const uint8_t packed[] = { 0x00, 0x00, 0x1d, 0x41, 0x00, 0x00, 0x80, 0xbf };
+	pb_put_len_delim(&sample, 1, packed, sizeof(packed));
+	pb_put_fixed32(&sample, 1, 0);
+	pb_put_tag(&sample, 2, 0);
+	pb_put_varint(&sample, 3);
+	pb_put_fixed32(&event, 1, SSC_EVENT_SAMPLE);
+	pb_put_fixed64(&event, 2, 125);
+	pb_put_len_delim(&event, 3, sample.buf, sample.pos);
+	/* Protobuf allows the two outer fields in either order. */
+	pb_put_len_delim(&report, 2, event.buf, event.pos);
+	pb_put_len_delim(&report, 1, id.buf, id.pos);
+	assert(!report.overflow && !event.overflow && !sample.overflow && !id.overflow);
+	uint8_t qmi[160] = { 4, 0, 0, 0x21, 0 };
+	qmi[5] = (uint8_t)(report.pos + 5);
+	qmi[7] = 2;
+	qmi[8] = (uint8_t)(report.pos + 2);
+	qmi[10] = (uint8_t)report.pos;
+	memcpy(qmi + 12, report.buf, report.pos);
+	struct ssc_frame frame;
+	assert(ssc_read_frame(qmi, 12 + report.pos, &frame));
+	unsigned received = 0;
+	assert(ssc_read_report(&frame, receive_axes, &received) && received == 1);
+	qmi[10]--;
+	assert(!ssc_read_frame(qmi, 12 + report.pos, &frame));
+	frame.report = report.buf;
+	frame.report_length = report.pos - 1;
+	assert(!ssc_read_report(&frame, receive_axes, &received) && received == 1);
+	const uint8_t nonfinite[] = { 0x0d, 0, 0, 0x80, 0x7f, 0x0d, 0, 0, 0, 0, 0x0d, 0, 0, 0, 0 };
+	struct ssc_event bad = { .data = nonfinite, .length = sizeof(nonfinite) };
+	int32_t xyz[3];
+	uint64_t status;
+	assert(!ssc_read_axes(&bad, xyz, &status));
+}
+
+static void
+test_lookup(void)
+{
+	const uint8_t payload[] = { 0x0a, 5, 'a', 'c', 'c', 'e', 'l' };
+	struct ssc_event event = { .type = SSC_EVENT_LOOKUP, .data = payload, .length = sizeof(payload) };
+	struct ssc_suid id = sample_id;
+	assert(!ssc_read_lookup(&event, "gyro", &id) && ssc_same_suid(id, sample_id));
+	assert(ssc_read_lookup(&event, "accel", &id) && !id.low && !id.high);
+	const uint8_t overflow[] = { 255, 255, 255, 255, 255, 255, 255, 255, 255, 2 };
+	struct pb_reader reader = { overflow, sizeof(overflow), 0 };
+	uint64_t value;
+	assert(!pb_get_varint(&reader, &value));
+}
+
+int
+main(void)
+{
+	test_encoding();
+	test_responses();
+	test_samples();
+	test_lookup();
+	puts("PLQ110 SSC motion protocol tests passed");
+	return 0;
+}
