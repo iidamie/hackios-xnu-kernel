@@ -42,6 +42,9 @@ static void frpc_cache(uint64_t va, uint32_t bytes, bool publish)
 }
 
 #include "../../xnu26/files/bsd/dev/annibale/ace6_fastrpc_rpc.inc"
+#define ACE6_SSC_RFS_HOST_TEST
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#include "../../xnu26/files/bsd/dev/annibale/ace6_ssc_rfs.inc"
 
 static void
 test_invoke(void)
@@ -99,6 +102,52 @@ test_reverse(void)
 }
 
 static void
+test_rfs(void)
+{
+	static const uint8_t malformed[] = "/hlos/sensors/sns_reg_config\0octet\0blksize\0" "4294967296";
+	static const uint8_t request[] = "/readonly/hlos_rfs/shared/sensors/sns_reg_config\0octet\0"
+	    "blksize\0" "512\0wsize\0" "4\0seek\0" "1\0rsize\0" "255\0tsize\0" "0";
+	struct rfs_request req = { 0 };
+	assert(!rfs_parse(malformed, sizeof(malformed), &req));
+	memset(&req, 0, sizeof(req));
+	assert(!rfs_parse(request, sizeof(request) - 1, &req));
+	memset(&req, 0, sizeof(req));
+	assert(rfs_parse(request, sizeof(request), &req));
+	struct rfs_transfer s = { 0 };
+	assert(rfs_begin(&s, 4, false, &req, 100) == 0);
+	assert(s.bytes == 284 && s.cursor == 1 && s.end == 256 && s.window == 4 && s.block == 512);
+	uint8_t ack[160];
+	assert(rfs_oack(&s, ack) > 10 && ack[1] == RFS_OACK);
+	rfs_read_ack(&s, 4);
+	assert(s.next == 1 && s.window_end == 0);
+	rfs_read_ack(&s, 0);
+	assert(s.next == 1 && s.window_end == 4);
+	s.final = s.sent = 1;
+	rfs_read_ack(&s, 1);
+	assert(s.finished);
+	rfs_release(&s);
+	char local[FRPC_REG_PATH_MAX];
+	assert(rfs_path("/readonly/vendor/etc/sensors/sns_reg_config", true, local) == EROFS);
+	assert(rfs_path("/readonly/firmware/other", false, local) == ENOENT);
+	assert(rfs_path("/hlos/sensors/config/json.lst", false, local) == 0 &&
+	    !strcmp(local, RFS_HLOS "/config/json.lst"));
+	memset(&req, 0, sizeof(req));
+	strlcpy(req.path, "/readwrite/sensors/registry/registry/test", sizeof(req.path));
+	assert(rfs_begin(&s, 9, true, &req, 100) == 0);
+	uint8_t block[512] = { 0 };
+	assert(rfs_write_block(&s, 2, block, sizeof(block)) == 0 && s.ack == 0);
+	assert(rfs_write_block(&s, 1, block, sizeof(block)) == 0 && s.ack == 1);
+	assert(rfs_write_block(&s, 1, block, sizeof(block)) == 0 && s.bytes == sizeof(block));
+	assert(!frpc_registry_find(s.request.path));
+	assert(rfs_write_block(&s, 2, (const uint8_t *)"ok", 2) == 0 && s.finished);
+	struct frpc_registry_entry *entry = frpc_registry_find(s.request.path);
+	assert(entry && entry->size == 514 && !memcmp(entry->data + 512, "ok", 2));
+	assert(frpc_registry_write(entry->path, block, sizeof(block), FRPC_REG_FILE_MAX, false, true, true) == EFBIG);
+	assert(entry->size == 514 && !memcmp(entry->data + 512, "ok", 2));
+	rfs_release(&s);
+}
+
+static void
 test_real_registry(const char *path)
 {
 	FILE *input = fopen(path, "rb");
@@ -110,6 +159,7 @@ test_real_registry(const char *path)
 	assert(!frpc_registry_init(bundle, bytes - 1));
 	frpc_registry_reset();
 	assert(frpc_registry_init(bundle, bytes));
+	if (frpc_registry_find(RFS_HLOS "/sns_reg_config")) test_rfs();
 	struct apps_std_stat_wire stat;
 	assert(frpc_registry_stat("/odm/etc/sensor/config/pakala_mtp_lsm6dsv_0.json", &stat) == 0 && stat.size);
 	assert(frpc_registry_stat(FRPC_REG_ROOT "/registry/lsm6dsv_0", &stat) == 0 && stat.size);
@@ -154,6 +204,6 @@ main(int argc, char **argv)
 	test_invoke();
 	test_reverse();
 	test_real_registry(argv[1]);
-	puts("FastRPC wire, DMA slot guard, reverse framing, PLQ110 registry, and session handles passed");
+	puts("FastRPC wire, DMA slot guard, reverse framing, PLQ110 registry, session handles, and ADSP RFS passed");
 	return 0;
 }

@@ -150,24 +150,34 @@ frpc_registry_write(const char *path, const uint8_t *data, uint64_t len,
 		if (!create) return ENOENT;
 		int error = frpc_registry_parent(path);
 		if (error) return error;
-		entry = frpc_registry_add(path);
-		if (!entry) return ENOSPC;
+	} else if (entry->dir) {
+		return EISDIR;
 	}
-	if (entry->dir) return EISDIR;
-	if (truncate) frpc_registry_drop_data(entry);
-	if (!len) return 0;
-	if (append) offset = entry->size;
+	uint32_t previous = entry && !truncate ? entry->size : 0;
+	if (append) offset = previous;
 	if (offset > FRPC_REG_FILE_MAX || len > FRPC_REG_FILE_MAX - offset) return EFBIG;
-	uint32_t bytes = offset + len > entry->size ? (uint32_t)(offset + len) : entry->size;
-	if (bytes > FRPC_REG_WRITES_MAX - registry_owned + (entry->owned ? entry->size : 0)) return ENOSPC;
-	uint8_t *copy = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
-	if (!copy) return ENOMEM;
-	if (entry->size) memcpy(copy, entry->data, entry->size);
-	memcpy(copy + offset, data, (size_t)len);
-	frpc_registry_drop_data(entry);
-	entry->data = entry->owned = copy;
-	entry->size = bytes;
-	registry_owned += bytes;
+	uint32_t bytes = offset + len > previous ? (uint32_t)(offset + len) : previous;
+	if (bytes > FRPC_REG_WRITES_MAX - registry_owned + (entry && entry->owned ? entry->size : 0)) return ENOSPC;
+	uint8_t *copy = NULL;
+	if (len) {
+		copy = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
+		if (!copy) return ENOMEM;
+		if (previous) memcpy(copy, entry->data, previous);
+		memcpy(copy + offset, data, (size_t)len);
+	}
+	if (!entry) {
+		entry = frpc_registry_add(path);
+		if (!entry) {
+			if (copy) kfree_data(copy, bytes);
+			return ENOSPC;
+		}
+	}
+	if (copy || truncate) frpc_registry_drop_data(entry);
+	if (copy) {
+		entry->data = entry->owned = copy;
+		entry->size = bytes;
+		registry_owned += bytes;
+	}
 	return 0;
 }
 

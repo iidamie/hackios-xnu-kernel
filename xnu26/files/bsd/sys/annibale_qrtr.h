@@ -56,6 +56,7 @@ void annibale_qrtr_attach(int (*send)(const void *data, uint32_t length));
 void annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint32_t length));
 void annibale_qrtr_input(const void *data, uint32_t length);
 void annibale_qrtr_fresh(void);
+int annibale_qrtr_publish(struct annibale_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
 /* Returns the selected announcement's generation, or zero if the service is absent. */
 uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
 

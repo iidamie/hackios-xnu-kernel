@@ -11,6 +11,8 @@ import tarfile
 PERSIST = 'mnt/vendor/persist/sensors/registry'
 VENDOR = 'vendor/etc/sensors'
 ODM = 'odm/etc/sensor/config'
+RFS_HLOS = 'mnt/vendor/persist/hlos_rfs/shared/sensors'
+RFS_WRITE = 'mnt/vendor/persist/rfs/msm/adsp/sensors/registry/registry'
 SOC_FIELDS = {'hw_platform', 'platform_subtype', 'platform_subtype_id', 'platform_version', 'soc_id', 'revision'}
 
 
@@ -32,7 +34,7 @@ def read_archive(path, allowed):
     return files
 
 
-def build(stock, manifest, odm, facts):
+def build(stock, manifest, odm, facts, rfs=None):
     capture = json.loads(manifest.read_text(encoding='utf-8-sig'))
     if capture['model'] != 'PLQ110' or hashlib.sha256(stock.read_bytes()).hexdigest() != capture['sha256']:
         raise ValueError('SSC archive does not match the PLQ110 capture manifest')
@@ -54,7 +56,16 @@ def build(stock, manifest, odm, facts):
             raise ValueError(f'Invalid soc0 value for {field}')
         files[f'sys/devices/soc0/{field}'] = (value, 0)
 
+    if rfs is not None:
+        legacy = read_archive(rfs, (RFS_HLOS,))
+        for name in ('sns_reg_config', 'config/json.lst'):
+            if f'{RFS_HLOS}/{name}' not in legacy:
+                raise ValueError(f'Missing ADSP RFS file {name}')
+        files.update(legacy)
     dirs = {p.as_posix() for name in files for p in PurePosixPath(name).parents if p.parts}
+    if rfs is not None:
+        prefix = PurePosixPath(RFS_WRITE)
+        dirs.update(p.as_posix() for p in (prefix, *prefix.parents) if p.parts)
     if dirs.intersection(files) or len(dirs) + len(files) > 1024:
         raise ValueError('Invalid SSC directory tree')
     archive = bytearray(struct.pack('<4sI', b'SSR1', len(dirs) + len(files)))
@@ -73,8 +84,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('stock', 'manifest', 'odm', 'soc0', 'output'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--rfs', type=Path, help='local PLQ110 ADSP hlos_rfs capture')
     args = parser.parse_args()
-    bundle = build(args.stock, args.manifest, args.odm, args.soc0)
+    bundle = build(args.stock, args.manifest, args.odm, args.soc0, args.rfs)
     args.output.write_bytes(bundle)
     print(f'{args.output}: {len(bundle)} bytes, sha256 {hashlib.sha256(bundle).hexdigest()}')
 

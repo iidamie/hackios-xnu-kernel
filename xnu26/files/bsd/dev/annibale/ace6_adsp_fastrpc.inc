@@ -40,6 +40,8 @@ static uint16_t frpc_remote_cid;
 static _Atomic bool frpc_live, frpc_stop_requested;
 static char frpc_worker_event;
 
+#include "ace6_ssc_rfs.inc"
+
 static void
 frpc_receive(uint16_t cmd, uint32_t intent, uint32_t r, uint32_t chunk, uint32_t left)
 {
@@ -463,6 +465,7 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 		say("fastrpc: PLQ110 SSC registry missing or malformed (%llu bytes)\n", size);
 		goto out;
 	}
+	if (!rfs_start()) say("ssc-rfs: QRTR service could not start\n");
 	uint64_t base;
 	vm_offset_t va;
 	if (!ace6_fastrpc_dma_start(&va, &base)) {
@@ -478,6 +481,7 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 	say("fastrpc: %u PLQ110 registry entries available\n", registry_count);
 	while (!frpc_stop_requested) {
 		uint64_t now = now_us();
+		rfs_tick(now);
 		if (frpc_channel_ready(now)) {
 			frpc_tick(&adsp_fastrpc_root, now);
 			frpc_tick(&adsp_fastrpc_sns, now);
@@ -505,6 +509,7 @@ frpc_service(__unused void *arg, __unused wait_result_t result)
 		}
 	}
 out:
+	rfs_stop();
 	for (apps_std_session = 0; apps_std_session < 2; apps_std_session++) adsp_fastrpc_close_all_fds();
 	frpc_registry_reset();
 	lck_mtx_lock(&glink_rx_lock);
