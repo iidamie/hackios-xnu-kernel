@@ -343,7 +343,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -O2 -dynamiclib -install_name /hakios/lib/libhakios-media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios-media.dylib src/inject_media.c ../../components/camera/src/camera_device.c ../../components/camera/src/camera_isp.c
-		$DYN -Os -Wno-four-char-constants -DANNIBALE_AVC -iquote ../../../xnu26/files/bsd/sys \
+		$DYN -Os -Wno-four-char-constants -DACE6_AVC -iquote ../../../xnu26/files/bsd/sys \
 			-dynamiclib -install_name /hakios/lib/libhakios-vt.dylib \
 			-framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface \
 			-o obj/libhakios-vt.dylib src/videotoolbox_iris.c src/videotoolbox_avc.mm

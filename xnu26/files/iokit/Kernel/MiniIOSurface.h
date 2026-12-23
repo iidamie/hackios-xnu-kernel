@@ -144,7 +144,7 @@ void            MiniIOSurfaceProbe(MiniIOSurface * surface, uint32_t event, uint
 void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t * freeing, uint32_t * again);
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
-/* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (AnnibaleGPU.cpp). */
+/* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (Ace6GPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, bool displayRead = false,
 				   uint32_t swapId = 0);
 void            MiniIOSurfaceDisplayDone(MiniIOSurface * owner);

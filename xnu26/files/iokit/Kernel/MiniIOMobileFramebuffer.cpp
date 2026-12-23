@@ -52,12 +52,12 @@ static TUNABLE(uint32_t, gDirectDelivery, "ace6_fb_delivery", 0);
 #include "DirectPanelClear.inc"
 #include "MiniFramebufferFlip.inc"
 
-extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void ace6_tl(const char * format, ...) __printflike(1, 2);
 extern "C" void direct_stats(const char * format, ...) __printflike(1, 2);
 extern "C" int cpu_number(void);
-extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */
+extern "C" void ace6_touch_display_power(bool on);  /* bsd/dev/ace6/annibale_goodix.c */
 extern "C" void direct_gpu_display_wake(uint64_t at);
-extern "C" uint32_t annibale_frames_shown;        /* (bsd/sys/annibale_input.h) */
+extern "C" uint32_t ace6_frames_shown;        /* (bsd/sys/ace6_input.h) */
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
@@ -687,7 +687,7 @@ IOMobileFramebuffer::present(const uint8_t * swap, MiniFramebufferLayer *layers)
 		char who[24] = "?";
 
 		proc_selfname(who, sizeof(who));
-		annibale_tl("tl: s %u %d %llu %s at %llu\n", swapWord(swap, SWAP_ID),
+		ace6_tl("tl: s %u %d %llu %s at %llu\n", swapWord(swap, SWAP_ID),
 		    proc_pid(current_proc()), (unsigned long long)thread_tid(current_thread()), who, micros(now));
 #if defined(ACE6_FULL_PERFORMANCE)
 		direct_schedule_sample(swapWord(swap, SWAP_ID), true, refreshHz());
@@ -806,41 +806,41 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 			/* Read back the live geometry on transitions. Initialisation can precede
 			 * the first USB snapshot by more than the console ring retains. */
 			uint32_t ctl = FLIP_CTL(flip.ctl);
-			annibale_tl("fb dpu: mix=%u fetch=%#x active=%#x mixers=%#x swap=%u mixed=%u pipes=%#x ctl=%u at=%llu\n",
+			ace6_tl("fb dpu: mix=%u fetch=%#x active=%#x mixers=%#x swap=%u mixed=%u pipes=%#x ctl=%u at=%llu\n",
 			    (unsigned)dpuMix.capable, flip_rd(ctl + FLIP_CTL_FETCH_ACTIVE), flip_rd(ctl + MIX_PIPE_ACTIVE),
 			    flip_rd(ctl + DIM_CTL_LAYER_ACTIVE), latch_swap, (unsigned)dpuMix.active, flip.pipes, flip.ctl, micros(latched));
 			for (unsigned p = 0; p < 2; p++) {
 				uint32_t vig = FLIP_MDP + flipPipe[p].base, lm = FLIP_LM(p);
-				annibale_tl("fb vig%u: size=%x xy=%x out=%x at=%x offset=%u pitch=%x fmt=%x unpack=%x op=%x q=%x csc=%x\n",
+				ace6_tl("fb vig%u: size=%x xy=%x out=%x at=%x offset=%u pitch=%x fmt=%x unpack=%x op=%x q=%x csc=%x\n",
 				    p, flip_rd(vig), flip_rd(vig + 8), flip_rd(vig + 12), flip_rd(vig + 16), flip.offset[p],
 				    flip_rd(vig + FLIP_SSPP_YSTRIDE0), flip_rd(vig + FLIP_SSPP_SRC_FORMAT),
 				    flip_rd(vig + FLIP_SSPP_SRC_UNPACK_PATTERN), flip_rd(vig + FLIP_SSPP_OP_MODE),
 				    flip_rd(vig + FLIP_QSEED3_OFFSET + FLIP_QSEED3_OP_MODE), flip_rd(vig + MIX_CSC));
 				uint32_t dma = mix_dma(p);
-				annibale_tl("fb dma%u: size=%x xy=%x out=%x at=%x pitch=%x fmt=%x unpack=%x op=%x\n",
+				ace6_tl("fb dma%u: size=%x xy=%x out=%x at=%x pitch=%x fmt=%x unpack=%x op=%x\n",
 				    p, flip_rd(dma + FLIP_SSPP_SRC_SIZE), flip_rd(dma + FLIP_SSPP_SRC_XY),
 				    flip_rd(dma + FLIP_SSPP_OUT_SIZE), flip_rd(dma + FLIP_SSPP_OUT_XY),
 				    flip_rd(dma + FLIP_SSPP_YSTRIDE0), flip_rd(dma + FLIP_SSPP_SRC_FORMAT),
 				    flip_rd(dma + FLIP_SSPP_SRC_UNPACK_PATTERN), flip_rd(dma + FLIP_SSPP_OP_MODE));
-				annibale_tl("fb lm%u: op=%x size=%x bg=%x border=%x,%x multi=%x,%x excl=%x,%x\n", p,
+				ace6_tl("fb lm%u: op=%x size=%x bg=%x border=%x,%x multi=%x,%x excl=%x,%x\n", p,
 				    flip_rd(lm), flip_rd(lm + 4), flip_rd(lm + DIM_LM_BG_SRC_SEL), flip_rd(lm + 0x1c), flip_rd(lm + 0x20),
 				    flip_rd(vig + 0x170), flip_rd(mix_dma(p) + 0x170), flip_rd(vig + 0x40), flip_rd(mix_dma(p) + 0x40));
 				for (unsigned i = 0; i < DIM_LM_STAGES; i++) {
 					uint32_t stage = lm + DIM_LM_STAGE(i), sel = flip_rd(stage + DIM_STAGE_SRC_SEL);
 					if (sel == 0xc0c0) continue;
-					annibale_tl("fb lm%u stage=%u src=%x op=%x alpha=%x next=%x\n", p, i, sel,
+					ace6_tl("fb lm%u stage=%u src=%x op=%x alpha=%x next=%x\n", p, i, sel,
 					    flip_rd(stage), flip_rd(stage + DIM_STAGE_CONST_ALPHA), i + 1 < DIM_LM_STAGES ? flip_rd(stage + 0x30) : 0);
 				}
 			}
 		}
 	}
 	if (gTouchLat && has_latch) {
-		annibale_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
+		ace6_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
 		    (unsigned long long)micros(latched), latch_frame);
 	}
 	if (has_latch && fTraceNextPowerLatch) {
 		fTraceNextPowerLatch = false;
-		annibale_tl("fb power: latch swap=%u frame=%u at=%llu us\n", latch_swap, latch_frame, micros(latched));
+		ace6_tl("fb power: latch swap=%u frame=%u at=%llu us\n", latch_swap, latch_frame, micros(latched));
 	}
 }
 
@@ -852,9 +852,9 @@ IOMobileFramebuffer::failDisplaySwap(uint32_t swap_id)
 	 * from making progress. Keep the pending hardware update intact. */
 	bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
 	if (refresh_failed) {
-		annibale_tl("fb dpu: swap %u lost resuming refresh\n", swap_id);
+		ace6_tl("fb dpu: swap %u lost resuming refresh\n", swap_id);
 	} else {
-		annibale_tl("fb dpu: swap %u lost waiting for %u\n", swap_id, flip.pending_swap);
+		ace6_tl("fb dpu: swap %u lost waiting for %u\n", swap_id, flip.pending_swap);
 	}
 	IOLockUnlock(fLock);
 	IOLockLock(fSwapLock);
@@ -894,7 +894,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			finishSwapLocked();
 			IOLockUnlock(fSwapLock);
 			if (!MiniIOSurfaceGPUStopped()) {
-				annibale_tl("fb: swap %u lost waiting for surface %u after %u ms\n", swap_id, s->sid, SWAP_GPU_MS);
+				ace6_tl("fb: swap %u lost waiting for surface %u after %u ms\n", swap_id, s->sid, SWAP_GPU_MS);
 			} else if (!fGPUStopSaid) {
 				fGPUStopSaid = true;
 				IOLog("MiniIOMobileFramebuffer: GPU stopped at swap %u, keeping last finished frame\n", swap_id);
@@ -998,7 +998,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 			nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &silence);
 			fZeroSwapSilentUntil = source_end + silence;
-			annibale_tl("mfb: zero-swap surface %u drawn %u layers 0x%x/0x%x zero %u at %llu\n",
+			ace6_tl("mfb: zero-swap surface %u drawn %u layers 0x%x/0x%x zero %u at %llu\n",
 			    swapWord(swap, SWAP_SURFACE(0)), shownDrawn[0], set, swapWord(swap, SWAP_LAYERS_CLEARED),
 			    zero ? 1u : 0u, (unsigned long long) micros(source_end));
 		}
@@ -1047,18 +1047,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
     // SwapEnd enqueue the next frame before the diagnostic scanout reads.
     if (gDirectDelivery == 2) capture();
     fSwapsShown++;
-	annibale_frames_shown = fSwapsShown;      /* (kern.annibale.frames: what a control run watches) */
+	ace6_frames_shown = fSwapsShown;      /* (kern.annibale.frames: what a control run watches) */
 	if (fSwapsShown == 1) {
 		uint64_t first_ns = 0;
 
 		absolutetime_to_nanoseconds(drawn, &first_ns);
-		annibale_tl("milestone: first_frame at %llu.%03llu s (swap %u)\n",
+		ace6_tl("milestone: first_frame at %llu.%03llu s (swap %u)\n",
 		    (unsigned long long)(first_ns / NSEC_PER_SEC),
 		    (unsigned long long)((first_ns / NSEC_PER_MSEC) % 1000),
 		    swapWord(swap, SWAP_ID));
 	}
 	if (gTouchLat) {
-		annibale_tl("tl: v %u ready %llu shown %llu done %llu queued %llu wait %llu depth %u\n",
+		ace6_tl("tl: v %u ready %llu shown %llu done %llu queued %llu wait %llu depth %u\n",
 		    swap_id, micros(ready), micros(copy_began), micros(drawn), micros(timing.queued),
 		    micros(timing.waited), swapQueue());
 	}
@@ -1100,7 +1100,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatQueueFull = fStatCoalesced = fStatLost = fStatSwapsLate = 0;
 		IOLockUnlock(fSwapLock);
 		if (gTouchLat) {
-			annibale_tl("tl: display at %llu ticks %llu sent %llu missed %llu late %llu lost %u mix %u\n",
+			ace6_tl("tl: display at %llu ticks %llu sent %llu missed %llu late %llu lost %u mix %u\n",
 			    micros(drawn), __atomic_load_n(&gFBVSyncTicks, __ATOMIC_RELAXED),
 			    __atomic_load_n(&gFBVSyncNotifications, __ATOMIC_RELAXED), __atomic_load_n(&gFBVSyncMissed, __ATOMIC_RELAXED),
 			    flip.late, lost, (unsigned)dpuMix.capable);
@@ -1108,7 +1108,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			for (unsigned i = 1; i < RowTiming::PathCount; ++i) {
 				auto &stage = fStage[i];
 				if (!stage.frames) continue;
-				annibale_tl("tl: stage at %llu mode %s frames %u partial %u matched %u bytes %llu dpu %llu cpu %llu inset %u end\n",
+				ace6_tl("tl: stage at %llu mode %s frames %u partial %u matched %u bytes %llu dpu %llu cpu %llu inset %u end\n",
 				    micros(drawn), paths[i], stage.frames, stage.partial, stage.matched, stage.bytes, stage.dpu, stage.cpu, stage.inset);
 				stage = {};
 			}
@@ -1171,15 +1171,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	IOLockUnlock(fLock);
 	if (source_tl && staged) {
-		annibale_tl("tl: nv12 %u begin %llu end %llu released %llu ui %llu\n",
+		ace6_tl("tl: nv12 %u begin %llu end %llu released %llu ui %llu\n",
 		    swap_id, micros(early.begin), micros(early.end), micros(early.released), micros(ui_begin));
 	}
 	if (source_tl && prior_latch) {
-		annibale_tl("tl: dpu %u begin %llu end %llu retired %llu\n",
+		ace6_tl("tl: dpu %u begin %llu end %llu retired %llu\n",
 		    swap_id, micros(source_begin), micros(source_end), micros(prior_latch));
 	}
 	if (row_timing.mode != NULL) {
-		annibale_tl("tl: src %u begin %llu end %llu layers %u dirty %llu draw %llu mode %s band %u surf %u fmt %#x "
+		ace6_tl("tl: src %u begin %llu end %llu layers %u dirty %llu draw %llu mode %s band %u surf %u fmt %#x "
 		    "p %llu@%u h %llu@%u top %llu/%u clk %u pieces %u/%u/%u\n",
 		    swap_id, micros(source_begin), micros(source_end), layers, micros(row_timing.dirty), micros(row_timing.draw),
 		    row_timing.mode, row_timing.band, swapWord(swap, SWAP_SURFACE(0)),
@@ -1188,7 +1188,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    row_timing.topRows, row_timing.clockMhz, row_timing.presenterPieces,
 		    row_timing.helperPieces, row_timing.totalPieces);
 	} else if (source_tl) {
-		annibale_tl("tl: src %u begin %llu end %llu layers %u\n", swap_id, micros(source_begin), micros(source_end), layers);
+		ace6_tl("tl: src %u begin %llu end %llu layers %u\n", swap_id, micros(source_begin), micros(source_end), layers);
 	}
 	return true;
 }
@@ -1299,7 +1299,7 @@ IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
 					panel_power_hold_scanout(true);
 					IOLockUnlock(owner->fLock);
 					if (!panel_power_sleep_locked()) {
-						annibale_tl("fb panel: screen-off transition unconfirmed\n");
+						ace6_tl("fb panel: screen-off transition unconfirmed\n");
 					}
 					IOLockUnlock(dcs.lock);
 					return;
@@ -1312,7 +1312,7 @@ IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
 		clock_interval_to_deadline(20, kMillisecondScale, &owner->fScreenOffDeadline);
 		thread_call_enter_delayed(owner->fScreenOffCall, owner->fScreenOffDeadline);
 	} else if (error != 0 && (sleep || owner->fLayersShown == 0)) {
-		annibale_tl("fb power: screen-off failed error=%d\n", error);
+		ace6_tl("fb power: screen-off failed error=%d\n", error);
 	}
 	IOLockUnlock(owner->fLock);
 }

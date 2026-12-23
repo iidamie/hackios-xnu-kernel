@@ -16,7 +16,7 @@ void adreno8_bo_stop(void);
 bool adreno8_bo_reset_for_recovery(void);
 /* Why a reservation was refused, written through adreno8_bo_reserve's `refusal` when it returns
  * 0, so the user client can answer with a return code that says which shortage it was instead of
- * one kIOReturnNoMemory for all of them. iokit/Kernel/AnnibaleGPU.cpp repeats these values (the
+ * one kIOReturnNoMemory for all of them. iokit/Kernel/Ace6GPU.cpp repeats these values (the
  * headers of the two sides are not shared). */
 #define ADRENO8_BO_REFUSE_NOT_READY    1   /* the health check inside the reservation refused: the GPU is going or gone */
 #define ADRENO8_BO_REFUSE_NO_RANGE     2   /* no free span in the GPU's address space */

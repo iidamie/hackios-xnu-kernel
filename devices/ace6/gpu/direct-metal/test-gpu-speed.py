@@ -50,14 +50,14 @@ static bool adreno8_hfi_poll(void) {
     deliver_ack = false;
     return adreno8_speed_ack(deliver_status) || adreno8_hfi_failed();
 }
-static void annibale_tl(const char *format, ...) {}
+static void ace6_tl(const char *format, ...) {}
 static uint64_t mach_absolute_time(void) { return now; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
-static uint64_t annibale_cpufreq_touched(void) { return touched; }
-static bool annibale_gpu_temperature(int32_t *out) { *out = temperature; return temperature != -1; }
-static int annibale_battery_temperature(void) { return battery; }
-bool annibale_perfctl_gpu_interactive_active(uint64_t t) { return false; }
-bool annibale_gpu_focal_active(uint64_t t) { return focal; }
+static uint64_t ace6_cpufreq_touched(void) { return touched; }
+static bool ace6_gpu_temperature(int32_t *out) { *out = temperature; return temperature != -1; }
+static int ace6_battery_temperature(void) { return battery; }
+bool ace6_perfctl_gpu_interactive_active(uint64_t t) { return false; }
+bool ace6_gpu_focal_active(uint64_t t) { return focal; }
 static bool context_tested = true, context_failed, adreno8_gpu8_preempt, busy;
 enum { CONTEXT_COLD, CONTEXT_FAILED, CONTEXT_READY };
 static struct adreno8_context_slot { int state; unsigned last; } context_slots[] = {{CONTEXT_READY, 1}};
@@ -96,7 +96,7 @@ static void PE_parse_boot_argn(const char *name, unsigned *out, size_t n) { *out
 static void clock_interval_to_deadline(unsigned ms, unsigned scale, uint64_t *end) {
     *end = now + ms * scale;
 }
-static bool annibale_gpu_accepting(void) { return true; }
+static bool ace6_gpu_accepting(void) { return true; }
 static void assert_wait_deadline(event_t event, int flags, uint64_t end) {
     assert(!armed && end >= now);
     armed = true;
@@ -109,14 +109,14 @@ static void thread_block(int flags) {
     now = signaled ? now + NSEC_PER_MSEC : deadline_at;
     armed = signaled = false;
 }
-static void AnnibaleGPUIdleSpeed(void) {
+static void Ace6GPUIdleSpeed(void) {
     if (++probes == 1) direct_gpu_touch();  /* concurrent event during worker processing */
 }
-static void annibale_freeze_check(uint64_t t) { watchdogs++; }
-static uint64_t annibale_touch_last(void) { return touched; }
+static void ace6_freeze_check(uint64_t t) { watchdogs++; }
+static uint64_t ace6_touch_last(void) { return touched; }
 static void hakios_memory_line(char *buf, size_t n) {}
 static void loader_log_line(char *buf) {}
-static unsigned annibale_frames_shown;
+static unsigned ace6_frames_shown;
 static void hakios_tl(const char *fmt, ...) {}
 static void ace6_ufs_sample(void) { samples++; }
 static void *current_thread(void) { return NULL; }

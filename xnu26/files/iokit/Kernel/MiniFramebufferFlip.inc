@@ -551,13 +551,13 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows, bool fu
 	if (gFlip == 3 && full_frames && !gDpuScale) flip_map_third();
 	if (gFlip == 4) {
 		bool available = full_frames && !gDim ? dpu_mix_init() : mix_reject("profile");
-		annibale_tl("fb dpu: mix=%u fetch=%#x active=%#x mixers=%#x\n", (unsigned)available,
+		ace6_tl("fb dpu: mix=%u fetch=%#x active=%#x mixers=%#x\n", (unsigned)available,
 		    flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FETCH_ACTIVE), flip_rd(FLIP_CTL(flip.ctl) + MIX_PIPE_ACTIVE),
 		    flip_rd(FLIP_CTL(flip.ctl) + DIM_CTL_LAYER_ACTIVE));
 	}
 	flip.ready = true;
 	if (gFlip == 3 || gFlip == 4 || gDpuScale) {
-		annibale_tl("fb dpu: slots=%u ctl=%u pipes=%#x intf=%u qseed=%u stride=%u rows=%u offscreen=%u\n",
+		ace6_tl("fb dpu: slots=%u ctl=%u pipes=%#x intf=%u qseed=%u stride=%u rows=%u offscreen=%u\n",
 		    flip.va[2] ? 3u : 2u, flip.ctl, flip.pipes, flip.intf, (unsigned)dpuScale.capable, bytes / rows, rows,
 		    flip_native_stride(1, bytes / rows));
 	}
@@ -700,7 +700,7 @@ flip_resume_probe_locked(const char * reason, bool retry_brightness)
 		}
 	}
 	uint32_t base = FLIP_INTF(flip.intf);
-	annibale_tl("fb power: resume=%s cfg=%08x frame=%u at=%llu us\n", reason,
+	ace6_tl("fb power: resume=%s cfg=%08x frame=%u at=%llu us\n", reason,
 	    flip_rd(base + FLIP_INTF_AUTOREFRESH), flip_rd(base + FLIP_INTF_FRAME_COUNT), micros(mach_absolute_time()));
 	return restored;
 }
@@ -738,14 +738,14 @@ flip_wake_panel_locked(const char * reason)
 		IOSleep(1);
 	}
 	if (dcs_frames() == frame) {
-		annibale_tl("fb panel: refresh after wake did not advance\n");
+		ace6_tl("fb panel: refresh after wake did not advance\n");
 		return false;
 	}
 	panel_power_hold_scanout(false);
 	if (!panelPower.handback) {
 		thread_call_enter(dcs.call);
 	}
-	annibale_tl("fb panel: resume=%s frame=%u->%u\n", reason, frame, dcs_frames());
+	ace6_tl("fb panel: resume=%s frame=%u->%u\n", reason, frame, dcs_frames());
 	return true;
 }
 
@@ -758,7 +758,7 @@ MiniIOMobileFramebufferPrepareReturn(void)
 	IOLockLock(dcs.lock);
 	panelPower.handback = true;
 	if (!flip_wake_panel_locked("loader")) {
-		annibale_tl("fb return: panel recovery failed before handback\n");
+		ace6_tl("fb return: panel recovery failed before handback\n");
 	}
 	IOLockUnlock(dcs.lock);
 }
@@ -849,7 +849,7 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 			clock_interval_to_deadline(pause_seconds, NSEC_PER_SEC, &flip.probe_deadline);
 			thread_call_enter_delayed(flip.probe_timer, flip.probe_deadline);
 		}
-		annibale_tl("fb power: pause cfg=%08x frame=%u at=%llu us\n", paused,
+		ace6_tl("fb power: pause cfg=%08x frame=%u at=%llu us\n", paused,
 		    flip_rd(base + FLIP_INTF_FRAME_COUNT), micros(mach_absolute_time()));
 		return 0;
 	}
@@ -880,7 +880,7 @@ extern "C" bool
 MiniIOMobileFramebufferQuiesce(void)
 {
 	if (panel_power_holds_scanout()) {
-		annibale_tl("fb return: panel still held after sleep; cannot hand back display\n");
+		ace6_tl("fb return: panel still held after sleep; cannot hand back display\n");
 		return false;
 	}
 	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
@@ -888,7 +888,7 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false);
 	if (!flip_restore_autorefresh() || !dim_quiesce()) {
-		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
+		ace6_tl("fb return: refresh or mixer restore unconfirmed\n");
 		return false;
 	}
 	if (!dcs_restore_firmware()) {
@@ -899,11 +899,11 @@ MiniIOMobileFramebufferQuiesce(void)
 		return true;
 	}
 	if (!flip_taken(40000, false)) {
-		annibale_tl("fb return: previous flush still pending\n");
+		ace6_tl("fb return: previous flush still pending\n");
 		return false;
 	}
 	if (!dpu_mix_handback()) {
-		annibale_tl("fb return: mixer restore unconfirmed\n");
+		ace6_tl("fb return: mixer restore unconfirmed\n");
 		return false;
 	}
 	bool scaled = flip_dpu_scale_restore(false);
@@ -918,19 +918,19 @@ MiniIOMobileFramebufferQuiesce(void)
 	if (scaled || flip.shown != 0) {
 		flip_program(0);
 		if (!flip_taken(40000, false)) {
-			annibale_tl("fb return: boot framebuffer flush still pending\n");
+			ace6_tl("fb return: boot framebuffer flush still pending\n");
 			return false;
 		}
 	}
 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
 		if (flip.padded && (flip.pipes & (1u << p)) &&
 		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_YSTRIDE0) != FLIP_ACE6_ROW_BYTES) {
-			annibale_tl("fb return: boot framebuffer pitch did not latch\n");
+			ace6_tl("fb return: boot framebuffer pitch did not latch\n");
 			return false;
 		}
 		if ((flip.pipes & (1u << p)) &&
 		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR) != (uint32_t)(flip.pa[0] + flip.offset[p])) {
-			annibale_tl("fb return: boot framebuffer address did not latch\n");
+			ace6_tl("fb return: boot framebuffer address did not latch\n");
 			return false;
 		}
 	}
@@ -939,10 +939,10 @@ MiniIOMobileFramebufferQuiesce(void)
 			delay(50);
 		}
 		if (flip_rd(frame_reg) == frame) {
-			annibale_tl("fb return: frame counter did not advance after refresh restore\n");
+			ace6_tl("fb return: frame counter did not advance after refresh restore\n");
 			return false;
 		}
-		annibale_tl("fb return: boot framebuffer and refresh verified\n");
+		ace6_tl("fb return: boot framebuffer and refresh verified\n");
 	}
 	loader_set_scanout_pa(0);
 	flip.shown = 0;

@@ -72,7 +72,7 @@ mix_dma(unsigned p)
 static bool
 mix_reject(const char *reason, unsigned index = 0)
 {
-	annibale_tl("fb dpu: mix rejected reason=%s index=%u\n", reason, index);
+	ace6_tl("fb dpu: mix rejected reason=%s index=%u\n", reason, index);
 	return false;
 }
 

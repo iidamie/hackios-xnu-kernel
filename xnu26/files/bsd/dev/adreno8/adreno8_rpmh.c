@@ -8,7 +8,7 @@
  * RSC v3.8 uses an eight-byte message; the four-byte change applies from v4.5.
  */
 #include "adreno8_rpmh_private.h"
-#include <sys/annibale_rpmh.h>
+#include <sys/ace6_rpmh.h>
 
 #define printf adreno8_say
 #define ARC_IRQ_ENABLE 0xd00u
@@ -110,7 +110,7 @@ arc_transfer_locked(struct arc_vote *vote, bool write, bool *touched)
 	adreno8_settle();
 
 	/* Match the upstream ten-second completion bound without per-poll log output. */
-	annibale_rpmh_tcs_unlock();
+	ace6_rpmh_tcs_unlock();
 	for (unsigned poll = 0; poll < 100000; poll++) {
 		irq = adreno8_rd(arc_rsc.base + ARC_IRQ_STATUS);
 		adreno8_settle();
@@ -118,7 +118,7 @@ arc_transfer_locked(struct arc_vote *vote, bool write, bool *touched)
 			break;
 		adreno8_sleep_us(100);
 	}
-	annibale_rpmh_tcs_lock();
+	ace6_rpmh_tcs_lock();
 	if (irq == 0xffffffffu) {
 		printf("adreno8: ARC poll returned an unreadable IRQ status; retain TCS1 until reset\n");
 		return false;
@@ -174,11 +174,11 @@ static bool
 arc_sequence_begin(struct arc_sequence *sequence)
 {
 	for (unsigned i = 0; i < 2u; i++) {
-		sequence->addresses[i] = annibale_cmd_db_lookup(arc_resources[i], NULL, NULL);
+		sequence->addresses[i] = ace6_cmd_db_lookup(arc_resources[i], NULL, NULL);
 	}
-	annibale_rpmh_tcs_lock();
-	bool ok = annibale_rpmh_tcs_reserve_diagnostic_locked(ARC_TCS_SLOT, sequence->addresses);
-	annibale_rpmh_tcs_unlock();
+	ace6_rpmh_tcs_lock();
+	bool ok = ace6_rpmh_tcs_reserve_diagnostic_locked(ARC_TCS_SLOT, sequence->addresses);
+	ace6_rpmh_tcs_unlock();
 	return ok;
 }
 
@@ -186,10 +186,10 @@ static void
 arc_sequence_end(const struct arc_sequence *sequence)
 {
 	/* The request lock precedes the TCS lock in ordinary senders. */
-	annibale_rpmh_arc_record_diagnostic_floors(sequence->addresses, sequence->levels);
-	annibale_rpmh_tcs_lock();
-	annibale_rpmh_tcs_finish_diagnostic_locked(ARC_TCS_SLOT, sequence->retained_address);
-	annibale_rpmh_tcs_unlock();
+	ace6_rpmh_arc_record_diagnostic_floors(sequence->addresses, sequence->levels);
+	ace6_rpmh_tcs_lock();
+	ace6_rpmh_tcs_finish_diagnostic_locked(ARC_TCS_SLOT, sequence->retained_address);
+	ace6_rpmh_tcs_unlock();
 }
 
 static bool
@@ -199,11 +199,11 @@ arc_transfer(struct arc_sequence *sequence, struct arc_vote *vote, bool write)
 		return false;
 
 	bool touched = false;
-	annibale_rpmh_tcs_lock();
+	ace6_rpmh_tcs_lock();
 	bool ok = arc_transfer_locked(vote, write, &touched);
 	if (!ok && touched)
 		sequence->retained_address = vote->address;
-	annibale_rpmh_tcs_unlock();
+	ace6_rpmh_tcs_unlock();
 	return ok;
 }
 

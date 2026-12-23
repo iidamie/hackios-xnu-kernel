@@ -9,15 +9,15 @@ import subprocess
 import tempfile
 
 BSD = Path(__file__).resolve().parents[2] / 'xnu26/files/bsd'
-DRIVER = BSD / 'dev/annibale'
+DRIVER = BSD / 'dev/ace6'
 HARNESS = '''
-#define ANNIBALE_IRIS_HOST_TEST 1
+#define ACE6_IRIS_HOST_TEST 1
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "annibale_iris_private.h"
+#include "ace6_iris_private.h"
 
 struct iris_controller g_iris;
 static uint32_t regs[IRIS_APPS_SMMU_SIZE / 4];
@@ -95,7 +95,7 @@ int main(void)
 
 
 def main():
-    source = (DRIVER / 'annibale_iris_hw.c').read_text()
+    source = (DRIVER / 'ace6_iris_hw.c').read_text()
     start = source.index('static bool\niris_smmu_setup_routes(')
     end = source.index('\n}\n', start) + 3
     mask = next(line for line in source.splitlines() if line.startswith('#define IRIS_PTE_ADDR_MASK '))

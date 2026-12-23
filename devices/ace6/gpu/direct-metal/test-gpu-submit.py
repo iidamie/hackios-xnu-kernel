@@ -6,11 +6,11 @@ import subprocess
 import tempfile
 
 kernel = Path(__file__).resolve().parents[4]
-source = (kernel / 'xnu26/files/iokit/Kernel/AnnibaleGPUSubmit.inc').read_text()
+source = (kernel / 'xnu26/files/iokit/Kernel/Ace6GPUSubmit.inc').read_text()
 room = source[source.index('static bool\ngpuUpdatesDisplay'):source.index('/* Submission validation')]
 pacing = (kernel / 'xnu26/files/iokit/Kernel/MiniFramebufferPacing.inc').read_text()
 reads = pacing[pacing.index('static void\nreserveDisplayReads'):pacing.index('static uint32_t shownDrawn')]
-gpu = (kernel / 'xnu26/files/iokit/Kernel/AnnibaleGPU.cpp').read_text()
+gpu = (kernel / 'xnu26/files/iokit/Kernel/Ace6GPU.cpp').read_text()
 flags = '\n'.join(line for line in gpu.splitlines() if line.startswith(('#define MSM_SUBMIT_BO_', '#define GPU_SUBMIT_BO_TRACK ')))
 fixture = r'''
 #include <cassert>
@@ -49,7 +49,7 @@ static int thread_tid(int tid) { return tid; }
 static void IOLockLock(std::mutex *m) { m->lock(); }
 static void IOLockUnlock(std::mutex *m) { m->unlock(); }
 static unsigned admissionLines;
-static void annibale_tl(const char *, ...) { admissionLines++; }
+static void ace6_tl(const char *, ...) { admissionLines++; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static unsigned issued[16], retired[16], depth = 8, entered, finished, lockedWaits;
 static std::vector<unsigned> order, targets;
@@ -58,12 +58,12 @@ static std::atomic<bool> holdBeforePublish{false}, allowPublish{false}, atBefore
 static uint64_t mach_absolute_time() { return now; }
 static uint32_t adreno8_context_depth_mock() { return depth; }
 #define adreno8_context_depth adreno8_context_depth_mock
-static bool annibale_gpu_context_healthy(int slot) { return slot >= 0 && slot < 16; }
-static unsigned annibale_gpu_depth_target(int slot, unsigned size) {
+static bool ace6_gpu_context_healthy(int slot) { return slot >= 0 && slot < 16; }
+static unsigned ace6_gpu_depth_target(int slot, unsigned size) {
     if (issued[slot] < size) return 0;
     return (unsigned(slot) << 27) | (issued[slot] - size + 1);
 }
-static bool annibale_gpu_done(unsigned target) {
+static bool ace6_gpu_done(unsigned target) {
     return retired[target >> 27] >= (target & 0x7ffffff);
 }
 static void depthWaitEntry(int slot, unsigned target, unsigned size) {
@@ -92,8 +92,8 @@ static bool gpuWait(unsigned target, unsigned budget) {
     lastBudget = budget;
     changed.notify_all();
     if (!budget) return false;
-    if (!annibale_gpu_done(target)) ++gpuFenceWaits;
-    while (!annibale_gpu_done(target) && !gGPUStopping && !failNext)
+    if (!ace6_gpu_done(target)) ++gpuFenceWaits;
+    while (!ace6_gpu_done(target) && !gGPUStopping && !failNext)
         IOLockSleep(gGPULock, nullptr, THREAD_UNINT);
     if (failNext) { failNext = false; return false; }
     return !gGPUStopping;

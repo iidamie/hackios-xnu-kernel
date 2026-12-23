@@ -100,7 +100,7 @@ dylib_flags=(-target arm64e-apple-ios26.5 -isysroot "$sdk" -Os -fblocks -dynamic
     -Wl,-U,_IOMobileFramebufferSwapSetLayer -Wl,-U,_IOMobileFramebufferSwapSetEventWait \
     -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
     "$port/userland/userland/src/inject26.c" -o "$small/lib/libhakios26.dylib"
-"$clang" "${dylib_flags[@]}" -Wno-four-char-constants -DANNIBALE_AVC \
+"$clang" "${dylib_flags[@]}" -Wno-four-char-constants -DACE6_AVC \
     -iquote "$repo/xnu26/files/bsd/sys" -framework Foundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOSurface \
     -install_name /hakios/lib/libhakios-vt.dylib \
     "$port/userland/userland/src/videotoolbox_iris.c" \

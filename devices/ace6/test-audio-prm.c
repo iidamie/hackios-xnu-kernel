@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../xnu26/files/bsd/dev/annibale/audio/Ace6AudioPrm.h"
+#include "../../xnu26/files/bsd/dev/ace6/audio/Ace6AudioPrm.h"
 
 int
 main(void)

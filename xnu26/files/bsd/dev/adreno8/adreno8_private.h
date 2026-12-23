@@ -21,7 +21,7 @@ extern void loader_log_line(const char *line);
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 extern boolean_t ml_get_interrupts_enabled(void);
-extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern const uint8_t *ace6_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 struct adreno8_block {
 	const char *name;

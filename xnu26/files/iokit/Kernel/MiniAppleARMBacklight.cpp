@@ -91,8 +91,8 @@
 static TUNABLE(uint32_t, gBLArb, "bl_arb", 1);
 static TUNABLE(uint32_t, gBLDedup, "bl_dedup", 1);
 extern "C" {
-TUNABLE(uint32_t, annibale_bl_trace, "bl_trace", 0);
-void annibale_tl(const char * format, ...) __printflike(1, 2);
+TUNABLE(uint32_t, ace6_bl_trace, "bl_trace", 0);
+void ace6_tl(const char * format, ...) __printflike(1, 2);
 }
 
 /*
@@ -156,11 +156,11 @@ millinits_to_slider16(uint32_t millinits)
 
 /* The level the mixers were last given, in 1024ths (nits over kBLMilliNitsMax; full while the panel takes the value). */
 extern "C" {
-uint32_t annibale_backlight_level = kBLLevelFull;
-uint64_t annibale_cpufreq_touched(void);
-bool annibale_backlight_load(uint32_t *panel_v_out, uint32_t *millinits_out);
-void annibale_backlight_save(uint32_t panel_v, uint32_t millinits);
-bool annibale_nvram_kept(void);                                             /* AnnibaleNVRAM.cpp */
+uint32_t ace6_backlight_level = kBLLevelFull;
+uint64_t ace6_cpufreq_touched(void);
+bool ace6_backlight_load(uint32_t *panel_v_out, uint32_t *millinits_out);
+void ace6_backlight_save(uint32_t panel_v, uint32_t millinits);
+bool ace6_nvram_kept(void);                                             /* AnnibaleNVRAM.cpp */
 }
 
 class AppleARMBacklight : public IOService
@@ -403,7 +403,7 @@ bl_commit(uint64_t v, uint64_t millinits, const char * tkey, uint64_t traw, cons
 		bl.service_off = false;
 	}
 	if (touch_save) {
-		annibale_backlight_save((uint32_t) v, (uint32_t) millinits);
+		ace6_backlight_save((uint32_t) v, (uint32_t) millinits);
 		bl.nvram_seeded = true;
 		bl.service->setProperty("annibale-bl-restored", kOSBooleanTrue);
 	}
@@ -414,13 +414,13 @@ bl_commit(uint64_t v, uint64_t millinits, const char * tkey, uint64_t traw, cons
 		/* with fb_dcs=4 the panel takes v itself, and the mixers are given the full level */
 		uint32_t mixed = MiniIOMobileFramebufferDCS((uint32_t) v) ? kBLLevelFull : level;
 
-		if (mixed != annibale_backlight_level) {
-			annibale_backlight_level = mixed;
+		if (mixed != ace6_backlight_level) {
+			ace6_backlight_level = mixed;
 			MiniIOMobileFramebufferDim(mixed);
 		}
 	}
-	if (annibale_bl_trace != 0) {
-		annibale_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u %s at %llu\n",
+	if (ace6_bl_trace != 0) {
+		ace6_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u %s at %llu\n",
 		    from_service ? "svc" : "mfb", who, tkey != NULL ? tkey : "-", traw, millinits, v,
 		    want_before, MiniIOMobileFramebufferDCSWanted(),
 		    deferred ? "dwr" : may ? "wr" : "blk",
@@ -445,8 +445,8 @@ bl_def_drop(bool from_service, const char * who)
 {
 	bl.def_pending = false;
 	(void) thread_call_cancel(bl.defcall);
-	if (annibale_bl_trace != 0) {
-		annibale_tl("tl: B %s %s - defdrop at %llu\n",
+	if (ace6_bl_trace != 0) {
+		ace6_tl("tl: B %s %s - defdrop at %llu\n",
 		    from_service ? "svc" : "mfb", who, bl_micros(mach_absolute_time()));
 	}
 }
@@ -512,7 +512,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		}
 	}
 	{
-		uint64_t touch_win, touched = annibale_cpufreq_touched();
+		uint64_t touch_win, touched = ace6_cpufreq_touched();
 		nanoseconds_to_absolutetime(400 * NSEC_PER_MSEC, &active_win);
 		nanoseconds_to_absolutetime(3000 * NSEC_PER_MSEC, &touch_win);
 		if (touched != 0 && now >= touched && now - touched <= touch_win) {
@@ -575,8 +575,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			 * suppressed, which would leave the panel dark.
 			 */
 			bl.precise_valid = false;
-			if (may && !MiniIOMobileFramebufferDCS(0) && annibale_backlight_level != 0) {
-				annibale_backlight_level = 0;
+			if (may && !MiniIOMobileFramebufferDCS(0) && ace6_backlight_level != 0) {
+				ace6_backlight_level = 0;
 				MiniIOMobileFramebufferDim(0);
 			}
 			snprintf(bl.line + used, sizeof(bl.line) - used,
@@ -584,8 +584,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			    (long long) s16, bl.last_millinits / 1000, bl.last_millinits % 1000,
 			    may ? "" : ", not written");
 			bl_log();
-			if (annibale_bl_trace != 0) {
-				annibale_tl("tl: B %s %s %s=%lld off want %u>%u %s at %llu\n",
+			if (ace6_bl_trace != 0) {
+				ace6_tl("tl: B %s %s %s=%lld off want %u>%u %s at %llu\n",
 				    from_service ? "svc" : "mfb", who, tkey, (long long) s16,
 				    want_before, MiniIOMobileFramebufferDCSWanted(), may ? "off" : "blk",
 				    bl_micros(mach_absolute_time()));
@@ -622,8 +622,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			 * suppressed, which would leave the panel dark.
 			 */
 			bl.precise_valid = false;
-			if (may && !MiniIOMobileFramebufferDCS(0) && annibale_backlight_level != 0) {
-				annibale_backlight_level = 0;
+			if (may && !MiniIOMobileFramebufferDCS(0) && ace6_backlight_level != 0) {
+				ace6_backlight_level = 0;
 				MiniIOMobileFramebufferDim(0);
 			}
 			snprintf(bl.line + used, sizeof(bl.line) - used,
@@ -631,8 +631,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			    bl.last_millinits / 1000, bl.last_millinits % 1000,
 			    may ? "" : ", not written");
 			bl_log();
-			if (annibale_bl_trace != 0) {
-				annibale_tl("tl: B %s %s %s=0 off want %u>%u %s at %llu\n",
+			if (ace6_bl_trace != 0) {
+				ace6_tl("tl: B %s %s %s=0 off want %u>%u %s at %llu\n",
 				    from_service ? "svc" : "mfb", who, tkey,
 				    want_before, MiniIOMobileFramebufferDCSWanted(), may ? "off" : "blk",
 				    bl_micros(mach_absolute_time()));
@@ -644,8 +644,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 	} else {
 		snprintf(bl.line + used, sizeof(bl.line) - used, "; nothing taken");
 		bl_log();
-		if (annibale_bl_trace != 0) {
-			annibale_tl("tl: B %s %s - skip at %llu\n",
+		if (ace6_bl_trace != 0) {
+			ace6_tl("tl: B %s %s - skip at %llu\n",
 			    from_service ? "svc" : "mfb", who, bl_micros(mach_absolute_time()));
 		}
 		return;
@@ -671,8 +671,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 
 		if (bl.precise_valid && bl.precise_mn / 1000 == traw) {
 			/* the last 16.16 request's brightness restated in whole nits: nothing new to apply */
-			if (annibale_bl_trace != 0) {
-				annibale_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u dup at %llu\n",
+			if (ace6_bl_trace != 0) {
+				ace6_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u dup at %llu\n",
 				    from_service ? "svc" : "mfb", who, tkey, traw, millinits, v,
 				    want_now, want_now, bl_micros(mach_absolute_time()));
 			}
@@ -699,8 +699,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			(void) thread_call_cancel(bl.defcall);
 			thread_call_enter_delayed(bl.defcall, now + interval);
 		}
-		if (annibale_bl_trace != 0) {
-			annibale_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u def at %llu\n",
+		if (ace6_bl_trace != 0) {
+			ace6_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u def at %llu\n",
 			    from_service ? "svc" : "mfb", who, tkey, traw, millinits, v,
 			    want_now, want_now, bl_micros(mach_absolute_time()));
 		}
@@ -738,7 +738,7 @@ AppleARMBacklight::setProperties(OSObject * properties)
 			uint64_t mn = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
 			mn = mn < kBLMilliNitsMin ? kBLMilliNitsMin : mn > kBLMilliNitsMax ? kBLMilliNitsMax : mn;
 			uint64_t seed_v = bl_dbv(mn);
-			annibale_backlight_save((uint32_t) seed_v, (uint32_t) mn);
+			ace6_backlight_save((uint32_t) seed_v, (uint32_t) mn);
 			bl.nvram_seeded = true;
 			seeded = true;
 		}
@@ -819,7 +819,7 @@ nvram_number(const char * name, uint64_t * out)
 }
 
 bool
-annibale_backlight_load(uint32_t * panel_v_out, uint32_t * millinits_out)
+ace6_backlight_load(uint32_t * panel_v_out, uint32_t * millinits_out)
 {
 	uint64_t v, n16, millinits;
 
@@ -842,7 +842,7 @@ annibale_backlight_load(uint32_t * panel_v_out, uint32_t * millinits_out)
 
 /* With bl.lock held. */
 void
-annibale_backlight_save(uint32_t panel_v, uint32_t millinits)
+ace6_backlight_save(uint32_t panel_v, uint32_t millinits)
 {
 	static uint32_t saved_v, saved_mn;
 	IORegistryEntry * options;
@@ -893,14 +893,14 @@ MiniAppleARMBacklightStart(IOService * provider)
 		IOLog("MiniAppleARMBacklight: cannot create the service\n");
 		return;
 	}
-	bool restored = annibale_backlight_load(&saved_v, &saved_mn);
+	bool restored = ace6_backlight_load(&saved_v, &saved_mn);
 	bl.last_v = saved_v;
 	bl.last_millinits = saved_mn;
 	bl.nvram_seeded = restored;
 	boot_level = (uint32_t) (bl.last_millinits * kBLLevelFull / kBLMilliNitsMax);
 	boot_mixed = MiniIOMobileFramebufferDCS((uint32_t) bl.last_v) ? kBLLevelFull : boot_level;
-	if (boot_mixed != annibale_backlight_level) {
-		annibale_backlight_level = boot_mixed;
+	if (boot_mixed != ace6_backlight_level) {
+		ace6_backlight_level = boot_mixed;
 		MiniIOMobileFramebufferDim(boot_mixed);
 	}
 	backlight->setProperty("backlight-control", kOSBooleanTrue);

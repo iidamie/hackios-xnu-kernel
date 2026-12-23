@@ -116,7 +116,7 @@
  */
 
 struct vc_info vinfo;
-extern uint32_t annibale_frames_shown;
+extern uint32_t ace6_frames_shown;
 
 void noroot_icon_test(void);
 
@@ -1333,7 +1333,7 @@ vc_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top,
 	int      linelongs, col;
 	int      rowline, rowlongs;
 
-	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+	if (!vinfo.v_depth || ace6_frames_shown != 0) {
 		return;
 	}
 
@@ -1616,7 +1616,7 @@ static void
 vc_paint_char(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
     unsigned char ch_previous, int attrs_previous)
 {
-	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+	if (!vinfo.v_depth || ace6_frames_shown != 0) {
 		return;
 	}
 
@@ -1704,7 +1704,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
 	uint32_t *where;
 	int line, col;
 
-	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+	if (!vinfo.v_depth || ace6_frames_shown != 0) {
 		return;
 	}
 
@@ -1737,7 +1737,7 @@ vc_scroll_down(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
 {
 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
 
-	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+	if (!vinfo.v_depth || ace6_frames_shown != 0) {
 		return;
 	}
 
@@ -1771,7 +1771,7 @@ vc_scroll_up(int num, unsigned int scrreg_top, unsigned int scrreg_bottom)
 {
 	uint32_t *from, *to, linelongs, i, line, rowline, rowscanline;
 
-	if (!vinfo.v_depth || annibale_frames_shown != 0) {
+	if (!vinfo.v_depth || ace6_frames_shown != 0) {
 		return;
 	}
 

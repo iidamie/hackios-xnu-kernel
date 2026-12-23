@@ -233,7 +233,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 		FlushPoC_DcacheRegion((vm_offset_t) header, sizeof(*header));
 		return;
 	}
-	annibale_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u\n",
+	ace6_tl("tl: rec %u swap %u us %llu buf %d drew %u set 0x%x clr 0x%x sids %u,%u,%u,%u band %d..%d bseq %u->%u all %u\n",
 	    rec_idx, swapWord(swap, SWAP_ID), (unsigned long long) micros(now),
 	    flip.ready ? flip.shown : 0, drewPanel ? 1u : 0u,
 	    swapWord(swap, SWAP_LAYERS_SET), swapWord(swap, SWAP_LAYERS_CLEARED),
@@ -243,7 +243,7 @@ IOMobileFramebuffer::recordFrame(const uint8_t * swap, MiniIOSurface * s, bool c
 }
 
 extern "C" int
-annibale_fb_rec_arm(int value, int * currentOut)
+ace6_fb_rec_arm(int value, int * currentOut)
 {
 	IOMobileFramebuffer * fb = gFBInstance;
 
@@ -285,7 +285,7 @@ annibale_fb_rec_arm(int value, int * currentOut)
 }
 
 extern "C" void
-annibale_fb_rec_info(char * buf, size_t size)
+ace6_fb_rec_info(char * buf, size_t size)
 {
 	IOMobileFramebuffer * fb = gFBInstance;
 
@@ -331,7 +331,7 @@ IOMobileFramebuffer::recTailMain(thread_call_param_t self, thread_call_param_t u
  * end of an animation is in the stream. 0 stops it, as kern.annibale.rec_arm=0 does.
  */
 extern "C" int
-annibale_fb_rec_stream(int value, int * currentOut)
+ace6_fb_rec_stream(int value, int * currentOut)
 {
 	IOMobileFramebuffer * fb = gFBInstance;
 

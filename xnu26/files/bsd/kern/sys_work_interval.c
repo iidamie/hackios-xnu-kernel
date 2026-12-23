@@ -41,10 +41,10 @@ extern kern_return_t
 kern_work_interval_lookup_type(thread_t thread, uint64_t work_interval_id, uint32_t *out_type);
 #include <os/atomic_private.h>
 
-extern void annibale_perfctl_work_interval(uint32_t op, uint32_t wi_type,
+extern void ace6_perfctl_work_interval(uint32_t op, uint32_t wi_type,
     uint64_t start, uint64_t finish, uint64_t deadline);
 
-struct annibale_wi_instance {
+struct ace6_wi_instance {
 	uint64_t wi_id;
 	uint64_t instance_id;
 	uint64_t start;
@@ -288,7 +288,7 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
 	case 6:
 	case 7:
 	case 8: {
-		struct annibale_wi_instance inst;
+		struct ace6_wi_instance inst;
 		uint32_t wi_type = WORK_INTERVAL_TYPE_LAST;
 
 		if (uap->arg == USER_ADDR_NULL || uap->len < 0x38 || uap->len > sizeof(inst)) {
@@ -303,11 +303,11 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
 		}
 		if (operation == 6) {
 			uint64_t id = os_atomic_inc(&wi_next_instance_id, relaxed);
-			if ((error = copyout(&id, uap->arg + offsetof(struct annibale_wi_instance, instance_id), sizeof(id))) != 0) {
+			if ((error = copyout(&id, uap->arg + offsetof(struct ace6_wi_instance, instance_id), sizeof(id))) != 0) {
 				return error;
 			}
 		}
-		annibale_perfctl_work_interval(operation, wi_type, inst.start, inst.finish, inst.deadline);
+		ace6_perfctl_work_interval(operation, wi_type, inst.start, inst.finish, inst.deadline);
 		return 0;
 	}
 

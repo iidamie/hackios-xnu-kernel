@@ -75,7 +75,7 @@ ace6_trace_dhcp(bool outgoing, bool delivered, const uint8_t *frame, size_t leng
 	if (bytes_present > udp_length - UDP_HEADER) {
 		bytes_present = udp_length - UDP_HEADER;
 	}
-	annibale_wifi_tell("ace6-wifi: en0 DHCP %s %s %s %s client=%s broadcast=%u\n",
+	ace6_wifi_tell("ace6-wifi: en0 DHCP %s %s %s %s client=%s broadcast=%u\n",
 	    outgoing ? "tx" : "rx", from_server ? "server" : "client",
 	    ace6_dhcp_type(bootp + BOOTP_WITH_COOKIE, bytes_present - BOOTP_WITH_COOKIE),
 	    delivered ? (outgoing ? "queued" : "delivered") : "dropped",

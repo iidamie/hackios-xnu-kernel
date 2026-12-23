@@ -20,7 +20,7 @@
  *     (the image's first 512 KiB) through BHI, the MHI contexts at READY, M0, the whole image through
  *     BHIe, mission mode. Everything is polled.
  *
- * The image is fw/amss20.bin of the RAM disk (annibale_image.c; package.py WIFI_FW=1) when the SoC
+ * The image is fw/amss20.bin of the RAM disk (ace6_image.c; package.py WIFI_FW=1) when the SoC
  * version register says hardware 2.0, the only WCN7850 ath12k knows, else fw/amss.bin; pcie_fw=1 or 2
  * picks one. pcie_fw=3 takes fw/lfw-amss.bin, linux-firmware's ath12k/WCN7850/hw2.0/amss.bin (the build
  * made for ath12k; with its m3.bin as fw/lfw-m3.bin, mhi_pcie.c), copied there by hand. Nothing is undone: the card keeps running, the streams stay matched and the memory stays
@@ -37,17 +37,17 @@
 #include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/systm.h>
-#include <sys/annibale_qrtr.h>
+#include <sys/ace6_qrtr.h>
 #include <vm/vm_kern.h>
 #include <vm/memory_types.h>
 #include "mhi_boot.h"
 #include "mhi_pcie_private.h"
-#include "../annibale/annibale_apps_smmu_private.h"
+#include "../ace6/ace6_apps_smmu_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 extern uint64_t kvtophys(vm_offset_t va);
-extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern const uint8_t *ace6_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 #define printf mhi_pcie_say
 #define rd mhi_pcie_rd
@@ -160,7 +160,7 @@ dma_open(void)
 	dma.size = mb << 20;
 	uint32_t speaker = 0;
 	if (PE_parse_boot_argn("speaker", &speaker, sizeof(speaker)) && speaker == 1) {
-		dma.size -= ANNIBALE_AUDIO_LOW_DMA_BYTES;
+		dma.size -= ACE6_AUDIO_LOW_DMA_BYTES;
 	}
 	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
 	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
@@ -204,7 +204,7 @@ mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa)
 	return dma_alloc(bytes, pa);
 }
 
-/* for the driver (annibale_lx.c): its memory for the card, in pages; the card sees it at its physical address */
+/* for the driver (ace6_lx.c): its memory for the card, in pages; the card sees it at its physical address */
 void *
 mhi_pcie_radio_memory(uint64_t bytes, uint64_t *pa)
 {
@@ -248,7 +248,7 @@ static bool
 smmu_open(void)
 {
 	uint32_t idr0, idr1, banks, pages, used = 0;
-	uint32_t smrs[ANNIBALE_APPS_SMMU_MAX_SMRS];
+	uint32_t smrs[ACE6_APPS_SMMU_MAX_SMRS];
 
 	smmu = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);
 	if (smmu == 0) {
@@ -256,7 +256,7 @@ smmu_open(void)
 	}
 	idr0 = rd(smmu + 0x20);
 	idr1 = rd(smmu + 0x24);
-	smmu_streams = MIN(idr0 & 0xff, ANNIBALE_APPS_SMMU_MAX_SMRS);
+	smmu_streams = MIN(idr0 & 0xff, ACE6_APPS_SMMU_MAX_SMRS);
 	banks = idr1 & 0xff;
 	pages = 1u << (((idr1 >> 28) & 7) + 1);
 	printf("pcie: step 7: apps SMMU SCR0 %#x IDR0 %#x IDR1 %#x: %u stream matches, %u context banks, %u pages\n",
@@ -529,7 +529,7 @@ stage_image(uint64_t *seg_pa, uint32_t *size, uint32_t *segments)
 	if (which == 0 || which >= sizeof(names) / sizeof(names[0])) {
 		which = ((soc_version >> 8) & 0xf) == 2 ? 2 : 1;
 	}
-	image = annibale_image_file("fw", names[which], &disk_size, &disk);
+	image = ace6_image_file("fw", names[which], &disk_size, &disk);
 	printf("pcie: step 7: SoC version %#llx (major %llu minor %llu): %s, %llu bytes from md%d\n", soc_version,
 	    (soc_version >> 8) & 0xf, (soc_version >> 4) & 0xf, names[which], disk_size, disk);
 	if (image == NULL || disk_size == 0 || disk_size > MAX_SEGMENTS * SEGMENT) {
@@ -692,9 +692,9 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	mhi_pcie_pause("step 7: the apps SMMU's matches for streams 0x1400 and 0x1401");
 	bool streams_ready = false;
 	if (smmu_open()) {
-		annibale_apps_smmu_lock();
+		ace6_apps_smmu_lock();
 		streams_ready = smmu_pass(0x1400) && smmu_pass(0x1401);
-		annibale_apps_smmu_unlock();
+		ace6_apps_smmu_unlock();
 	}
 	if (!streams_ready) {
 		printf("pcie: step 7: the card's streams cannot be passed through; stopped before its power-up\n");
@@ -750,7 +750,7 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
  *
  * QRTR runs over the MHI channel pair IPCR (ath12k mhi.c: channel 20 to the card, 21 from it, both reporting on event
  * ring 1). Their contexts are filled and each is started with a command (MHI_CMD_START_CHAN, completed on event ring
- * 0); receive buffers wait on 21. The router (annibale_qrtr.c) is attached to channel 20 and becomes the QMI helpers'
+ * 0); receive buffers wait on 21. The router (ace6_qrtr.c) is attached to channel 20 and becomes the QMI helpers'
  * transport; a thread of ours then reads both event rings for as long as the phone runs, handing what arrives on 21
  * to the router: the card's HELLO is answered there, and its name service tells of the Wi-Fi firmware's service
  * (WLFW, 69). Ring elements and events after Linux drivers/bus/mhi/common.h and internal.h.
@@ -897,7 +897,7 @@ event(unsigned r, const uint8_t *el)
 	    pointer < dl.pa + IPCR_ELEMENTS * ELEMENT) {
 		uint8_t i = dl_at[(pointer - dl.pa) / ELEMENT];
 
-		annibale_qrtr_input(dl_buffer[i], MIN(d0 & 0xffff, IPCR_BUFFER));
+		ace6_qrtr_input(dl_buffer[i], MIN(d0 & 0xffff, IPCR_BUFFER));
 		dl_queue(i);
 		doorbell(MHI_CHDB(IPCR_DL), dl.wp);
 	} else if (type == EV_TRANSFER && (d1 >> 24) == IPCR_UL) {
@@ -997,7 +997,7 @@ ipcr_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	while (__atomic_load_n(&ipcr_state, __ATOMIC_ACQUIRE) == IPCR_RUNNING) {
 		unsigned moved = events(0) + events(1);
-		annibale_qrtr_fresh();
+		ace6_qrtr_fresh();
 		uint32_t to_ms = (moved != 0) ? 2 : 10;
 		assert_wait_timeout((event_t)&dl, THREAD_UNINT, to_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
@@ -1037,8 +1037,8 @@ mhi_pcie_ipcr(void)
 		return false;
 	}
 	__atomic_store_n(&ipcr_state, IPCR_RUNNING, __ATOMIC_RELEASE);
-	annibale_qrtr_attach(ipcr_send);
-	annibale_qmi_set_transport(&annibale_qrtr);
+	ace6_qrtr_attach(ipcr_send);
+	ace6_qmi_set_transport(&ace6_qrtr);
 	for (uint8_t i = 0; i < IPCR_ELEMENTS - 1; i++) {
 		dl_queue(i);
 	}

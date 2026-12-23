@@ -6279,7 +6279,7 @@ static int xu_adsp_fw_getvar(CHAR8 *out,UINTN bytes){
 // SPDX-License-Identifier: MIT
 // Shared PAS 0x24 transport. DTB AUTH is gated by a verified V58 destination.
 #ifdef ACE6_DIRECT_SCM
-#include <sys/annibale_scm.h>
+#include <sys/ace6_scm.h>
 #endif
 static struct ai_plan am_main,am_dtb;
 static vm_offset_t am_mapping;
@@ -6305,7 +6305,7 @@ static struct ap_reply __attribute__((noinline)) am_smc(void *ctx,struct ap_requ
 #if defined(ACE6_ADSP_RUNTIME) || defined(ACE6_DIRECT_SCM)
  const uint64_t args[] = {q.first, q.second, q.third, 0};
  Sm8750SmcResult reply;
- int32_t status = annibale_scm_call(q.function, q.arginfo, args, &reply);
+ int32_t status = ace6_scm_call(q.function, q.arginfo, args, &reply);
  r = (struct ap_reply){status, reply.x1, reply.x2, reply.x3, reply.calls};
 #else
  uint64_t session=0;

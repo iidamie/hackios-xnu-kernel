@@ -4,7 +4,7 @@
 #include "adreno8_memory_private.h"
 #include "adreno8_clock_private.h"
 #include "adreno8_context_private.h"
-#include <sys/annibale_input.h>
+#include <sys/ace6_input.h>
 #include <kern/sched_prim.h>
 
 #define printf adreno8_say
@@ -180,7 +180,7 @@ adreno8_hfi_health(void)
 static uint64_t retired_ticks;
 uint64_t adreno8_retired_total;                 /* never reset: adreno8_speed_tick()'s measure of load */
 static uint32_t retired_count, retired_by[7];
-extern void annibale_tl(const char *format, ...) __printflike(1, 2);
+extern void ace6_tl(const char *format, ...) __printflike(1, 2);
 
 /*
  * Boot-arg gpu_tl=1: a line for every submission retired, "tl: R TIMESTAMP sub US sop US eop US",
@@ -236,11 +236,11 @@ adreno8_retire_note(const uint32_t *msg)
 				lo = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_LO);
 				hi = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_HI);
 			}
-			annibale_tl("tl: R clock ao %llu mach %llu\n", ((uint64_t)hi << 32 | lo) * 10 / 192, nanos / 1000);
+			ace6_tl("tl: R clock ao %llu mach %llu\n", ((uint64_t)hi << 32 | lo) * 10 / 192, nanos / 1000);
 			clocked = true;
 		}
 
-		annibale_tl("tl: R %u ctx %u sub %llu sop %llu eop %llu\n", msg[2], msg[1], submitted * 10 / 192, sop * 10 / 192, eop * 10 / 192);
+		ace6_tl("tl: R %u ctx %u sub %llu sop %llu eop %llu\n", msg[2], msg[1], submitted * 10 / 192, sop * 10 / 192, eop * 10 / 192);
 	}
 
 	if (ticks * 10 / 192 >= LONG_SUBMISSION_US) {

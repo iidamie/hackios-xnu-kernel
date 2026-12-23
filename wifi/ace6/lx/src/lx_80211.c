@@ -1066,7 +1066,7 @@ lx_station_down(struct lx_radio *radio)
  * is to be `quiet`, only listens. 0 when the driver has said the scan is over.
  */
 int
-lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool quiet, const struct annibale_sta_scan *what)
+lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool quiet, const struct ace6_sta_scan *what)
 {
 	struct ieee80211_hw *hw = &radio->hw;
 	struct ieee80211_scan_request *request;

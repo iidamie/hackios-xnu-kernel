@@ -60,8 +60,8 @@ static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
 
 /* MiniAppleARMBacklight.cpp's: bl_trace=1 traces every request there and every write the panel gets here. */
 extern "C" {
-extern uint32_t annibale_bl_trace;
-void annibale_tl(const char * format, ...) __printflike(1, 2);
+extern uint32_t ace6_bl_trace;
+void ace6_tl(const char * format, ...) __printflike(1, 2);
 }
 
 #define DCS_DSI0_PHYS           0x0ae94000UL
@@ -378,10 +378,10 @@ dcs_write(uint32_t value, bool log, bool maySleep = true)
 	uint64_t sent_now = mach_absolute_time();
 	__atomic_store_n(&dcs.sentAt, sent_now, __ATOMIC_RELEASE);
 	if (trace_power) {
-		annibale_tl("fb power: dbv=%u at=%llu us\n", value, micros(sent_now));
+		ace6_tl("fb power: dbv=%u at=%llu us\n", value, micros(sent_now));
 	}
-	if (annibale_bl_trace != 0) {
-		annibale_tl("tl: B dcs #%u dbv %u at %llu\n", dcs.writes, value, micros(sent_now));
+	if (ace6_bl_trace != 0) {
+		ace6_tl("tl: B dcs #%u dbv %u at %llu\n", dcs.writes, value, micros(sent_now));
 	}
 	return true;
 }
@@ -450,7 +450,7 @@ dcs_look(void)
 	return NULL;
 }
 
-extern "C" bool annibale_backlight_load(uint32_t *panel_v_out, uint32_t *millinits_out);
+extern "C" bool ace6_backlight_load(uint32_t *panel_v_out, uint32_t *millinits_out);
 
 /* The start's checks, with dcs.lock held. */
 static void
@@ -493,7 +493,7 @@ dcs_test(void)
 		return;
 	}
 	uint32_t target = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
-	if (target == DCS_NO_DBV && !annibale_backlight_load(&target, NULL)) {
+	if (target == DCS_NO_DBV && !ace6_backlight_load(&target, NULL)) {
 		target = kAce6PanelDbvDefault;
 	}
 	if (!dcs_write(target, true)) {
@@ -592,7 +592,7 @@ dcs_restore_firmware(void)
 	}
 	if (__atomic_load_n(&dcs.sending, __ATOMIC_ACQUIRE) ||
 	    (dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0 || dcs_rd(DSI_TPG_CTRL) != 0) {
-		annibale_tl("fb return: DCS command path still in use\n");
+		ace6_tl("fb return: DCS command path still in use\n");
 		return false;
 	}
 	return !dcs.restore || (dcs_state() == DCS_READY && dcs_write(dcs.firmwareDbv, false, false));

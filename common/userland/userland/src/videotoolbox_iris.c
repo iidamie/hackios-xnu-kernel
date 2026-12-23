@@ -20,7 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#include "annibale_iris.h"
+#include "ace6_iris.h"
 
 #ifndef IRIS_VT_HOST_TEST
 #include <CoreFoundation/CoreFoundation.h>
@@ -976,8 +976,8 @@ iris_decoder_create_instance(CMVideoCodecType codec_type, CFAllocatorRef allocat
 	return noErr;
 }
 
-#ifdef ANNIBALE_AVC
-extern OSStatus annibale_register_avc(bool mirroring);
+#ifdef ACE6_AVC
+extern OSStatus ace6_register_avc(bool mirroring);
 #endif
 
 static void
@@ -998,10 +998,10 @@ iris_register_once(void)
 		return;
 	}
 
-#ifdef ANNIBALE_AVC
+#ifdef ACE6_AVC
 	bool mirroring = !strcmp(getprogname(), "airplayd");
 	if (info.codecs_mask & IRIS_CODEC_MASK_H264) {
-		iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
+		iris_plugin_log("iris_vt: AVC registration status %d\n", (int)ace6_register_avc(mirroring));
 	}
 	if (mirroring) return;
 #endif
@@ -1047,11 +1047,11 @@ static void
 iris_plugin_init(void)
 {
 	register_iris_videotoolbox_decoders();
-#ifdef ANNIBALE_AVC
+#ifdef ACE6_AVC
 	if (!strcmp(getprogname(), "airplayd")) return;
 #endif
 	const char *missing = NULL;
-	int st = annibale_register_vcphevc_encoder(&missing);
+	int st = ace6_register_vcphevc_encoder(&missing);
 	if (missing == NULL) {
 		iris_plugin_log("iris_vt: registered VCPHEVC software encoder for 'hvc1' (%d)\n", st);
 	}

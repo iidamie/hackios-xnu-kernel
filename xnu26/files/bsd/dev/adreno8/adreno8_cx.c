@@ -2,7 +2,7 @@
 #include "adreno8_private.h"
 #include "adreno8_rpmh_private.h"
 #include "adreno8_clock_private.h"
-#include <sys/annibale_scm.h>
+#include <sys/ace6_scm.h>
 
 #define printf adreno8_say
 
@@ -695,7 +695,7 @@ adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t argument0,
 	const uint64_t args[] = { argument0, argument1, argument2, argument3 };
 	Sm8750SmcResult reply;
 	adreno8_announce("SCM call %#llx arguments %#llx %#llx %#llx", function, argument0, argument1, argument2);
-	int32_t status = annibale_scm_call((uint32_t)function, (uint32_t)arginfo, args, &reply);
+	int32_t status = ace6_scm_call((uint32_t)function, (uint32_t)arginfo, args, &reply);
 	*answer = reply.x1;
 	printf("adreno8: %u: SCM %#llx returned %d, answer %#llx, calls %u\n",
 	    adreno8_step, function, status, reply.x1, reply.calls);

@@ -13,16 +13,16 @@
 #include <arpa/inet.h>
 #include <ptrauth.h>
 #include <stddef.h>
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
 #include <wels/codec_api.h>
 #else
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#include "annibale_iris.h"
+#include "ace6_iris.h"
 #endif
 
-#ifndef ANNIBALE_OPENH264
+#ifndef ACE6_OPENH264
 static_assert(sizeof(struct iris_encoder_params) == 28, "Iris encoder parameters ABI changed");
 static_assert(sizeof(struct iris_encode_frame) == 48, "Iris encode frame ABI changed");
 static_assert(offsetof(struct iris_encode_frame, output) == 32, "Iris output offset changed");
@@ -44,7 +44,7 @@ extern const CFStringRef kVTVideoEncoder_IsHardwareAccelerated, kVTVideoEncoder_
 namespace {
 struct Encoder {
     void *session;
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
     ISVCEncoder *codec;
     uint8_t *uv;
 #else
@@ -64,7 +64,7 @@ Encoder *storage(CFTypeRef object)
 
 void stop(Encoder *e)
 {
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
     if (e->codec) {
         e->codec->Uninitialize();
         WelsDestroySVCEncoder(e->codec);
@@ -103,7 +103,7 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
 {
     if (size.width < 16 || size.height < 16 || size.width > 1920 || size.height > 1920 ||
         (size.width | size.height) & 1) return kVTParameterErr;
-#ifndef ANNIBALE_OPENH264
+#ifndef ACE6_OPENH264
     if (size.width < IRIS_MIN_DIM || size.height < IRIS_MIN_DIM ||
         size.width * size.height > IRIS_AVC_MAX_PIXELS) return kVTParameterErr;
 #endif
@@ -118,7 +118,7 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
     return VTEncoderSessionSetPixelBufferAttributes(session, (CFDictionaryRef)attributes);
 }
 
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
 OSStatus prepare(Encoder *e)
 {
     SEncParamExt cfg = {};
@@ -225,7 +225,7 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
             CVPixelBufferGetWidth(image) != (size_t)w || CVPixelBufferGetHeight(image) != (size_t)h ||
             CVPixelBufferGetPlaneCount(image) != 2) return kVTParameterErr;
         bool force = properties && CFDictionaryGetValue(properties, kVTEncodeFrameOptionKey_ForceKeyFrame) == kCFBooleanTrue;
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
         bool ready = e->codec;
 #else
         bool ready = e->sid;
@@ -237,7 +237,7 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
         OSStatus err = CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         if (err) return err;
         CMSampleBufferRef buffer = nullptr;
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
         SSourcePicture src = {};
         src.iColorFormat = videoFormatI420;
         src.iPicWidth = w;
@@ -319,7 +319,7 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
 {
     Encoder *e = storage(object);
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) *out = CFRetain(kCFBooleanFalse);
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
     else if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) *out = CFRetain(kCFBooleanFalse);
 #else
     else if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) *out = CFRetain(kCFBooleanTrue);
@@ -339,7 +339,7 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
     if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kVTPropertyNotSupportedErr;
     int n = [(NSNumber *)value intValue];
     if (n <= 0) return kVTParameterErr;
-#ifndef ANNIBALE_OPENH264
+#ifndef ACE6_OPENH264
     if ((CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) && n < IRIS_AVC_MIN_BITRATE) ||
         (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) && n > IRIS_AVC_MAX_INTERVAL))
         return kVTParameterErr;
@@ -389,7 +389,7 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
     OSStatus err = CMDerivedObjectCreate(allocator, &table, VTVideoEncoderGetClassID(), out);
     if (!err) {
         Encoder *e = storage(*out);
-#ifndef ANNIBALE_OPENH264
+#ifndef ACE6_OPENH264
         e->fd = -1;
 #endif
         e->bitrate = 4000000;
@@ -400,10 +400,10 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
 }
 }
 
-extern "C" OSStatus annibale_register_avc(bool mirroring)
+extern "C" OSStatus ace6_register_avc(bool mirroring)
 {
     @autoreleasepool {
-#ifdef ANNIBALE_OPENH264
+#ifdef ACE6_OPENH264
         NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.avc.openh264",
             (id)kVTVideoEncoder_EncoderNameKey:@"OpenH264", (id)kVTVideoEncoder_Rating:@90,
             (id)kVTVideoEncoder_IsHardwareAccelerated:@NO, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES};

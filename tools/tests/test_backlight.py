@@ -76,7 +76,7 @@ def extract(source):
     names = (
         "millinits_to_slider16", "range", "AppleARMBacklight::publish", "list_keys", "bl_print",
         "bl_log", *policy, "bl_take", "AppleARMBacklight::setProperties",
-        "MiniAppleARMBacklightFramebufferProperties", "nvram_number", "annibale_backlight_load",
+        "MiniAppleARMBacklightFramebufferProperties", "nvram_number", "ace6_backlight_load",
     )
     for helper in ("bl_millinits", "bl_dbv"):
         if f"\n{helper}(" in source:
@@ -126,7 +126,7 @@ def mutations(source):
         "off_treated_as_min": replace(source, "if (s16 <= 0)", "if (false)"),
         "persist_idle": replace(source, "if (touch_save)", "if (true)"),
         "persist_removed": replace(source,
-            "annibale_backlight_save((uint32_t) v, (uint32_t) millinits);", "(void) v;"),
+            "ace6_backlight_save((uint32_t) v, (uint32_t) millinits);", "(void) v;"),
         "mid_brightness_guess_restored": replace(source, fixed,
             fixed + "\n\t\t\tif (n16 == fixed_nits(kBLMilliNitsMid)) millinits = kBLMilliNitsMin;"),
         "slider_linear_override_restored": replace(source,

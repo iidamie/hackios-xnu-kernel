@@ -32,8 +32,8 @@
 #include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
-#include <sys/annibale_audio.h>
-#include <sys/annibale_rpmh.h>
+#include <sys/ace6_audio.h>
+#include <sys/ace6_rpmh.h>
 #include <sys/systm.h>
 
 #include "mhi_pcie_private.h"
@@ -44,8 +44,8 @@
 extern lck_mtx_t hakios_aop_mailbox_lock;
 extern void hakios_spmi_lock(void);
 extern void hakios_spmi_unlock(void);
-#define annibale_spmi_lock hakios_spmi_lock
-#define annibale_spmi_unlock hakios_spmi_unlock
+#define ace6_spmi_lock hakios_spmi_lock
+#define ace6_spmi_unlock hakios_spmi_unlock
 #define printf mhi_pcie_say
 #define rd mhi_pcie_rd
 #define wr mhi_pcie_wr
@@ -122,13 +122,13 @@ supplies_found(uint32_t *found, uint32_t *xo)
 	bool all = true;
 
 	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
-		found[i] = annibale_cmd_db_lookup(supplies[i].name, NULL, NULL);
+		found[i] = ace6_cmd_db_lookup(supplies[i].name, NULL, NULL);
 		printf("pcie: power: %s for the %s at RPMh %#x\n", supplies[i].name, supplies[i].what, found[i]);
 		if ((found[i] >> 16 & 7u) != CMD_DB_VRM || (found[i] & 0xfu)) {
 			all = false;
 		}
 	}
-	*xo = annibale_cmd_db_lookup(XO_NAME, NULL, NULL);
+	*xo = ace6_cmd_db_lookup(XO_NAME, NULL, NULL);
 	printf("pcie: power: %s for the card's crystal at RPMh %#x\n", XO_NAME, *xo);
 	if ((*xo >> 16 & 7u) != CMD_DB_VRM || (*xo & 0xfu)) {
 		all = false;
@@ -154,7 +154,7 @@ supplies_on(const uint32_t *found, uint32_t xo)
 			printf("pcie: power: %u mV for %s is outside %u-%u uV; refused\n", s->mv, s->name, s->min_uv, s->max_uv);
 			return false;
 		}
-		if (!annibale_rpmh_tcs_send_fixed(2u, address, data, s->ldo || smps_hpm ? 3 : 2, false)) {
+		if (!ace6_rpmh_tcs_send_fixed(2u, address, data, s->ldo || smps_hpm ? 3 : 2, false)) {
 			printf("pcie: power: the vote for %s was not confirmed\n", s->name);
 			return false;
 		}
@@ -163,7 +163,7 @@ supplies_on(const uint32_t *found, uint32_t xo)
 	{
 		uint32_t address = xo + VRM_CLOCK_ENABLE, data = 1;
 
-		if (!annibale_rpmh_tcs_send_fixed(2u, &address, &data, 1, false)) {
+		if (!ace6_rpmh_tcs_send_fixed(2u, &address, &data, 1, false)) {
 			printf("pcie: power: the vote for %s was not confirmed\n", XO_NAME);
 			return false;
 		}
@@ -312,12 +312,12 @@ pmic_gpio_read(const struct pmic_gpio *pin, vm_offset_t obsrv, uint32_t channel,
 {
 	uint32_t status, data[2];
 
-	annibale_spmi_lock();
+	ace6_spmi_lock();
 	wr(obsrv, 1u << 27 | 0x40u << 4 | 7);              /* extended read, 8 registers from 0x40 */
 	status = spmi_wait(obsrv);
 	data[0] = rd(obsrv + 0x18);
 	data[1] = rd(obsrv + 0x1c);
-	annibale_spmi_unlock();
+	ace6_spmi_unlock();
 	printf("pcie: power: %s %s, channel %u, status %#x: MODE_CTL %#x, DIG_VIN_CTL %#x, DIG_PULL_CTL %#x, "
 	    "DIG_OUT_SOURCE_CTL %#x, EN_CTL %#x\n", pin->name, when, channel, status, data[0] & 0xff, data[0] >> 8 & 0xff,
 	    data[0] >> 16 & 0xff, data[1] & 0xff, data[1] >> 16 & 0xff);
@@ -358,11 +358,11 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 		return;
 	}
 	for (unsigned i = 0; i < sizeof(pin->writes) / sizeof(pin->writes[0]); i++) {
-		annibale_spmi_lock();
+		ace6_spmi_lock();
 		wr(out + 0x10, pin->writes[i][1]);
 		wr(out, (uint32_t)pin->writes[i][0] << 4);  /* extended write, one register */
 		status = spmi_wait(out);
-		annibale_spmi_unlock();
+		ace6_spmi_unlock();
 		if ((status & 0xf) != 1) {
 			printf("pcie: power: %s: the write of %#x to register %#x ended with status %#x\n", pin->name,
 			    pin->writes[i][1], pin->writes[i][0], status);
