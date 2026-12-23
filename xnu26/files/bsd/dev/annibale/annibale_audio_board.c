@@ -250,18 +250,29 @@ static int speaker_run(void *ctx)
 	if (!speaker_stop_requested && ace6_adsp_transport.ready() &&
 	    ace6_audio_playback_start(&ace6_adsp_transport, (void *)pcm_dma.memory, (UINT64_C(1) << 32) | pcm_dma.pa)) {
 		hakios_tl("ace6-speaker: ADSP and GPR ready\n");
+		/* Publish the input with AudioReach. Opening it starts the hardware. */
+		uint32_t mic_mode = 1;
+		(void)PE_parse_boot_argn("ace6_mic", &mic_mode, sizeof(mic_mode));
+		bool offer_mic = mic_mode == 1 || mic_mode == 2;
 		uint64_t sample = 0;
 		while (!speaker_stop_requested && ace6_audio_playback_alive() && ace6_adsp_glink_poll()) {
+			if (offer_mic && ace6_audio_capture_ready()) {
+				offer_mic = false;
+				if (!ace6_audio_mic_publish(&ace6_plq110_mic)) hakios_tl("ace6-mic: device registration failed\n");
+			}
+			ace6_audio_mic_service();
+			ace6_audio_capture_poll();
 			uint64_t now = xu_uptime_ms();
 			if (now >= sample) {
 				if (!speaker_poll_state()) break;
 				sample = now + 250;
 			}
-			speaker_wait(ace6_audio_playback_active() ? 1 : 25);
+			speaker_wait(ace6_audio_playback_active() || ace6_audio_capture_active() ? 1 : 25);
 		}
 	} else {
 		hakios_tl("ace6-speaker: GPR or amplifier initialization incomplete\n");
 	}
+	ace6_audio_mic_remove();
 	if (!speaker_stop_requested) pcm_dma_report_fault();
 
 	if (!speaker_stop_requested) ace6_adsp_glink_abort();

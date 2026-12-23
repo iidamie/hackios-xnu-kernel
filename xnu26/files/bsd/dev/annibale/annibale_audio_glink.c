@@ -1,6 +1,6 @@
 /*
  * LPASS GLINK/GPR transport adapted from REDMI K90 HakiOS (80ace49).
- * Playback uses adsp_apps. SysMon shutdown uses IPCRTR.
+ * AudioReach and PRM use adsp_apps. SysMon shutdown uses IPCRTR.
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -11,6 +11,7 @@
 #include <sys/param.h>
 #include <sys/errno.h>
 #include "ace6_audio.h"
+#include "Ace6AudioPrm.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define say(...) hakios_tl("ace6-gpr: " __VA_ARGS__)
@@ -40,7 +41,6 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define SSCTL_SHUTDOWN_TXN         1u
 #define APM_CMD_GET_SPF_STATE     0x01001021u
 #define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
-#define GPR_BASIC_RSP_RESULT      0x02001005u
 #define OP_MEM_MAP                0x0100100cu
 #define OP_MEM_MAP_DONE           0x02001001u
 #define OP_WRITE                  0x0400100au
@@ -79,8 +79,9 @@ static _Atomic bool sysmon_shutdown_ack;
 static _Atomic uint32_t sysmon_shutdown_reply;
 static uint32_t glink_our_read_at, glink_our_write_at, glink_their_read_at, glink_their_write_at;
 static uint32_t glink_our_q, glink_their_q, glink_our_q_size, glink_their_q_size, glink_tx_write_pos;
-static ace6_audio_event_fn gpr_event_handler;
-static uint32_t waited_token, waited_opcode, waited_words[32], waited_word_count;
+/* Protected by glink_rx_lock, which also covers dispatch. */
+static ace6_audio_event_fn playback_event, capture_event;
+static uint32_t waited_token, waited_request, waited_opcode, waited_words[32], waited_word_count;
 static uint32_t waited_response_src, waited_response_dst;
 static bool waited_done;
 
@@ -223,6 +224,14 @@ static void handle_incoming_gpr(const uint8_t *data, uint32_t len)
 	lck_mtx_lock(&aadsp_gpr_lock);
 	if (waited_token != 0 && !waited_done && token == waited_token && src_port == waited_response_src &&
 	    dst_port == waited_response_dst) {
+		if (ace6_prm_expected_reply(waited_request)) {
+			uint32_t result[2] = {0};
+			if (plen >= sizeof(result)) memcpy(result, payload, sizeof(result));
+			if (!ace6_prm_reply_completes(waited_request, opcode, result, plen / 4u)) {
+				lck_mtx_unlock(&aadsp_gpr_lock);
+				return;
+			}
+		}
 		waited_opcode = opcode;
 		waited_word_count = MIN(plen / 4u, 32u);
 		if (waited_word_count > 0) {
@@ -232,7 +241,9 @@ static void handle_incoming_gpr(const uint8_t *data, uint32_t len)
 		lck_mtx_unlock(&aadsp_gpr_lock);
 		return;
 	}
-	ace6_audio_event_fn fn = gpr_event_handler;
+	ace6_audio_event_fn fn = NULL;
+	if (dst_port == ACE6_AUDIO_PLAYBACK_PORT) fn = playback_event;
+	if (dst_port == ACE6_AUDIO_CAPTURE_PORT) fn = capture_event;
 	if (waited_token != 0 && fn == NULL) {
 		say("unmatched GPR src %#x dst %#x token %u opcode %#x bytes %u; waiting src %#x dst %#x token %u\n",
 		    src_port, dst_port, token, opcode, len, waited_response_src, waited_response_dst, waited_token);
@@ -539,6 +550,7 @@ static bool glink_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
 	lck_mtx_lock(&aadsp_gpr_lock);
 	if (wait_ms > 0) {
 		waited_token = token;
+		waited_request = request_opcode;
 		waited_done = false;
 		waited_opcode = 0;
 		waited_word_count = 0;
@@ -597,7 +609,7 @@ static bool glink_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
 				memcpy(rsp_words, waited_words, MIN(waited_word_count, max_words) * 4u);
 			}
 			waited_token = 0;
-			ok = waited_opcode == GPR_BASIC_RSP_RESULT && waited_word_count >= 2 &&
+			ok = waited_opcode == ACE6_GPR_BASIC_RESULT && waited_word_count >= 2 &&
 			    waited_words[0] == request_opcode && waited_words[1] == 0;
 			if (request_opcode == APM_CMD_GET_SPF_STATE)
 				ok = waited_opcode == APM_CMD_RSP_GET_SPF_STATE && waited_word_count >= 1;
@@ -605,6 +617,8 @@ static bool glink_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
 				ok = waited_opcode == OP_MEM_MAP_DONE && waited_word_count >= 1;
 			else if (request_opcode == OP_WRITE)
 				ok = waited_opcode == OP_WRITE_DONE && waited_word_count >= 8;
+			else if (ace6_prm_expected_reply(request_opcode))
+				ok = ace6_prm_reply_succeeded(request_opcode, waited_opcode, waited_words, waited_word_count);
 			lck_mtx_unlock(&aadsp_gpr_lock);
 			break;
 		}
@@ -626,11 +640,12 @@ static bool glink_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
 	return ok;
 }
 
-static void glink_set_event(ace6_audio_event_fn handler)
+static void glink_set_event(uint32_t port, ace6_audio_event_fn handler)
 {
-	lck_mtx_lock(&aadsp_gpr_lock);
-	gpr_event_handler = handler;
-	lck_mtx_unlock(&aadsp_gpr_lock);
+	lck_mtx_lock(&glink_rx_lock);
+	if (port == ACE6_AUDIO_PLAYBACK_PORT) playback_event = handler;
+	if (port == ACE6_AUDIO_CAPTURE_PORT) capture_event = handler;
+	lck_mtx_unlock(&glink_rx_lock);
 }
 
 static bool glink_gpr_ready(void)
