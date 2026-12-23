@@ -23,6 +23,8 @@
     "bsd/dev/annibale/annibale_audio_amp.c",
     "bsd/dev/annibale/annibale_apps_smmu.c",
     "bsd/dev/annibale/annibale_audio_glink.c",
+    "bsd/dev/annibale/annibale_audio_mic_device.c",
+    "bsd/dev/annibale/annibale_audio_mic_hw.c",
     "bsd/dev/annibale/annibale_audio_board.c",
     "bsd/dev/annibale/annibale_audio_reach.c",
     "bsd/dev/annibale/annibale_iris.c",

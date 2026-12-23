@@ -48,7 +48,7 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 /* AudioReach APM Definitions */
 #define GPR_DOMAIN_ADSP         2u
 #define GPR_DOMAIN_APPS         3u
-#define OUR_PORT                0x2001u
+#define OUR_PORT                ACE6_AUDIO_PLAYBACK_PORT
 #define APM_IID                 1u
 #define APM_CMD_GET_SPF_STATE   0x01001021u
 #define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
@@ -87,7 +87,6 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define PERIOD_FRAMES           960u            /* 20 ms @ 48 kHz */
 #define PERIOD_BYTES            (PERIOD_FRAMES * CHANNELS * 2u) /* 3840 bytes */
 #define SLOTS                   8u              /* 0x0000 .. 0x7800 (30 KiB) */
-#define MIC_OFFSET              0x8000u         /* 0x8000 .. 0xbfff (16 KiB for capture) */
 #define CMD_OFFSET              0xc000u         /* 0xc000 .. 0xffff (16 KiB for OOB GPR) */
 #define BUFFER_BYTES            0x10000u        /* 64 KiB total */
 #define IN_FLIGHT               4u
@@ -170,6 +169,7 @@ static void
 gpr_begin(struct gpr_pkt *p, uint32_t src, uint32_t dst, uint32_t opcode)
 {
 	uint32_t tok = __atomic_add_fetch(&gpr_token, 1u, __ATOMIC_RELAXED);
+	if (tok == 0) tok = __atomic_add_fetch(&gpr_token, 1u, __ATOMIC_RELAXED);
 	p->len = 0;
 	gpr_put32(p, 0);
 	gpr_put32(p, GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8));
@@ -221,6 +221,17 @@ gpr_param_end(struct gpr_pkt *p, uint32_t at)
 	gpr_set32(p, at + 8, p->len - at - 16);
 }
 
+static void
+gpr_param_end_exact(struct gpr_pkt *p, uint32_t at)
+{
+	uint32_t size = p->len - at - 16;
+	gpr_param_end(p, at);
+	gpr_set32(p, at + 8, size);
+}
+
+#define APM_CONTAINER_HEAP_ID 0x08001174u
+#define APM_HEAP_LOW_POWER    2u
+
 struct reach_module {
 	uint32_t module;
 	uint32_t iid;
@@ -234,10 +245,11 @@ struct reach_link {
 };
 
 static void
-gpr_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, const struct reach_module *m,
+gpr_graph_open(struct gpr_pkt *p, uint32_t port, uint32_t sg, uint32_t dir,
+    uint32_t scenario, uint32_t position, uint32_t heap, const struct reach_module *m,
     unsigned num_mods, const struct reach_link *links, unsigned num_links)
 {
-	gpr_begin(p, OUR_PORT, APM_IID, OP_GRAPH_OPEN);
+	gpr_begin(p, port, APM_IID, OP_GRAPH_OPEN);
 	uint32_t cmd = gpr_cmd_begin(p);
 
 	uint32_t at = gpr_param_begin(p, APM_IID, 0x08001001);
@@ -246,17 +258,20 @@ gpr_graph_open(struct gpr_pkt *p, uint32_t sg, uint32_t dir, const struct reach_
 	gpr_put32(p, 3);
 	gpr_put32(p, 0x0800100e); gpr_put32(p, 4); gpr_put32(p, 2);
 	gpr_put32(p, 0x0800100f); gpr_put32(p, 4); gpr_put32(p, dir);
-	gpr_put32(p, 0x08001010); gpr_put32(p, 4); gpr_put32(p, 1);
+	gpr_put32(p, 0x08001010); gpr_put32(p, 4); gpr_put32(p, scenario);
 	gpr_param_end(p, at);
 
 	at = gpr_param_begin(p, APM_IID, 0x08001000);
 	gpr_put32(p, 1);
 	gpr_put32(p, sg);
-	gpr_put32(p, 4);
+	gpr_put32(p, heap ? 5 : 4);
 	gpr_put32(p, 0x08001011); gpr_put32(p, 8); gpr_put32(p, 1); gpr_put32(p, 0x0b001001);
-	gpr_put32(p, 0x08001012); gpr_put32(p, 4); gpr_put32(p, 1);
+	gpr_put32(p, 0x08001012); gpr_put32(p, 4); gpr_put32(p, position);
 	gpr_put32(p, 0x08001013); gpr_put32(p, 4); gpr_put32(p, 8192);
 	gpr_put32(p, 0x08001014); gpr_put32(p, 4); gpr_put32(p, 2);
+	if (heap) {
+		gpr_put32(p, APM_CONTAINER_HEAP_ID); gpr_put32(p, 4); gpr_put32(p, heap);
+	}
 	gpr_param_end(p, at);
 
 	at = gpr_param_begin(p, APM_IID, 0x08001002);
@@ -365,21 +380,28 @@ gpr_send_command(struct gpr_pkt *p, const char *descr)
 	    opcode == GPR_BASIC_RSP_RESULT;
 }
 
+static void
+gpr_graph_cmd_packet(struct gpr_pkt *p, uint32_t port, uint32_t opcode, uint32_t sg)
+{
+	gpr_begin(p, port, APM_IID, opcode);
+	uint32_t cmd = gpr_cmd_begin(p);
+	uint32_t at = gpr_param_begin(p, APM_IID, 0x08001005);
+	gpr_put32(p, 1);
+	gpr_put32(p, sg);
+	gpr_param_end(p, at);
+	gpr_cmd_end(p, cmd);
+	gpr_finish(p);
+}
+
 static bool
 gpr_graph_cmd(uint32_t opcode, uint32_t sg, const char *descr)
 {
 	struct gpr_pkt p;
-	gpr_begin(&p, OUR_PORT, APM_IID, opcode);
-	uint32_t cmd = gpr_cmd_begin(&p);
-	uint32_t at = gpr_param_begin(&p, APM_IID, 0x08001005);
-	gpr_put32(&p, 1);
-	gpr_put32(&p, sg);
-	gpr_param_end(&p, at);
-	gpr_cmd_end(&p, cmd);
-	gpr_finish(&p);
+	gpr_graph_cmd_packet(&p, OUR_PORT, opcode, sg);
 	return gpr_send_command(&p, descr);
 }
 
+#include "annibale_audio_capture.inc"
 
 static bool
 wait_for_spf_ready(struct gpr_pkt *p)
@@ -473,7 +495,7 @@ build_audioreach_graphs(void)
 	    dsp_address, BUFFER_BYTES, map_handle);
 
 	/* 2. Open SG_SPEAKER */
-	gpr_graph_open(&p, SG_SPEAKER, 1, speaker_mods, 1, NULL, 0);
+	gpr_graph_open(&p, OUR_PORT, SG_SPEAKER, 1, 1, 1, 0, speaker_mods, 1, NULL, 0);
 	if (!gpr_send_command(&p, "OPEN SG_SPEAKER (0x4005)")) return false;
 	graph_speaker_open = true;
 
@@ -494,7 +516,7 @@ build_audioreach_graphs(void)
 	if (!gpr_send_command(&p, "SET_CFG I2S SINK")) return false;
 
 	/* 4. Open SG_PLAY */
-	gpr_graph_open(&p, SG_PLAY, 2, play_mods, 3, play_links, 3);
+	gpr_graph_open(&p, OUR_PORT, SG_PLAY, 2, 1, 1, 0, play_mods, 3, play_links, 3);
 	if (!gpr_send_command(&p, "OPEN SG_PLAY (0x4001)")) return false;
 	graph_play_open = true;
 
@@ -769,6 +791,7 @@ reach_feed(void)
 		say("AudioReach graph setup failed; playback stopped\n");
 		return;
 	}
+	capture_publish();
 	for (;;) {
 		if (playback_stopping) return;
 		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
@@ -1064,13 +1087,13 @@ ace6_audio_playback_start(const struct ace6_audio_transport *adapter,
 		return false;
 	}
 
-	transport.set_event(reach_gpr_event);
+	transport.set_event(OUR_PORT, reach_gpr_event);
 	(void)PE_parse_boot_argn("reach_sync", &reach_sync_mode, sizeof(reach_sync_mode));
 	thread_t th;
 	__atomic_store_n(&feeder_running, true, __ATOMIC_RELEASE);
 	if (kernel_thread_start(reach_feeder_thread, NULL, &th) != KERN_SUCCESS) {
 		__atomic_store_n(&feeder_running, false, __ATOMIC_RELEASE);
-		transport.set_event(NULL);
+		transport.set_event(OUR_PORT, NULL);
 		lck_mtx_unlock(&playback_lock);
 		return false;
 	}
@@ -1100,19 +1123,20 @@ ace6_audio_playback_stop(void)
 void
 ace6_audio_playback_close(void)
 {
+	bool capture_stopped = capture_shutdown();
 	if (!playback_started || !transport.ready()) return;
 	if (graph_play_running) (void)gpr_graph_cmd(OP_GRAPH_STOP, SG_PLAY, "STOP SG_PLAY");
 	if (graph_speaker_running) (void)gpr_graph_cmd(OP_GRAPH_STOP, SG_SPEAKER, "STOP SG_SPEAKER");
 	if (graph_play_open) (void)gpr_graph_cmd(OP_GRAPH_CLOSE, SG_PLAY, "CLOSE SG_PLAY");
 	if (graph_speaker_open) (void)gpr_graph_cmd(OP_GRAPH_CLOSE, SG_SPEAKER, "CLOSE SG_SPEAKER");
-	if (map_handle) {
+	if (map_handle && capture_stopped) {
 		struct gpr_pkt p;
 		gpr_begin(&p, OUR_PORT, APM_IID, OP_MEM_UNMAP);
 		gpr_put32(&p, map_handle);
 		gpr_finish(&p);
 		(void)gpr_send_command(&p, "MEM_UNMAP");
 	}
-	transport.set_event(NULL);
+	transport.set_event(OUR_PORT, NULL);
 }
 
 void
