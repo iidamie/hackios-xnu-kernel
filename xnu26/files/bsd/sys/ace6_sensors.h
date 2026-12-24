@@ -130,6 +130,31 @@ struct ace6_motion_batch {
 };
 #define ACE6_SENSORS_WAIT_BATCH _IOWR('S', 14, struct ace6_motion_batch)
 
+/* Latest on-change SSC calibration. Coefficients are IEEE-754 binary32 bits.
+ * Presence is independent of accuracy (0 = unreliable, 3 = high). */
+#define ACE6_MAG_CAL_BIAS    (1u << 0)
+#define ACE6_MAG_CAL_SCALE   (1u << 1)
+#define ACE6_MAG_CAL_MATRIX  (1u << 2)
+#define ACE6_MAG_CAL_ID      (1u << 3)
+struct ace6_mag_calibration_v1 {
+	uint64_t received_at;    /* AP mach_absolute_time() */
+	uint64_t ssc_ticks;      /* apply only to samples at or after these SSC ticks */
+	uint32_t flags;
+	uint32_t status;
+	uint32_t cal_id;
+	uint32_t bias[3];        /* in microtesla */
+	uint32_t scale[3];
+	uint32_t matrix[9];      /* row-major */
+};
+
+/* Latest calibration and physical sample from the same subscription lifetime.
+ * The sample can still predate the calibration or lack an SSC timestamp. */
+struct ace6_mag_cal_snapshot_v1 {
+	struct ace6_mag_calibration_v1 calibration;
+	struct ace6_motion_snapshot_v2 raw;
+};
+#define ACE6_SENSORS_GET_MAG_CAL_V1 _IOR('S', 15, struct ace6_mag_cal_snapshot_v1)
+
 #ifdef KERNEL
 void ace6_sensors_init(void);
 void ace6_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,

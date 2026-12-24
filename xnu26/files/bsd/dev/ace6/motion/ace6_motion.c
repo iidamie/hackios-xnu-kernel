@@ -22,9 +22,11 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
 enum { SSC_NODE = 5, SSC_SERVICE = 400, SSC_VERSION = 1, SSC_DISABLE = 10 };
 enum { MOBILE_GID = 501 };
+enum { MOTION_MAG_CAL = ACE6_MOTION_STREAMS, MOTION_SSC_STREAMS };
 enum request_kind { MOTION_IDLE, MOTION_LOOKUP, MOTION_CONFIGURE, MOTION_DISABLE };
-static const char *const types[ACE6_MOTION_STREAMS] = {
+static const char *const types[MOTION_SSC_STREAMS] = {
 	[ACE6_MOTION_ACCEL] = "accel", [ACE6_MOTION_GYRO] = "gyro", [ACE6_MOTION_MAG] = "mag",
+	[MOTION_MAG_CAL] = "mag_cal",
 };
 static const struct ssc_suid lookup_suid = { SSC_LOOKUP_SUID, SSC_LOOKUP_SUID };
 static const uint32_t rate_bits = 0x40a00000u; /* K90's initial 5 Hz stream request */
@@ -44,8 +46,10 @@ static struct motion_stream {
 	struct ace6_motion_clock clock;
 	uint32_t sequence;
 	bool looked_up, first_empty;
-} streams[ACE6_MOTION_STREAMS];
+} streams[MOTION_SSC_STREAMS];
 static struct ace6_motion_history histories[ACE6_MOTION_STREAMS];
+static struct ace6_mag_calibration_v1 mag_calibration, pending_calibration;
+static struct ssc_suid calibration_source;
 static uint64_t motion_revision = 1;
 static bool motion_live;
 static struct motion_request pending;
@@ -73,6 +77,22 @@ motion_updated(void)
 	thread_wakeup((event_t)&motion_revision);
 }
 
+/* Called under motion_lock when the provider of either side changes. */
+static void
+clear_calibration(void)
+{
+	mag_calibration = (struct ace6_mag_calibration_v1){ 0 };
+	pending_calibration = (struct ace6_mag_calibration_v1){ 0 };
+	calibration_source = (struct ssc_suid){ 0 };
+}
+
+static bool
+mag_source_ready(void)
+{
+	const struct motion_stream *mag = &streams[ACE6_MOTION_MAG];
+	return valid_id(mag->subscribed) && ssc_same_suid(mag->desired, mag->subscribed);
+}
+
 static void
 reset_service(uint32_t port)
 {
@@ -81,8 +101,9 @@ reset_service(uint32_t port)
 	retry_at = 0;
 	for (unsigned i = 0; i < stream_count; i++) {
 		streams[i] = (struct motion_stream){ .sequence = streams[i].sequence };
-		motion_history_clear(&histories[i]);
+		if (i < ACE6_MOTION_STREAMS) motion_history_clear(&histories[i]);
 	}
+	clear_calibration();
 	motion_updated();
 }
 
@@ -105,11 +126,50 @@ struct motion_report {
 	bool changed;
 };
 
+static void
+publish_calibration(const struct ace6_mag_calibration_v1 *cal)
+{
+	if (!mag_calibration.received_at || cal->status != mag_calibration.status || cal->cal_id != mag_calibration.cal_id) {
+		hakios_tl("ace6-motion: SSC mag_cal status=%u flags=%#x id=%u\n", cal->status, cal->flags, cal->cal_id);
+	}
+	mag_calibration = *cal;
+}
+
+static void
+read_calibration(struct ssc_suid sender, const struct ssc_event *event, uint64_t absolute)
+{
+	const struct motion_stream *stream = &streams[MOTION_MAG_CAL];
+	if (stream_count <= MOTION_MAG_CAL || !event->has_ticks || !mag_source_ready() ||
+	    !ssc_same_suid(sender, stream->desired)) return;
+	const bool subscribed = ssc_same_suid(sender, stream->subscribed) &&
+	    ssc_same_suid(calibration_source, streams[ACE6_MOTION_MAG].subscribed);
+	const bool configuring = pending.kind == MOTION_CONFIGURE && pending.index == MOTION_MAG_CAL && ssc_same_suid(sender, pending.id);
+	if (!subscribed && !configuring) return;
+	const struct ace6_mag_calibration_v1 *previous = subscribed ? &mag_calibration : &pending_calibration;
+	if (previous->received_at && event->ticks <= previous->ssc_ticks) return;
+	struct ssc_calibration data;
+	if (!ssc_read_calibration(event, &data)) return;
+	struct ace6_mag_calibration_v1 cal = {
+		.received_at = absolute, .ssc_ticks = event->ticks, .status = data.status, .cal_id = data.id,
+		.flags = (data.have_bias ? ACE6_MAG_CAL_BIAS : 0) | (data.have_scale ? ACE6_MAG_CAL_SCALE : 0) |
+		    (data.have_matrix ? ACE6_MAG_CAL_MATRIX : 0) | (data.have_id ? ACE6_MAG_CAL_ID : 0),
+	};
+	memcpy(cal.bias, data.bias, sizeof(cal.bias));
+	memcpy(cal.scale, data.scale, sizeof(cal.scale));
+	memcpy(cal.matrix, data.matrix, sizeof(cal.matrix));
+	if (subscribed) publish_calibration(&cal);
+	else pending_calibration = cal; /* an initial on-change event can precede the configure ACK */
+}
+
 /* The router calls this under its callback lock. Requests are sent by the worker. */
 static void
 motion_event(void *context, struct ssc_suid sender, const struct ssc_event *event)
 {
 	struct motion_report *report = context;
+	if (event->type == SSC_EVENT_CALIBRATION) {
+		read_calibration(sender, event, report->absolute);
+		return;
+	}
 	for (unsigned i = 0; i < stream_count; i++) {
 		struct motion_stream *stream = &streams[i];
 		if (event->type == SSC_EVENT_LOOKUP && ssc_same_suid(sender, lookup_suid)) {
@@ -119,7 +179,8 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 				stream->desired = id;
 				stream->sample = (struct ace6_motion_snapshot_v2){ 0 };
 				stream->clock = (struct ace6_motion_clock){ 0 };
-				motion_history_clear(&histories[i]);
+				if (i < ACE6_MOTION_STREAMS) motion_history_clear(&histories[i]);
+				if (i == ACE6_MOTION_MAG || i == MOTION_MAG_CAL) clear_calibration();
 				report->changed = true;
 			}
 			if (!valid_id(id) && !stream->first_empty) {
@@ -128,7 +189,7 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 			}
 			return;
 		}
-		if (event->type != SSC_EVENT_SAMPLE || !ssc_same_suid(sender, stream->desired) ||
+		if (i == MOTION_MAG_CAL || event->type != SSC_EVENT_SAMPLE || !ssc_same_suid(sender, stream->desired) ||
 		    !ssc_same_suid(sender, stream->subscribed)) continue;
 		struct ace6_motion_snapshot_v2 sample = { 0 };
 		if (!ssc_read_axes(event, sample.sample.sensor_xyz_milli, &sample.sample.ssc_status)) return;
@@ -149,9 +210,9 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 		stream->sample = sample;
 		motion_history_push(&histories[i], &(struct ace6_motion_frame){ .snapshot = sample, .sampled_at = sampled_at });
 		report->changed = true;
-		if (first) hakios_tl("ace6-motion: first %s sample accepted, milli xyz=%d/%d/%d status=%u\n",
+		if (first) hakios_tl("ace6-motion: first %s sample accepted, milli xyz=%d/%d/%d status=%llu\n",
 		    types[i], sample.sample.sensor_xyz_milli[0], sample.sample.sensor_xyz_milli[1],
-		    sample.sample.sensor_xyz_milli[2], sample.sample.ssc_status);
+	    sample.sample.sensor_xyz_milli[2], (unsigned long long)sample.sample.ssc_status);
 		return;
 	}
 }
@@ -170,10 +231,18 @@ motion_receive(void *context __unused, uint32_t node, uint32_t port, const void 
 			struct motion_stream *stream = &streams[pending.index];
 			if (frame.success) {
 				if (pending.kind == MOTION_LOOKUP) stream->looked_up = true;
-				if (pending.kind == MOTION_CONFIGURE) stream->subscribed = pending.id;
+				if (pending.kind == MOTION_CONFIGURE) {
+					stream->subscribed = pending.id;
+					if (pending.index == MOTION_MAG_CAL && mag_source_ready() && ssc_same_suid(pending.id, stream->desired)) {
+						calibration_source = streams[ACE6_MOTION_MAG].subscribed;
+						hakios_tl("ace6-motion: SSC mag_cal configured\n");
+						if (pending_calibration.received_at) publish_calibration(&pending_calibration);
+					}
+				}
 				if (pending.kind == MOTION_DISABLE) stream->subscribed = (struct ssc_suid){ 0 };
 				retry_at = 0;
 			}
+			pending_calibration = (struct ace6_mag_calibration_v1){ 0 };
 			pending.kind = MOTION_IDLE;
 		}
 	}
@@ -186,6 +255,14 @@ next_request(void)
 	for (unsigned offset = 0; offset < stream_count; offset++) {
 		unsigned i = (next_stream + offset) % stream_count;
 		struct motion_stream *stream = &streams[i];
+		if (i == MOTION_MAG_CAL) {
+			bool ready = mag_source_ready();
+			if (valid_id(stream->subscribed) && (!ready ||
+			    !ssc_same_suid(calibration_source, streams[ACE6_MOTION_MAG].subscribed))) {
+				return (struct motion_request){ MOTION_DISABLE, stream->subscribed, i, 0 };
+			}
+			if (!ready) continue;
+		}
 		if (!stream->looked_up) return (struct motion_request){ MOTION_LOOKUP, lookup_suid, i, 0 };
 		if (ssc_same_suid(stream->desired, stream->subscribed)) continue;
 		if (valid_id(stream->subscribed)) return (struct motion_request){ MOTION_DISABLE, stream->subscribed, i, 0 };
@@ -209,8 +286,12 @@ send_request(uint32_t port, struct motion_request request)
 		pb_put_tag(&writer, 3, 0);
 		pb_put_varint(&writer, 1); /* default_only */
 	} else if (request.kind == MOTION_CONFIGURE) {
-		message = SSC_MSG_CONFIG;
-		pb_put_fixed32(&writer, 1, rate_bits);
+		if (request.index == MOTION_MAG_CAL) {
+			message = SSC_MSG_ON_CHANGE_CONFIG;
+		} else {
+			message = SSC_MSG_CONFIG;
+			pb_put_fixed32(&writer, 1, rate_bits);
+		}
 	}
 	if (writer.overflow) return EMSGSIZE;
 	size_t pb_len = ssc_encode_client_req(protobuf, sizeof(protobuf), request.id.low, request.id.high,
@@ -237,6 +318,7 @@ ace6_motion_poll(void)
 		next_stream = (request.index + 1) % stream_count;
 	}
 	pending = request;
+	pending_calibration = (struct ace6_mag_calibration_v1){ 0 };
 	uint64_t interval;
 	nanoseconds_to_absolutetime((request.kind != MOTION_IDLE ? 1000 : 250) * (uint64_t)NSEC_PER_MSEC, &interval);
 	retry_at = now + interval;
@@ -328,6 +410,18 @@ motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, s
 	unsigned index;
 	bool timed;
 	switch (cmd) {
+	case ACE6_SENSORS_GET_MAG_CAL_V1: {
+		if (stream_count <= MOTION_MAG_CAL) return ENOTTY;
+		struct ace6_mag_cal_snapshot_v1 *snapshot = (struct ace6_mag_cal_snapshot_v1 *)data;
+		lck_mtx_lock(&motion_lock);
+		int error = !motion_live ? ENXIO : !mag_calibration.received_at ? EAGAIN : 0;
+		if (!error) {
+			snapshot->calibration = mag_calibration;
+			snapshot->raw = streams[ACE6_MOTION_MAG].sample;
+		}
+		lck_mtx_unlock(&motion_lock);
+		return error;
+	}
 	case ACE6_SENSORS_WAIT_BATCH: return motion_wait_batch((struct ace6_motion_batch *)data);
 	case ACE6_SENSORS_WAIT_MOTION: {
 		struct ace6_motion_update *update = (struct ace6_motion_update *)data;
@@ -375,9 +469,8 @@ ace6_motion_start(void)
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &ticks_per_second);
 	motion_ap_hz = (uint32_t)ticks_per_second;
 	uint32_t mag = 0;
-	if (PE_parse_boot_argn("ace6_mag", &mag, sizeof(mag)) && mag == 1) {
-		stream_count = ACE6_MOTION_STREAMS;
-	}
+	PE_parse_boot_argn("ace6_mag", &mag, sizeof(mag));
+	stream_count = mag == 2 ? MOTION_SSC_STREAMS : mag == 1 ? ACE6_MOTION_STREAMS : ACE6_MOTION_INERTIAL_STREAMS;
 	motion_port = ace6_qrtr.open(motion_receive, motion_server, NULL);
 	if (!motion_port || ace6_qrtr.lookup(motion_port, SSC_SERVICE, SSC_VERSION, 0) != 0) {
 		hakios_tl("ace6-motion: SSC lookup registration failed\n");

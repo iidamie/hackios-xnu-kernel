@@ -33,6 +33,16 @@ test_encoding(void)
 	assert(!ssc_encode_qmi_req(qmi, frame_size - 1, 1, payload, size));
 	assert(!ssc_encode_qmi_req(qmi, sizeof(qmi), 1, payload, SIZE_MAX));
 	assert(!ssc_encode_client_req(payload, size - 1, sample_id.low, sample_id.high, SSC_MSG_CONFIG, config, sizeof(config)));
+
+	size = ssc_encode_client_req(payload, sizeof(payload), sample_id.low, sample_id.high,
+	    SSC_MSG_ON_CHANGE_CONFIG, NULL, 0);
+	struct pb_reader request = { payload, size, 0 };
+	struct pb_field field;
+	assert(pb_next(&request, &field) && field.number == 1 && field.wire == 2);
+	assert(pb_next(&request, &field) && field.number == 2 && field.wire == 5 && field.value == 514);
+	assert(pb_next(&request, &field) && field.number == 3 && field.wire == 2);
+	assert(pb_next(&request, &field) && field.number == 4 && field.wire == 2 && field.length == 0);
+	assert(request.pos == request.len);
 }
 
 static void
@@ -109,6 +119,50 @@ test_lookup(void)
 	assert(!pb_get_varint(&reader, &value));
 }
 
+static void
+test_calibration(void)
+{
+	uint8_t payload[128];
+	struct pb_writer writer = { payload, sizeof(payload), 0, false };
+	const uint8_t packed_scale[] = { 0, 0, 0, 0x40, 0, 0, 0, 0x3f, 0, 0, 0x80, 0x3f };
+	pb_put_tag(&writer, 4, 0);
+	pb_put_varint(&writer, 2);
+	pb_put_fixed32(&writer, 1, 0xc1200000);
+	pb_put_fixed32(&writer, 1, 0x40000000);
+	pb_put_fixed32(&writer, 1, 0);
+	pb_put_len_delim(&writer, 2, packed_scale, sizeof(packed_scale));
+	for (unsigned i = 0; i < 9; i++) pb_put_fixed32(&writer, 3, i % 4 == 0 ? 0x3f800000 : 0);
+	pb_put_fixed32(&writer, 5, 7);
+	assert(!writer.overflow);
+	struct ssc_event event = { .type = SSC_EVENT_CALIBRATION, .data = payload, .length = writer.pos };
+	struct ssc_calibration decoded;
+	assert(ssc_read_calibration(&event, &decoded));
+	assert(decoded.have_bias && decoded.have_scale && decoded.have_matrix && decoded.have_id);
+	assert(decoded.status == 2 && decoded.id == 7 && decoded.bias[0] == 0xc1200000);
+	assert(decoded.scale[0] == 0x40000000 && decoded.scale[1] == 0x3f000000 && decoded.matrix[8] == 0x3f800000);
+	event.length--;
+	assert(!ssc_read_calibration(&event, &decoded));
+	pb_put_fixed32(&writer, 1, 0);
+	event.length = writer.pos;
+	assert(!ssc_read_calibration(&event, &decoded));
+
+	const uint8_t unreliable[] = { 0x20, 0 };
+	const uint8_t out_of_range[] = { 0x20, 4 };
+	const uint8_t missing_status[] = { 0x2d, 1, 0, 0, 0 };
+	const uint8_t nonfinite[] = { 0x20, 3, 0x0a, 12, 0, 0, 0x80, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0 };
+	event = (struct ssc_event){ .type = SSC_EVENT_CALIBRATION, .data = unreliable, .length = sizeof(unreliable) };
+	assert(ssc_read_calibration(&event, &decoded) && decoded.status == 0 && !decoded.have_bias);
+	event.data = out_of_range;
+	event.length = sizeof(out_of_range);
+	assert(!ssc_read_calibration(&event, &decoded));
+	event.data = missing_status;
+	event.length = sizeof(missing_status);
+	assert(!ssc_read_calibration(&event, &decoded));
+	event.data = nonfinite;
+	event.length = sizeof(nonfinite);
+	assert(!ssc_read_calibration(&event, &decoded));
+}
+
 int
 main(void)
 {
@@ -116,6 +170,7 @@ main(void)
 	test_responses();
 	test_samples();
 	test_lookup();
+	test_calibration();
 	puts("PLQ110 SSC motion protocol tests passed");
 	return 0;
 }
