@@ -37,6 +37,29 @@ test_history(void)
 }
 
 static void
+test_pairing(void)
+{
+	struct ace6_motion_history history = {0};
+	struct ace6_motion_snapshot_v2 pair;
+	assert(!motion_history_nearest(&history, 500, 20, &pair));
+	for (uint64_t ticks = 100; ticks <= 700; ticks += 20) {
+		const struct ace6_motion_frame frame = { .snapshot = {
+		    .ssc_ticks = ticks, .flags = ACE6_MOTION_HAS_SSC_TICKS,
+		} };
+		motion_history_push(&history, &frame);
+	}
+	motion_history_push(&history, &(struct ace6_motion_frame){0});
+	assert(motion_history_nearest(&history, 695, 10, &pair) && pair.ssc_ticks == 700);
+	assert(motion_history_nearest(&history, 690, 10, &pair) && pair.ssc_ticks == 680);
+	assert(motion_history_nearest(&history, 700, 0, &pair) && pair.ssc_ticks == 700);
+	assert(!motion_history_nearest(&history, 709, 8, &pair));
+	assert(!motion_history_nearest(&history, 89, 10, &pair));
+	assert(!motion_history_nearest(&history, UINT64_MAX, 20, &pair));
+	motion_history_clear(&history);
+	assert(!motion_history_nearest(&history, 700, 100, &pair));
+}
+
+static void
 test_clock(void)
 {
 	struct ace6_motion_clock clock = {0};
@@ -71,7 +94,9 @@ main(void)
 	_Static_assert(sizeof(struct ace6_motion_update) == 104, "legacy ABI");
 	_Static_assert(sizeof(struct ace6_motion_update_v2) == 152, "motion-07 ABI");
 	_Static_assert(sizeof(struct ace6_motion_batch) <= 4096, "bounded Darwin ioctl payload");
+	_Static_assert(sizeof(struct ace6_motion_compass_batch_v1) <= 4096, "bounded compass ioctl payload");
 	test_history();
+	test_pairing();
 	test_clock();
-	puts("SSC history, independent cursors, discontinuities, and clock projection passed");
+	puts("SSC history, independent cursors, discontinuities, sample pairing and clock projection passed");
 }

@@ -166,6 +166,21 @@ struct ace6_rotv_snapshot_v1 {
 };
 #define ACE6_SENSORS_GET_ROTV_V1 _IOR('S', 16, struct ace6_rotv_snapshot_v1)
 
+/* Coherent SSC capture for the native compass. A zero rotation timestamp
+ * means the necessary streams or a time-matched calibration are unavailable. */
+struct ace6_compass_snapshot_v1 {
+	struct ace6_rotv_snapshot_v1 rotation;
+	struct ace6_motion_snapshot_v2 raw[ACE6_MOTION_STREAMS];
+	struct ace6_mag_calibration_v1 calibration;
+};
+
+struct ace6_motion_compass_batch_v1 {
+	struct ace6_motion_batch motion;
+	uint64_t revision; /* Start at zero. Echo it along with the motion cursors. */
+	struct ace6_compass_snapshot_v1 compass;
+};
+#define ACE6_SENSORS_WAIT_COMPASS_BATCH_V1 _IOWR('S', 17, struct ace6_motion_compass_batch_v1)
+
 #ifdef KERNEL
 void ace6_sensors_init(void);
 void ace6_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,

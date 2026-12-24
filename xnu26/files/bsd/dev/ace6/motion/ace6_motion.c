@@ -44,12 +44,14 @@ static struct motion_stream {
 	struct ssc_suid desired, subscribed;
 	struct ace6_motion_snapshot_v2 sample;
 	struct ace6_motion_clock clock;
+	uint64_t last_ssc_ticks;
 	uint32_t sequence;
 	bool looked_up, first_empty;
 } streams[MOTION_SSC_STREAMS];
 static struct ace6_motion_history histories[ACE6_MOTION_STREAMS];
 static struct ace6_mag_calibration_v1 mag_calibration, pending_calibration;
 static struct ace6_rotv_snapshot_v1 rotv_sample;
+static uint64_t compass_epoch;
 static struct ssc_suid calibration_source;
 static uint64_t motion_revision = 1;
 static bool motion_live;
@@ -106,6 +108,7 @@ reset_service(uint32_t port)
 	}
 	clear_calibration();
 	rotv_sample = (struct ace6_rotv_snapshot_v1){ 0 };
+	compass_epoch = 0;
 	motion_updated();
 }
 
@@ -137,15 +140,16 @@ motion_sample_time(struct motion_stream *stream, const struct motion_report *rep
 }
 
 static void
-read_rotv(struct motion_stream *stream, const struct ssc_event *event, const struct motion_report *report)
+read_rotv(struct motion_stream *stream, const struct ssc_event *event, struct motion_report *report)
 {
-	if (!event->has_ticks || (rotv_sample.received_at && event->ticks <= rotv_sample.ssc_ticks)) return;
+	if (!event->has_ticks || !event->ticks || (rotv_sample.received_at && event->ticks <= rotv_sample.ssc_ticks)) return;
 	struct ace6_rotv_snapshot_v1 sample = { .received_at = report->absolute, .ssc_ticks = event->ticks };
 	if (!ssc_read_rotv(event, sample.xyzw, &sample.status)) return;
 	sample.sampled_at = motion_sample_time(stream, report, event->ticks);
 	sample.sequence = ++stream->sequence;
 	if (!rotv_sample.received_at) hakios_tl("ace6-motion: first rotv sample accepted, status=%u\n", sample.status);
 	rotv_sample = sample;
+	report->changed = true;
 }
 
 static void
@@ -158,7 +162,7 @@ publish_calibration(const struct ace6_mag_calibration_v1 *cal)
 }
 
 static void
-read_calibration(struct ssc_suid sender, const struct ssc_event *event, uint64_t absolute)
+read_calibration(struct ssc_suid sender, const struct ssc_event *event, struct motion_report *report)
 {
 	const struct motion_stream *stream = &streams[MOTION_MAG_CAL];
 	if (stream_count <= MOTION_MAG_CAL || !event->has_ticks || !mag_source_ready() ||
@@ -172,15 +176,19 @@ read_calibration(struct ssc_suid sender, const struct ssc_event *event, uint64_t
 	struct ssc_calibration data;
 	if (!ssc_read_calibration(event, &data)) return;
 	struct ace6_mag_calibration_v1 cal = {
-		.received_at = absolute, .ssc_ticks = event->ticks, .status = data.status, .cal_id = data.id,
+		.received_at = report->absolute, .ssc_ticks = event->ticks, .status = data.status, .cal_id = data.id,
 		.flags = (data.have_bias ? ACE6_MAG_CAL_BIAS : 0) | (data.have_scale ? ACE6_MAG_CAL_SCALE : 0) |
 		    (data.have_matrix ? ACE6_MAG_CAL_MATRIX : 0) | (data.have_id ? ACE6_MAG_CAL_ID : 0),
 	};
 	memcpy(cal.bias, data.bias, sizeof(cal.bias));
 	memcpy(cal.scale, data.scale, sizeof(cal.scale));
 	memcpy(cal.matrix, data.matrix, sizeof(cal.matrix));
-	if (subscribed) publish_calibration(&cal);
-	else pending_calibration = cal; /* an initial on-change event can precede the configure ACK */
+	if (subscribed) {
+		publish_calibration(&cal);
+		report->changed |= stream_count > MOTION_ROTV;
+	} else {
+		pending_calibration = cal; /* an initial on-change event can precede the configure ACK */
+	}
 }
 
 /* The router calls this under its callback lock. Requests are sent by the worker. */
@@ -189,7 +197,7 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 {
 	struct motion_report *report = context;
 	if (event->type == SSC_EVENT_CALIBRATION) {
-		read_calibration(sender, event, report->absolute);
+		read_calibration(sender, event, report);
 		return;
 	}
 	for (unsigned i = 0; i < stream_count; i++) {
@@ -201,9 +209,11 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 				stream->desired = id;
 				stream->sample = (struct ace6_motion_snapshot_v2){ 0 };
 				stream->clock = (struct ace6_motion_clock){ 0 };
+				stream->last_ssc_ticks = 0;
 				if (i < ACE6_MOTION_STREAMS) motion_history_clear(&histories[i]);
 				if (i == ACE6_MOTION_MAG || i == MOTION_MAG_CAL) clear_calibration();
 				if (i == MOTION_ROTV) rotv_sample = (struct ace6_rotv_snapshot_v1){ 0 };
+				compass_epoch = report->absolute;
 				report->changed = true;
 			}
 			if (!valid_id(id) && !stream->first_empty) {
@@ -221,8 +231,9 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 		struct ace6_motion_snapshot_v2 sample = { 0 };
 		if (!ssc_read_axes(event, sample.sample.sensor_xyz_milli, &sample.sample.ssc_status)) return;
 		uint64_t sampled_at = 0;
-		if (event->has_ticks) {
-			if ((stream->sample.flags & ACE6_MOTION_HAS_SSC_TICKS) && event->ticks <= stream->sample.ssc_ticks) return;
+		if (event->has_ticks && event->ticks) {
+			if (event->ticks <= stream->last_ssc_ticks) return;
+			stream->last_ssc_ticks = event->ticks;
 			sample.ssc_ticks = event->ticks;
 			sample.flags = ACE6_MOTION_HAS_SSC_TICKS;
 			sampled_at = motion_sample_time(stream, report, event->ticks);
@@ -259,7 +270,10 @@ motion_receive(void *context __unused, uint32_t node, uint32_t port, const void 
 					if (pending.index == MOTION_MAG_CAL && mag_source_ready() && ssc_same_suid(pending.id, stream->desired)) {
 						calibration_source = streams[ACE6_MOTION_MAG].subscribed;
 						hakios_tl("ace6-motion: SSC mag_cal configured\n");
-						if (pending_calibration.received_at) publish_calibration(&pending_calibration);
+						if (pending_calibration.received_at) {
+							publish_calibration(&pending_calibration);
+							if (stream_count > MOTION_ROTV) motion_updated();
+						}
 					}
 				}
 				if (pending.kind == MOTION_DISABLE) stream->subscribed = (struct ssc_suid){ 0 };
@@ -401,18 +415,44 @@ motion_wait(uint64_t *revision, struct ace6_motion_snapshot_v2 *snapshots, unsig
 	return 0;
 }
 
+/* Pair before dropping motion_lock, so subscription changes cannot mix sources. */
+static void
+motion_read_compass(struct ace6_compass_snapshot_v1 *snapshot)
+{
+	*snapshot = (struct ace6_compass_snapshot_v1){ 0 };
+	if (!rotv_sample.sampled_at || !rotv_sample.status || rotv_sample.received_at < compass_epoch ||
+	    !mag_calibration.received_at || !mag_calibration.ssc_ticks || !mag_calibration.status ||
+	    rotv_sample.ssc_ticks < mag_calibration.ssc_ticks) return;
+	uint64_t max_age;
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / 2, &max_age);
+	if (mach_absolute_time() - rotv_sample.sampled_at > max_age) return;
+	/* The physical streams run at 50 Hz or faster on PLQ110. Allow two
+	 * periods for delivery skew without pairing across an expired sample. */
+	struct ace6_compass_snapshot_v1 pair = { .rotation = rotv_sample, .calibration = mag_calibration };
+	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+		if (!motion_history_nearest(&histories[i], rotv_sample.ssc_ticks, ACE6_SSC_QTIMER_HZ / 25, &pair.raw[i])) return;
+	}
+	if (!pair.raw[ACE6_MOTION_MAG].sample.ssc_status ||
+	    pair.raw[ACE6_MOTION_MAG].ssc_ticks < mag_calibration.ssc_ticks) return;
+	*snapshot = pair;
+}
+
 static int
-motion_wait_batch(struct ace6_motion_batch *batch)
+motion_wait_batch(struct ace6_motion_batch *batch, struct ace6_motion_compass_batch_v1 *compass)
 {
 	lck_mtx_lock(&motion_lock);
 	while (motion_live) {
-		bool changed = false;
+		bool changed = compass && compass->revision != motion_revision;
 		for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
 			if (batch->streams[i].cursor != histories[i].head) changed = true;
 		}
 		if (changed) {
 			for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
 				motion_history_read(&histories[i], &batch->streams[i]);
+			}
+			if (compass) {
+				motion_read_compass(&compass->compass);
+				compass->revision = motion_revision;
 			}
 			lck_mtx_unlock(&motion_lock);
 			return 0;
@@ -458,7 +498,12 @@ motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, s
 		lck_mtx_unlock(&motion_lock);
 		return error;
 	}
-	case ACE6_SENSORS_WAIT_BATCH: return motion_wait_batch((struct ace6_motion_batch *)data);
+	case ACE6_SENSORS_WAIT_BATCH: return motion_wait_batch((struct ace6_motion_batch *)data, NULL);
+	case ACE6_SENSORS_WAIT_COMPASS_BATCH_V1: {
+		if (stream_count <= MOTION_ROTV) return ENOTTY;
+		struct ace6_motion_compass_batch_v1 *batch = (struct ace6_motion_compass_batch_v1 *)data;
+		return motion_wait_batch(&batch->motion, batch);
+	}
 	case ACE6_SENSORS_WAIT_MOTION: {
 		struct ace6_motion_update *update = (struct ace6_motion_update *)data;
 		return motion_wait(&update->revision, update->streams, ACE6_MOTION_INERTIAL_STREAMS);

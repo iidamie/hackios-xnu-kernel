@@ -49,6 +49,29 @@ struct ace6_motion_clock {
 	uint64_t anchor_ssc, anchor_cont;
 };
 
+/* Timestamped entries in the current lifetime are ordered by SSC tick. */
+static bool
+motion_history_nearest(const struct ace6_motion_history *history, uint64_t ticks, uint64_t max_delta,
+    struct ace6_motion_snapshot_v2 *sample)
+{
+	const struct ace6_motion_snapshot_v2 *best = NULL;
+	uint64_t closest = max_delta;
+	for (uint64_t cursor = history->head; cursor > history->floor;) {
+		const struct ace6_motion_snapshot_v2 *current = &history->frames[--cursor % ACE6_MOTION_HISTORY_SIZE].snapshot;
+		if (!(current->flags & ACE6_MOTION_HAS_SSC_TICKS) || !current->ssc_ticks) continue;
+		const uint64_t at = current->ssc_ticks;
+		const uint64_t delta = at > ticks ? at - ticks : ticks - at;
+		if (delta <= closest) {
+			best = current;
+			closest = delta;
+		}
+		if (at <= ticks) break;
+	}
+	if (!best) return false;
+	*sample = *best;
+	return true;
+}
+
 static uint64_t
 motion_ssc_to_ap(uint64_t ticks, uint32_t ap_hz)
 {
