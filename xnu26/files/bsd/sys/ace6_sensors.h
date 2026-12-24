@@ -93,6 +93,15 @@ struct ace6_motion_snapshot_v2 {
 #define ACE6_SENSORS_GET_ACCEL_V2  _IOR('S', 4, struct ace6_motion_snapshot_v2)
 #define ACE6_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct ace6_motion_snapshot_v2)
 
+enum { ACE6_MOTION_ACCEL, ACE6_MOTION_GYRO, ACE6_MOTION_STREAMS };
+
+/* Wait for a new sample or invalidation, then read both streams under one lock. */
+struct ace6_motion_update {
+	uint64_t revision;             /* initialize to zero; pass the last value on each read */
+	struct ace6_motion_snapshot_v2 streams[ACE6_MOTION_STREAMS];
+};
+#define ACE6_SENSORS_WAIT_MOTION _IOWR('S', 12, struct ace6_motion_update)
+
 #ifdef KERNEL
 void ace6_sensors_init(void);
 void ace6_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
