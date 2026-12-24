@@ -12,6 +12,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include "Ace6MotionHistory.h"
 #include "Ace6SscProtobuf.h"
 #include <sys/ace6_adsp.h>
 #include "../adsp/ace6_adsp_services.h"
@@ -40,9 +41,11 @@ static LCK_MTX_DECLARE(motion_lock, &motion_group);
 static struct motion_stream {
 	struct ssc_suid desired, subscribed;
 	struct ace6_motion_snapshot_v2 sample;
+	struct ace6_motion_clock clock;
 	uint32_t sequence;
 	bool looked_up, first_empty;
 } streams[ACE6_MOTION_STREAMS];
+static struct ace6_motion_history histories[ACE6_MOTION_STREAMS];
 static uint64_t motion_revision = 1;
 static bool motion_live;
 static struct motion_request pending;
@@ -50,6 +53,7 @@ static uint32_t service_port;
 static uint16_t transaction;
 static unsigned next_stream;
 static unsigned stream_count = ACE6_MOTION_INERTIAL_STREAMS;
+static uint32_t motion_ap_hz;
 static uint64_t retry_at;
 static struct ace6_qrtr_port *motion_port;
 static void *motion_node;
@@ -77,6 +81,7 @@ reset_service(uint32_t port)
 	retry_at = 0;
 	for (unsigned i = 0; i < stream_count; i++) {
 		streams[i] = (struct motion_stream){ .sequence = streams[i].sequence };
+		motion_history_clear(&histories[i]);
 	}
 	motion_updated();
 }
@@ -95,10 +100,16 @@ motion_server(void *context __unused, bool added, uint32_t service, uint32_t ver
 	if (changed) hakios_tl("ace6-motion: SSC %s, port %u\n", added ? "online" : "offline", port);
 }
 
+struct motion_report {
+	uint64_t absolute, continuous, newest_ssc;
+	bool changed;
+};
+
 /* The router calls this under its callback lock. Requests are sent by the worker. */
 static void
-motion_event(void *context __unused, struct ssc_suid sender, const struct ssc_event *event)
+motion_event(void *context, struct ssc_suid sender, const struct ssc_event *event)
 {
+	struct motion_report *report = context;
 	for (unsigned i = 0; i < stream_count; i++) {
 		struct motion_stream *stream = &streams[i];
 		if (event->type == SSC_EVENT_LOOKUP && ssc_same_suid(sender, lookup_suid)) {
@@ -107,7 +118,9 @@ motion_event(void *context __unused, struct ssc_suid sender, const struct ssc_ev
 			if (!ssc_same_suid(id, stream->desired)) {
 				stream->desired = id;
 				stream->sample = (struct ace6_motion_snapshot_v2){ 0 };
-				motion_updated();
+				stream->clock = (struct ace6_motion_clock){ 0 };
+				motion_history_clear(&histories[i]);
+				report->changed = true;
 			}
 			if (!valid_id(id) && !stream->first_empty) {
 				stream->first_empty = true;
@@ -119,16 +132,23 @@ motion_event(void *context __unused, struct ssc_suid sender, const struct ssc_ev
 		    !ssc_same_suid(sender, stream->subscribed)) continue;
 		struct ace6_motion_snapshot_v2 sample = { 0 };
 		if (!ssc_read_axes(event, sample.sample.sensor_xyz_milli, &sample.sample.ssc_status)) return;
+		uint64_t sampled_at = 0;
 		if (event->has_ticks) {
 			if ((stream->sample.flags & ACE6_MOTION_HAS_SSC_TICKS) && event->ticks <= stream->sample.ssc_ticks) return;
 			sample.ssc_ticks = event->ticks;
 			sample.flags = ACE6_MOTION_HAS_SSC_TICKS;
+			if (motion_ap_hz) {
+				motion_clock_observe(&stream->clock, report->newest_ssc, report->continuous, motion_ap_hz);
+				sampled_at = motion_clock_project(&stream->clock, event->ticks, report->continuous, report->absolute,
+				    motion_ap_hz);
+			}
 		}
 		sample.sample.sequence = ++stream->sequence;
-		sample.sample.received_at = mach_absolute_time();
+		sample.sample.received_at = report->absolute;
 		bool first = stream->sample.sample.received_at == 0;
 		stream->sample = sample;
-		motion_updated();
+		motion_history_push(&histories[i], &(struct ace6_motion_frame){ .snapshot = sample, .sampled_at = sampled_at });
+		report->changed = true;
 		if (first) hakios_tl("ace6-motion: first %s sample accepted, milli xyz=%d/%d/%d status=%u\n",
 		    types[i], sample.sample.sensor_xyz_milli[0], sample.sample.sensor_xyz_milli[1],
 		    sample.sample.sensor_xyz_milli[2], sample.sample.ssc_status);
@@ -144,7 +164,8 @@ motion_receive(void *context __unused, uint32_t node, uint32_t port, const void 
 	lck_mtx_lock(&motion_lock);
 	if (service_port != 0 && service_port == port) {
 		if (!frame.is_response) {
-			(void)ssc_read_report(&frame, motion_event, NULL);
+			struct motion_report report = { .absolute = mach_absolute_time(), .continuous = mach_continuous_time() };
+			if (ssc_read_report_at(&frame, motion_event, &report, &report.newest_ssc) && report.changed) motion_updated();
 		} else if (pending.kind != MOTION_IDLE && frame.transaction == pending.transaction) {
 			struct motion_stream *stream = &streams[pending.index];
 			if (frame.success) {
@@ -276,11 +297,38 @@ motion_wait(uint64_t *revision, struct ace6_motion_snapshot_v2 *snapshots, unsig
 }
 
 static int
+motion_wait_batch(struct ace6_motion_batch *batch)
+{
+	lck_mtx_lock(&motion_lock);
+	while (motion_live) {
+		bool changed = false;
+		for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+			if (batch->streams[i].cursor != histories[i].head) changed = true;
+		}
+		if (changed) {
+			for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+				motion_history_read(&histories[i], &batch->streams[i]);
+			}
+			lck_mtx_unlock(&motion_lock);
+			return 0;
+		}
+		if (lck_mtx_sleep(&motion_lock, LCK_SLEEP_DEFAULT, (event_t)&motion_revision,
+		    THREAD_ABORTSAFE) != THREAD_AWAKENED) {
+			lck_mtx_unlock(&motion_lock);
+			return EINTR;
+		}
+	}
+	lck_mtx_unlock(&motion_lock);
+	return ENXIO;
+}
+
+static int
 motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, struct proc *proc __unused)
 {
 	unsigned index;
 	bool timed;
 	switch (cmd) {
+	case ACE6_SENSORS_WAIT_BATCH: return motion_wait_batch((struct ace6_motion_batch *)data);
 	case ACE6_SENSORS_WAIT_MOTION: {
 		struct ace6_motion_update *update = (struct ace6_motion_update *)data;
 		return motion_wait(&update->revision, update->streams, ACE6_MOTION_INERTIAL_STREAMS);
@@ -323,6 +371,9 @@ ace6_motion_enabled(void)
 static bool
 ace6_motion_start(void)
 {
+	uint64_t ticks_per_second;
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &ticks_per_second);
+	motion_ap_hz = (uint32_t)ticks_per_second;
 	uint32_t mag = 0;
 	if (PE_parse_boot_argn("ace6_mag", &mag, sizeof(mag)) && mag == 1) {
 		stream_count = ACE6_MOTION_STREAMS;

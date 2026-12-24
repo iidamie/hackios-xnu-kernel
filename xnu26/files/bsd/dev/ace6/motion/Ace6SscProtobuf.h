@@ -372,22 +372,29 @@ ssc_read_event(const struct pb_field *container, struct ssc_event *out)
 typedef void (*ssc_event_fn)(void *, struct ssc_suid, const struct ssc_event *);
 
 static bool
-ssc_read_report(const struct ssc_frame *frame, ssc_event_fn visit, void *context)
+ssc_read_report_at(const struct ssc_frame *frame, ssc_event_fn visit, void *context, uint64_t *newest_sample)
 {
 	struct pb_reader reader = { frame->report, frame->report_length, 0 };
 	struct pb_field field;
 	struct ssc_suid source = { 0 };
 	struct ssc_event event;
 	bool have_source = false;
+	uint64_t newest = 0;
 	while (reader.pos < reader.len) {
 		if (!pb_next(&reader, &field)) return false;
 		if (field.number == 1 && field.wire == 2) {
 			if (have_source || !ssc_read_suid(&field, &source)) return false;
 			have_source = true;
 		}
-		if (field.number == 2 && field.wire == 2 && !ssc_read_event(&field, &event)) return false;
+		if (field.number == 2 && field.wire == 2) {
+			if (!ssc_read_event(&field, &event)) return false;
+			if (newest_sample && event.type == SSC_EVENT_SAMPLE && event.has_ticks && event.ticks > newest) {
+				newest = event.ticks;
+			}
+		}
 	}
 	if (!have_source) return false;
+	if (newest_sample) *newest_sample = newest;
 	reader.pos = 0;
 	while (reader.pos < reader.len) {
 		if (!pb_next(&reader, &field)) return false;
@@ -396,6 +403,12 @@ ssc_read_report(const struct ssc_frame *frame, ssc_event_fn visit, void *context
 		}
 	}
 	return true;
+}
+
+static inline bool
+ssc_read_report(const struct ssc_frame *frame, ssc_event_fn visit, void *context)
+{
+	return ssc_read_report_at(frame, visit, context, NULL);
 }
 
 /* Use the default SUID returned by the lookup sensor. An empty list is a valid update. */

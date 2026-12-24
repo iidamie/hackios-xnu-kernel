@@ -109,6 +109,27 @@ struct ace6_motion_update_v2 {
 };
 #define ACE6_SENSORS_WAIT_MOTION_V2 _IOWR('S', 13, struct ace6_motion_update_v2)
 
+#define ACE6_MOTION_BATCH_SIZE 16
+#define ACE6_MOTION_CURSOR_LATEST UINT64_MAX
+
+struct ace6_motion_frame {
+	struct ace6_motion_snapshot_v2 snapshot;
+	uint64_t sampled_at; /* estimated AP Mach time of the SSC sample, 0 if unavailable */
+};
+
+struct ace6_motion_batch_stream {
+	/* Start at 0 for history or LATEST for live delivery. Echo the returned cursor. */
+	uint64_t cursor;
+	uint32_t count;
+	uint32_t discontinuity; /* queued data was overwritten or the stream was invalidated */
+	struct ace6_motion_frame frames[ACE6_MOTION_BATCH_SIZE];
+};
+
+struct ace6_motion_batch {
+	struct ace6_motion_batch_stream streams[ACE6_MOTION_STREAMS];
+};
+#define ACE6_SENSORS_WAIT_BATCH _IOWR('S', 14, struct ace6_motion_batch)
+
 #ifdef KERNEL
 void ace6_sensors_init(void);
 void ace6_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
