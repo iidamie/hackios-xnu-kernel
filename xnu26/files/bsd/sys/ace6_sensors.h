@@ -68,7 +68,7 @@ struct ace6_accel_snapshot_v1 {
 	uint64_t received_at;           /* AP mach_absolute_time(), not the SSC sample clock */
 	uint64_t ssc_status;            /* raw SSC status; missing protobuf field decodes as 0 */
 	uint32_t sequence;              /* accepted finite SSC samples since boot, modulo 2^32 */
-	int32_t sensor_xyz_milli[3];    /* SSC axes: mm/s² for acceleration, mrad/s for angular velocity */
+	int32_t sensor_xyz_milli[3];    /* SSC axes: mm/s², mrad/s, or milli-microtesla by sensor */
 };
 #define ACE6_SENSORS_GET_ACCEL_V1    _IOR('S', 4, struct ace6_accel_snapshot_v1)
 
@@ -93,14 +93,21 @@ struct ace6_motion_snapshot_v2 {
 #define ACE6_SENSORS_GET_ACCEL_V2  _IOR('S', 4, struct ace6_motion_snapshot_v2)
 #define ACE6_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct ace6_motion_snapshot_v2)
 
-enum { ACE6_MOTION_ACCEL, ACE6_MOTION_GYRO, ACE6_MOTION_STREAMS };
+enum { ACE6_MOTION_ACCEL, ACE6_MOTION_GYRO, ACE6_MOTION_INERTIAL_STREAMS,
+	ACE6_MOTION_MAG = ACE6_MOTION_INERTIAL_STREAMS, ACE6_MOTION_STREAMS };
 
 /* Wait for a new sample or invalidation, then read both streams under one lock. */
 struct ace6_motion_update {
 	uint64_t revision;             /* initialize to zero; pass the last value on each read */
-	struct ace6_motion_snapshot_v2 streams[ACE6_MOTION_STREAMS];
+	struct ace6_motion_snapshot_v2 streams[ACE6_MOTION_INERTIAL_STREAMS];
 };
 #define ACE6_SENSORS_WAIT_MOTION _IOWR('S', 12, struct ace6_motion_update)
+
+struct ace6_motion_update_v2 {
+	uint64_t revision;
+	struct ace6_motion_snapshot_v2 streams[ACE6_MOTION_STREAMS];
+};
+#define ACE6_SENSORS_WAIT_MOTION_V2 _IOWR('S', 13, struct ace6_motion_update_v2)
 
 #ifdef KERNEL
 void ace6_sensors_init(void);

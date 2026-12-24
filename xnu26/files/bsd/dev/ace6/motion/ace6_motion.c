@@ -1,4 +1,4 @@
-/* PLQ110 LSM6DSV snapshots over the ADSP SNS_CLIENT service. */
+/* PLQ110 LSM6DSV and MXG4300 snapshots over the ADSP SNS_CLIENT service. */
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
@@ -22,7 +22,9 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 enum { SSC_NODE = 5, SSC_SERVICE = 400, SSC_VERSION = 1, SSC_DISABLE = 10 };
 enum { MOBILE_GID = 501 };
 enum request_kind { MOTION_IDLE, MOTION_LOOKUP, MOTION_CONFIGURE, MOTION_DISABLE };
-static const char *const types[ACE6_MOTION_STREAMS] = { [ACE6_MOTION_ACCEL] = "accel", [ACE6_MOTION_GYRO] = "gyro" };
+static const char *const types[ACE6_MOTION_STREAMS] = {
+	[ACE6_MOTION_ACCEL] = "accel", [ACE6_MOTION_GYRO] = "gyro", [ACE6_MOTION_MAG] = "mag",
+};
 static const struct ssc_suid lookup_suid = { SSC_LOOKUP_SUID, SSC_LOOKUP_SUID };
 static const uint32_t rate_bits = 0x40a00000u; /* K90's initial 5 Hz stream request */
 
@@ -47,6 +49,7 @@ static struct motion_request pending;
 static uint32_t service_port;
 static uint16_t transaction;
 static unsigned next_stream;
+static unsigned stream_count = ACE6_MOTION_INERTIAL_STREAMS;
 static uint64_t retry_at;
 static struct ace6_qrtr_port *motion_port;
 static void *motion_node;
@@ -72,7 +75,7 @@ reset_service(uint32_t port)
 	service_port = port;
 	pending.kind = MOTION_IDLE;
 	retry_at = 0;
-	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+	for (unsigned i = 0; i < stream_count; i++) {
 		streams[i] = (struct motion_stream){ .sequence = streams[i].sequence };
 	}
 	motion_updated();
@@ -96,7 +99,7 @@ motion_server(void *context __unused, bool added, uint32_t service, uint32_t ver
 static void
 motion_event(void *context __unused, struct ssc_suid sender, const struct ssc_event *event)
 {
-	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) {
+	for (unsigned i = 0; i < stream_count; i++) {
 		struct motion_stream *stream = &streams[i];
 		if (event->type == SSC_EVENT_LOOKUP && ssc_same_suid(sender, lookup_suid)) {
 			struct ssc_suid id;
@@ -159,8 +162,8 @@ motion_receive(void *context __unused, uint32_t node, uint32_t port, const void 
 static struct motion_request
 next_request(void)
 {
-	for (unsigned offset = 0; offset < ACE6_MOTION_STREAMS; offset++) {
-		unsigned i = (next_stream + offset) % ACE6_MOTION_STREAMS;
+	for (unsigned offset = 0; offset < stream_count; offset++) {
+		unsigned i = (next_stream + offset) % stream_count;
 		struct motion_stream *stream = &streams[i];
 		if (!stream->looked_up) return (struct motion_request){ MOTION_LOOKUP, lookup_suid, i, 0 };
 		if (ssc_same_suid(stream->desired, stream->subscribed)) continue;
@@ -210,7 +213,7 @@ ace6_motion_poll(void)
 	struct motion_request request = port ? next_request() : (struct motion_request){ 0 };
 	if (request.kind != MOTION_IDLE) {
 		request.transaction = ++transaction;
-		next_stream = (request.index + 1) % ACE6_MOTION_STREAMS;
+		next_stream = (request.index + 1) % stream_count;
 	}
 	pending = request;
 	uint64_t interval;
@@ -252,10 +255,10 @@ motion_close(dev_t dev __unused, int flags __unused, int mode __unused, struct p
 }
 
 static int
-motion_wait(struct ace6_motion_update *update)
+motion_wait(uint64_t *revision, struct ace6_motion_snapshot_v2 *snapshots, unsigned count)
 {
 	lck_mtx_lock(&motion_lock);
-	while (motion_live && update->revision == motion_revision) {
+	while (motion_live && *revision == motion_revision) {
 		if (lck_mtx_sleep(&motion_lock, LCK_SLEEP_DEFAULT, (event_t)&motion_revision,
 		    THREAD_ABORTSAFE) != THREAD_AWAKENED) {
 			lck_mtx_unlock(&motion_lock);
@@ -266,8 +269,8 @@ motion_wait(struct ace6_motion_update *update)
 		lck_mtx_unlock(&motion_lock);
 		return ENXIO;
 	}
-	update->revision = motion_revision;
-	for (unsigned i = 0; i < ACE6_MOTION_STREAMS; i++) update->streams[i] = streams[i].sample;
+	*revision = motion_revision;
+	for (unsigned i = 0; i < count; i++) snapshots[i] = streams[i].sample;
 	lck_mtx_unlock(&motion_lock);
 	return 0;
 }
@@ -278,7 +281,14 @@ motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, s
 	unsigned index;
 	bool timed;
 	switch (cmd) {
-	case ACE6_SENSORS_WAIT_MOTION: return motion_wait((struct ace6_motion_update *)data);
+	case ACE6_SENSORS_WAIT_MOTION: {
+		struct ace6_motion_update *update = (struct ace6_motion_update *)data;
+		return motion_wait(&update->revision, update->streams, ACE6_MOTION_INERTIAL_STREAMS);
+	}
+	case ACE6_SENSORS_WAIT_MOTION_V2: {
+		struct ace6_motion_update_v2 *update = (struct ace6_motion_update_v2 *)data;
+		return motion_wait(&update->revision, update->streams, ACE6_MOTION_STREAMS);
+	}
 	case ACE6_SENSORS_GET_ACCEL_V1: index = ACE6_MOTION_ACCEL; timed = false; break;
 	case ACE6_SENSORS_GET_ACCEL_V2: index = ACE6_MOTION_ACCEL; timed = true; break;
 	case ACE6_SENSORS_GET_GYRO_V1: index = ACE6_MOTION_GYRO; timed = false; break;
@@ -313,6 +323,10 @@ ace6_motion_enabled(void)
 static bool
 ace6_motion_start(void)
 {
+	uint32_t mag = 0;
+	if (PE_parse_boot_argn("ace6_mag", &mag, sizeof(mag)) && mag == 1) {
+		stream_count = ACE6_MOTION_STREAMS;
+	}
 	motion_port = ace6_qrtr.open(motion_receive, motion_server, NULL);
 	if (!motion_port || ace6_qrtr.lookup(motion_port, SSC_SERVICE, SSC_VERSION, 0) != 0) {
 		hakios_tl("ace6-motion: SSC lookup registration failed\n");
