@@ -163,6 +163,37 @@ test_calibration(void)
 	assert(!ssc_read_calibration(&event, &decoded));
 }
 
+static void
+test_rotv(void)
+{
+	uint8_t payload[64];
+	struct pb_writer writer = { payload, sizeof(payload), 0, false };
+	const uint8_t packed_xy[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+	pb_put_len_delim(&writer, 1, packed_xy, sizeof(packed_xy));
+	pb_put_fixed32(&writer, 1, 0xbf3504f3);
+	pb_put_fixed32(&writer, 1, 0x3f3504f3);
+	pb_put_fixed32(&writer, 1, 0x40000000); /* an optional firmware extension is not part of XYZW */
+	pb_put_tag(&writer, 2, 0);
+	pb_put_varint(&writer, 3);
+	assert(!writer.overflow);
+	struct ssc_event event = { .type = SSC_EVENT_SAMPLE, .data = payload, .length = writer.pos };
+	uint32_t xyzw[4], status;
+	assert(ssc_read_rotv(&event, xyzw, &status));
+	assert(xyzw[0] == 0 && xyzw[1] == 0 && xyzw[2] == 0xbf3504f3 && xyzw[3] == 0x3f3504f3 && status == 3);
+	event.length -= 2;
+	assert(!ssc_read_rotv(&event, xyzw, &status));
+	event.length = writer.pos;
+	payload[writer.pos - 1] = 4;
+	assert(!ssc_read_rotv(&event, xyzw, &status));
+	payload[writer.pos - 1] = 3;
+	payload[14] = 0x7f; /* out-of-range signed rotation component */
+	assert(!ssc_read_rotv(&event, xyzw, &status));
+	const uint8_t zero[] = { 0x0a, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0 };
+	event.data = zero;
+	event.length = sizeof(zero);
+	assert(!ssc_read_rotv(&event, xyzw, &status));
+}
+
 int
 main(void)
 {
@@ -171,6 +202,7 @@ main(void)
 	test_samples();
 	test_lookup();
 	test_calibration();
+	test_rotv();
 	puts("PLQ110 SSC motion protocol tests passed");
 	return 0;
 }

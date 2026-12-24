@@ -155,6 +155,17 @@ struct ace6_mag_cal_snapshot_v1 {
 };
 #define ACE6_SENSORS_GET_MAG_CAL_V1 _IOR('S', 15, struct ace6_mag_cal_snapshot_v1)
 
+/* SSC rotv orientation from East-North-Up to device coordinates. */
+struct ace6_rotv_snapshot_v1 {
+	uint64_t received_at;    /* AP mach_absolute_time() */
+	uint64_t sampled_at;     /* projected AP time, 0 if unavailable */
+	uint64_t ssc_ticks;
+	uint32_t xyzw[4];        /* unit quaternion as IEEE-754 binary32 bits */
+	uint32_t status;         /* SSC reliability, 0–3 */
+	uint32_t sequence;
+};
+#define ACE6_SENSORS_GET_ROTV_V1 _IOR('S', 16, struct ace6_rotv_snapshot_v1)
+
 #ifdef KERNEL
 void ace6_sensors_init(void);
 void ace6_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,

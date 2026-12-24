@@ -22,11 +22,11 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
 enum { SSC_NODE = 5, SSC_SERVICE = 400, SSC_VERSION = 1, SSC_DISABLE = 10 };
 enum { MOBILE_GID = 501 };
-enum { MOTION_MAG_CAL = ACE6_MOTION_STREAMS, MOTION_SSC_STREAMS };
+enum { MOTION_MAG_CAL = ACE6_MOTION_STREAMS, MOTION_ROTV, MOTION_SSC_STREAMS };
 enum request_kind { MOTION_IDLE, MOTION_LOOKUP, MOTION_CONFIGURE, MOTION_DISABLE };
 static const char *const types[MOTION_SSC_STREAMS] = {
 	[ACE6_MOTION_ACCEL] = "accel", [ACE6_MOTION_GYRO] = "gyro", [ACE6_MOTION_MAG] = "mag",
-	[MOTION_MAG_CAL] = "mag_cal",
+	[MOTION_MAG_CAL] = "mag_cal", [MOTION_ROTV] = "rotv",
 };
 static const struct ssc_suid lookup_suid = { SSC_LOOKUP_SUID, SSC_LOOKUP_SUID };
 static const uint32_t rate_bits = 0x40a00000u; /* K90's initial 5 Hz stream request */
@@ -49,6 +49,7 @@ static struct motion_stream {
 } streams[MOTION_SSC_STREAMS];
 static struct ace6_motion_history histories[ACE6_MOTION_STREAMS];
 static struct ace6_mag_calibration_v1 mag_calibration, pending_calibration;
+static struct ace6_rotv_snapshot_v1 rotv_sample;
 static struct ssc_suid calibration_source;
 static uint64_t motion_revision = 1;
 static bool motion_live;
@@ -104,6 +105,7 @@ reset_service(uint32_t port)
 		if (i < ACE6_MOTION_STREAMS) motion_history_clear(&histories[i]);
 	}
 	clear_calibration();
+	rotv_sample = (struct ace6_rotv_snapshot_v1){ 0 };
 	motion_updated();
 }
 
@@ -125,6 +127,26 @@ struct motion_report {
 	uint64_t absolute, continuous, newest_ssc;
 	bool changed;
 };
+
+static uint64_t
+motion_sample_time(struct motion_stream *stream, const struct motion_report *report, uint64_t ticks)
+{
+	if (!motion_ap_hz) return 0;
+	motion_clock_observe(&stream->clock, report->newest_ssc, report->continuous, motion_ap_hz);
+	return motion_clock_project(&stream->clock, ticks, report->continuous, report->absolute, motion_ap_hz);
+}
+
+static void
+read_rotv(struct motion_stream *stream, const struct ssc_event *event, const struct motion_report *report)
+{
+	if (!event->has_ticks || (rotv_sample.received_at && event->ticks <= rotv_sample.ssc_ticks)) return;
+	struct ace6_rotv_snapshot_v1 sample = { .received_at = report->absolute, .ssc_ticks = event->ticks };
+	if (!ssc_read_rotv(event, sample.xyzw, &sample.status)) return;
+	sample.sampled_at = motion_sample_time(stream, report, event->ticks);
+	sample.sequence = ++stream->sequence;
+	if (!rotv_sample.received_at) hakios_tl("ace6-motion: first rotv sample accepted, status=%u\n", sample.status);
+	rotv_sample = sample;
+}
 
 static void
 publish_calibration(const struct ace6_mag_calibration_v1 *cal)
@@ -181,6 +203,7 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 				stream->clock = (struct ace6_motion_clock){ 0 };
 				if (i < ACE6_MOTION_STREAMS) motion_history_clear(&histories[i]);
 				if (i == ACE6_MOTION_MAG || i == MOTION_MAG_CAL) clear_calibration();
+				if (i == MOTION_ROTV) rotv_sample = (struct ace6_rotv_snapshot_v1){ 0 };
 				report->changed = true;
 			}
 			if (!valid_id(id) && !stream->first_empty) {
@@ -191,6 +214,10 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 		}
 		if (i == MOTION_MAG_CAL || event->type != SSC_EVENT_SAMPLE || !ssc_same_suid(sender, stream->desired) ||
 		    !ssc_same_suid(sender, stream->subscribed)) continue;
+		if (i == MOTION_ROTV) {
+			read_rotv(stream, event, report);
+			return;
+		}
 		struct ace6_motion_snapshot_v2 sample = { 0 };
 		if (!ssc_read_axes(event, sample.sample.sensor_xyz_milli, &sample.sample.ssc_status)) return;
 		uint64_t sampled_at = 0;
@@ -198,11 +225,7 @@ motion_event(void *context, struct ssc_suid sender, const struct ssc_event *even
 			if ((stream->sample.flags & ACE6_MOTION_HAS_SSC_TICKS) && event->ticks <= stream->sample.ssc_ticks) return;
 			sample.ssc_ticks = event->ticks;
 			sample.flags = ACE6_MOTION_HAS_SSC_TICKS;
-			if (motion_ap_hz) {
-				motion_clock_observe(&stream->clock, report->newest_ssc, report->continuous, motion_ap_hz);
-				sampled_at = motion_clock_project(&stream->clock, event->ticks, report->continuous, report->absolute,
-				    motion_ap_hz);
-			}
+			sampled_at = motion_sample_time(stream, report, event->ticks);
 		}
 		sample.sample.sequence = ++stream->sequence;
 		sample.sample.received_at = report->absolute;
@@ -410,6 +433,19 @@ motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, s
 	unsigned index;
 	bool timed;
 	switch (cmd) {
+	case ACE6_SENSORS_GET_ROTV_V1: {
+		if (stream_count <= MOTION_ROTV) return ENOTTY;
+		lck_mtx_lock(&motion_lock);
+		bool live = motion_live;
+		struct ace6_rotv_snapshot_v1 sample = rotv_sample;
+		lck_mtx_unlock(&motion_lock);
+		if (!live) return ENXIO;
+		uint64_t max_age;
+		nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &max_age);
+		if (!sample.received_at || mach_absolute_time() - sample.received_at > max_age) return EAGAIN;
+		memcpy(data, &sample, sizeof(sample));
+		return 0;
+	}
 	case ACE6_SENSORS_GET_MAG_CAL_V1: {
 		if (stream_count <= MOTION_MAG_CAL) return ENOTTY;
 		struct ace6_mag_cal_snapshot_v1 *snapshot = (struct ace6_mag_cal_snapshot_v1 *)data;
@@ -470,7 +506,12 @@ ace6_motion_start(void)
 	motion_ap_hz = (uint32_t)ticks_per_second;
 	uint32_t mag = 0;
 	PE_parse_boot_argn("ace6_mag", &mag, sizeof(mag));
-	stream_count = mag == 2 ? MOTION_SSC_STREAMS : mag == 1 ? ACE6_MOTION_STREAMS : ACE6_MOTION_INERTIAL_STREAMS;
+	switch (mag) {
+	case 3: stream_count = MOTION_SSC_STREAMS; break;
+	case 2: stream_count = MOTION_ROTV; break;
+	case 1: stream_count = ACE6_MOTION_STREAMS; break;
+	default: stream_count = ACE6_MOTION_INERTIAL_STREAMS; break;
+	}
 	motion_port = ace6_qrtr.open(motion_receive, motion_server, NULL);
 	if (!motion_port || ace6_qrtr.lookup(motion_port, SSC_SERVICE, SSC_VERSION, 0) != 0) {
 		hakios_tl("ace6-motion: SSC lookup registration failed\n");

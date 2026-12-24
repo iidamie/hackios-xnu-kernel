@@ -481,6 +481,40 @@ struct ssc_calibration {
 	bool have_bias, have_scale, have_matrix, have_id;
 };
 
+/* Qualcomm sensinghub sns_rotv.proto: the first four values are XYZW.
+ * Keep the unitless binary32 values intact for the userspace consumer. */
+static inline bool
+ssc_read_rotv(const struct ssc_event *event, uint32_t xyzw[4], uint32_t *status)
+{
+	struct pb_reader reader = { event->data, event->length, 0 };
+	struct pb_field field;
+	unsigned count = 0;
+	bool have_status = false;
+	while (reader.pos < reader.len) {
+		if (!pb_next(&reader, &field)) return false;
+		if (field.number == 1 && field.wire == 5) {
+			if (count < 4) xyzw[count++] = (uint32_t)field.value;
+		} else if (field.number == 1 && field.wire == 2) {
+			if (field.length % 4 != 0) return false;
+			struct pb_reader packed = { field.bytes, field.length, 0 };
+			while (count < 4 && pb_get_fixed32(&packed, &xyzw[count])) count++;
+		} else if (field.number == 2 && field.wire == 0 && field.value <= 3) {
+			*status = (uint32_t)field.value;
+			have_status = true;
+		} else if (field.number <= 2) {
+			return false;
+		}
+	}
+	if (count != 4 || !have_status) return false;
+	uint32_t magnitude = 0;
+	for (unsigned i = 0; i < 4; i++) {
+		uint32_t component = xyzw[i] & 0x7fffffffu;
+		if (component > 0x3f800008u) return false; /* allow binary32 rounding around one */
+		magnitude |= component;
+	}
+	return magnitude != 0;
+}
+
 static inline bool
 ssc_cal_array(const struct pb_field *field, uint32_t *out, unsigned *count, unsigned max)
 {
