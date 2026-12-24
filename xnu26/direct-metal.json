@@ -72,6 +72,7 @@
     "osfmk/vm/vm_kern.c",
     "iokit/Kernel/IOBufferMemoryDescriptor.cpp",
     "bsd/miscfs/apfs/apfs_vnops.c",
+    "osfmk/arm64/loose_ends.c",
     "osfmk/arm64/sleh.c"
   ],
   "wifi_units": [
@@ -131,6 +132,7 @@
     "osfmk/vm/vm_kern.c": "osfmk/vm/vm_kern.c",
     "iokit/Kernel/IOBufferMemoryDescriptor.cpp": "iokit/Kernel/IOBufferMemoryDescriptor.cpp",
     "bsd/miscfs/apfs/apfs_vnops.c": "bsd/miscfs/apfs/apfs_vnops.c",
+    "osfmk/arm64/loose_ends.c": "osfmk/arm64/loose_ends.c",
     "osfmk/arm64/sleh.c": "osfmk/arm64/sleh.c",
     "osfmk/ipc/mach_msg.c": "osfmk/ipc/mach_msg.c",
     "bsd/dev/board/net.c": "bsd/dev/board/net.c"
@@ -161,6 +163,7 @@
     "kern_minimac.o",
     "loader_return.o",
     "locore.o",
+    "loose_ends.o",
     "miniamfi_entitlements.cpo",
     "ramfs.o",
     "sched_prim.o",
