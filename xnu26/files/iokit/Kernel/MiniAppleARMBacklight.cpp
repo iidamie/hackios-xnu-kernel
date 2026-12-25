@@ -108,8 +108,8 @@ void ace6_tl(const char * format, ...) __printflike(1, 2);
  * backlight-marketing-table (copyMarketingTable, 0x1e2731ad8): data of 32-bit 16.16 values (loadIOFixedArray:),
  * the nits at evenly spaced points from 0 to 1, interpolated between neighbours (0x1e2746810). Without it the
  * display setup fails ("Failed to load marketing table", 0x1e2742d14). PLQ110's stock control
- * center has multi-bit dimming and changes brightness linearly in panel codes. Use that shape
- * across our normal DBV range, with the calibrated luminance at each slider anchor.
+ * center changes brightness linearly in Android logical codes. Apollo maps those codes to
+ * panel DBV. Publish the luminance of the logical anchors so CoreBrightness follows both.
  */
 #define kBLMilliNitsMid         kBLMarketingMilliNits[kAce6SliderSegments / 2]
 

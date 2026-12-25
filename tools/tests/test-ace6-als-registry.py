@@ -69,8 +69,8 @@ struct IOService {
         assert(id && !attached && std::strstr(key, "-curve-"));
         const auto &points = data->points;
         for (unsigned i = 1; i < 4; ++i) assert(points[i] > points[i-1]);
-        if (std::strstr(key, "-lux-")) assert(points[0] == 0.0f && points[3] == 6276.0f);
-        else assert(points[0] == 2.5f && points[3] == 560.365f);
+        if (std::strstr(key, "-lux-")) assert(points[0] == 0.0f && points[3] == 10547.0f);
+        else assert(points[0] == 2.5f && points[3] == 783.965f);
         if (failProfileProperty && profileArrays == 3) return false;
         profileArrays++;
         return true;

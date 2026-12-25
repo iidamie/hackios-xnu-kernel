@@ -25,8 +25,8 @@ static TUNABLE(uint32_t, stockBrightnessProfile, "blp", 0);
 static void
 publishBrightnessProfile(IOService *sensor)
 {
-	static constexpr float lux[] = { 0.0f, 25.5f, 3800.0f, 6276.0f };
-	static constexpr float nits[] = { 2.5f, 79.08f, 431.76f, 560.365f };
+	static constexpr float lux[] = { 0.0f, 25.5f, 3750.0f, 10547.0f };
+	static constexpr float nits[] = { 2.5f, 79.08f, 427.208f, 783.965f };
 	auto *luxData = OSData::withBytes(lux, sizeof(lux));
 	auto *nitsData = OSData::withBytes(nits, sizeof(nits));
 	uint32_t supported = 1;
