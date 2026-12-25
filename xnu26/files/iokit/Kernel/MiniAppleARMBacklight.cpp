@@ -35,20 +35,19 @@
 #include <sys/proc.h>
 
 #include "MiniDrivers.h"
-#include "MiniAce6PanelBacklight.h"
+#include "Ace6PanelLuminance.h"
 
 /*
  * brightness: the normal range, from the lowest stock slider DBV to oplus,dsi-bl-normal-max-level.
  * Higher values up to 0xffe are reserved for HBM. Zero is an explicit screen-off request.
- * BrightnessMilliNits: what CoreBrightness assumes of a display without calibration, 5 to 400 nits
- * (inferred). The two are mapped onto each other linearly. Without a saved brightness both start at the
- * panel's default (oplus,dsi-brightness-default-level = 0x666).
+ * BrightnessMilliNits maps through the AA605 P_7 calibration. Without a saved brightness both
+ * start at the panel's default (oplus,dsi-brightness-default-level = 0x666).
  */
 #define kBLValueMin             kAce6PanelDbvNormalMin
 #define kBLValueMax             kAce6PanelDbvNormalMax
 #define kBLValueDefault         kAce6PanelDbvDefault
-#define kBLMilliNitsMin         5000u
-#define kBLMilliNitsMax         400000u
+#define kBLMilliNitsMin         ace6_panel_millinits(kBLValueMin)
+#define kBLMilliNitsMax         ace6_panel_millinits(kBLValueMax)
 #define kBLMilliNitsDefault     bl_millinits(kBLValueDefault)
 #define kBLLevelFull            1024u
 #define kBLLogMS                100u
@@ -103,55 +102,48 @@ void ace6_tl(const char * format, ...) __printflike(1, 2);
  * backlight-calibration-parameters (getBacklightCalibration:, 0x1e2731760): numbers in 16.16. Without them the
  * setup works its luminances out from the marketing table before it has loaded one, and reads address 0
  * (0x1e2742294 -> 0x1e2746924): backboardd crashed and was started again, in a loop. Panel and product get the
- * same minimum, middle and maximum, the ones CoreBrightness assumes without a calibration (5, 140 and 400
- * nits, 0x1e2742248), so that its mapping from the one to the other changes nothing. The three currents are
+ * same calibrated minimum, middle and maximum, so their mapping is the identity. The three currents are
  * only logged there (0x1e2742388 to 0x1e2742560) and are not known for this panel: 0.
  *
  * backlight-marketing-table (copyMarketingTable, 0x1e2731ad8): data of 32-bit 16.16 values (loadIOFixedArray:),
  * the nits at evenly spaced points from 0 to 1, interpolated between neighbours (0x1e2746810). Without it the
- * display is not set up at all ("Failed to load marketing table", 0x1e2742d14). The curve is a guess,
- * 5 + 395 x^1.55: through the same 5, 140 and 400 nits at 0, 0.5 and 1.
+ * display setup fails ("Failed to load marketing table", 0x1e2742d14). PLQ110's stock control
+ * center changes brightness linearly in Android logical codes. Apollo maps those codes to
+ * panel DBV. Publish the luminance of the logical anchors so CoreBrightness follows both.
  */
-#define kBLMilliNitsMid         140000u
-static const uint32_t kBLMarketingMilliNits[] = {
-	5000, 16160, 37660, 66190, 100550, 140000, 184050, 232340, 284570, 340520, 400000,
-};
+#define kBLMilliNitsMid         kBLMarketingMilliNits[kAce6SliderSegments / 2]
 
 static inline uint64_t
 fixed_nits(uint64_t millinits)
 {
-	return (millinits << 16) / 1000;
+	return ((millinits << 16) + 500) / 1000;
+}
+
+static inline uint64_t
+bl_fixed_to_millinits(uint64_t nits16)
+{
+	return nits16 >= fixed_nits(kBLMilliNitsMax) ? kBLMilliNitsMax : (nits16 * 1000 + 32768) >> 16;
 }
 
 /*
- * Inverse of CoreBrightness's 11-point marketing table interpolation (23G90, 0x1e2746810):
+ * Inverse of CoreBrightness's marketing-table interpolation (23G90, 0x1e2746810):
  * maps millinits back to the 0..65536 slider domain published in IODisplayParameters["brightness"].
  */
 static uint32_t
 millinits_to_slider16(uint32_t millinits)
 {
-	const unsigned n = sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0]);
-	const unsigned segments = n - 1;
-
-	if (millinits <= kBLMarketingMilliNits[0]) {
-		return 0;
+	unsigned lo = 0, hi = kAce6SliderSegments;
+	if (millinits <= kBLMilliNitsMin) return 0;
+	if (millinits >= kBLMilliNitsMax) return 65536;
+	while (hi - lo > 1) {
+		unsigned mid = lo + (hi - lo) / 2;
+		if (millinits < kBLMarketingMilliNits[mid]) hi = mid;
+		else lo = mid;
 	}
-	if (millinits >= kBLMarketingMilliNits[segments]) {
-		return 65536u;
-	}
-	for (unsigned i = 0; i < segments; i++) {
-		uint32_t lo = kBLMarketingMilliNits[i];
-		uint32_t hi = kBLMarketingMilliNits[i + 1];
-
-		if (millinits <= hi && hi > lo) {
-			uint64_t span = hi - lo;
-			uint64_t num = ((uint64_t) i * span + (millinits - lo)) * 65536ULL;
-			uint64_t den = (uint64_t) segments * span;
-
-			return (uint32_t) ((num + den / 2) / den);
-		}
-	}
-	return 65536u;
+	uint64_t span = kBLMarketingMilliNits[hi] - kBLMarketingMilliNits[lo];
+	uint64_t numerator = ((uint64_t) lo * span + millinits - kBLMarketingMilliNits[lo]) * 65536;
+	uint64_t denominator = kAce6SliderSegments * span;
+	return (uint32_t) ((numerator + denominator / 2) / denominator);
 }
 
 /* The level the mixers were last given, in 1024ths (nits over kBLMilliNitsMax; full while the panel takes the value). */
@@ -473,13 +465,13 @@ bl_def_fire(thread_call_param_t, thread_call_param_t)
 static constexpr uint64_t
 bl_millinits(uint64_t value)
 {
-	return kBLMilliNitsMin + (value - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+	return ace6_panel_millinits(value);
 }
 
 static uint64_t
 bl_dbv(uint64_t millinits)
 {
-	return kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+	return ace6_panel_dbv(millinits);
 }
 
 static void
@@ -595,9 +587,9 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 
 		/* CoreBrightness's DisplayBrightness dictionary uses nits; the other keys use 16.16. */
 		if (plain_nits) {
-			millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;
+			millinits = n16 <= kBLMilliNitsMax / 1000 ? n16 * 1000 : kBLMilliNitsMax;
 		} else {
-			millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
+			millinits = bl_fixed_to_millinits(n16);
 		}
 		millinits = millinits < kBLMilliNitsMin ? kBLMilliNitsMin : millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
 		v = bl_dbv(millinits);
@@ -735,7 +727,7 @@ AppleARMBacklight::setProperties(OSObject * properties)
 
 		if (!bl.nvram_seeded && s16 > 0) {
 			uint64_t n16 = (uint64_t) s16;
-			uint64_t mn = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
+			uint64_t mn = bl_fixed_to_millinits(n16);
 			mn = mn < kBLMilliNitsMin ? kBLMilliNitsMin : mn > kBLMilliNitsMax ? kBLMilliNitsMax : mn;
 			uint64_t seed_v = bl_dbv(mn);
 			ace6_backlight_save((uint32_t) seed_v, (uint32_t) mn);
@@ -787,8 +779,8 @@ MiniAppleARMBacklightFramebufferProperties(OSObject * properties)
  * The brightness across restarts, as AppleARMBacklight keeps it: NVRAM's backlight-level (the panel's
  * value, "%d") and backlight-nits (16.16 nits, "0x%08x"). They are in IODTNVRAM's dictionary at once and
  * in darwin_nvram after its next sync (AnnibaleNVRAM.cpp). MiniFramebufferDCS.inc also reads it, for
- * the panel at start. Levels stored with the previous K90 range are remapped from the saved nits.
- * Preserve an exact Ace 6 DBV when the saved nits came from a raw DBV request rounded down to millinits.
+ * the panel at start. Accept either direction of the previous Ace 6 linear calibration and
+ * keep its DBV with updated luminance. Other legacy levels are remapped from the saved nits.
  */
 static bool
 nvram_number(const char * name, uint64_t * out)
@@ -831,8 +823,18 @@ ace6_backlight_load(uint32_t * panel_v_out, uint32_t * millinits_out)
 	if (millinits < kBLMilliNitsMin || millinits > kBLMilliNitsMax) {
 		return false;
 	}
+	uint64_t calibrated_v = bl_dbv(millinits);
+	constexpr uint64_t old_min = 5000, old_max = 400000, old_span = old_max - old_min;
+	constexpr uint64_t dbv_span = kBLValueMax - kBLValueMin;
+	if (v != calibrated_v && v >= kBLValueMin && v <= kBLValueMax &&
+	    millinits >= old_min && millinits <= old_max &&
+	    (old_min + (v - kBLValueMin) * old_span / dbv_span == millinits ||
+	    kBLValueMin + (millinits - old_min) * dbv_span / old_span == v)) {
+		calibrated_v = v;
+		millinits = bl_millinits(v);
+	}
 	if (panel_v_out != NULL) {
-		*panel_v_out = (uint32_t) (v >= kBLValueMin && v <= kBLValueMax && bl_millinits(v) == millinits ? v : bl_dbv(millinits));
+		*panel_v_out = (uint32_t) calibrated_v;
 	}
 	if (millinits_out != NULL) {
 		*millinits_out = (uint32_t) millinits;

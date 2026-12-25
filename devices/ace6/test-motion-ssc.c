@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
-#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6SscProtobuf.h"
+#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6EnvironmentHistory.h"
+#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6SscEnvironment.h"
 
 static const struct ssc_suid sample_id = { 0x1234, 0x5678 };
 
@@ -194,6 +195,134 @@ test_rotv(void)
 	assert(!ssc_read_rotv(&event, xyzw, &status));
 }
 
+static void
+put_als_attribute(struct pb_writer *report, uint32_t id, const uint8_t *values, size_t length)
+{
+	uint8_t bytes[64];
+	struct pb_writer attribute = { bytes, sizeof(bytes), 0, false };
+	pb_put_tag(&attribute, 1, 0);
+	pb_put_varint(&attribute, id);
+	pb_put_len_delim(&attribute, 2, values, length);
+	assert(!attribute.overflow);
+	pb_put_len_delim(report, 1, bytes, attribute.pos);
+}
+
+static void
+test_als_attributes(void)
+{
+	const uint8_t on_change[] = { 0x0a, 9, 0x21, 1, 0, 0, 0, 0, 0, 0, 0 };
+	const uint8_t continuous[] = { 0x0a, 9, 0x21, 0, 0, 0, 0, 0, 0, 0, 0 };
+	const uint8_t rates[] = {
+		0x0a, 5, 0x1d, 0, 0, 0xa0, 0x40, /* 5 Hz */
+		0x0a, 5, 0x1d, 0, 0, 0, 0x80,    /* negative zero */
+		0x0a, 5, 0x1d, 0, 0, 0x80, 0x7f, /* infinity */
+		0x0a, 5, 0x1d, 0, 0, 0x80, 0x3f, /* 1 Hz */
+	};
+	uint8_t payload[96];
+	struct pb_writer writer = { payload, sizeof(payload), 0, false };
+	struct ssc_als_attributes info;
+	struct ssc_event event = { .type = SSC_EVENT_ATTRIBUTES, .data = payload };
+	put_als_attribute(&writer, SSC_ATTR_STREAM_TYPE, on_change, sizeof(on_change));
+	event.length = writer.pos;
+	assert(ssc_read_als_attributes(&event, &info) && ssc_als_configuration(&info) == SSC_MSG_ON_CHANGE_CONFIG);
+	writer.pos = 0;
+	put_als_attribute(&writer, SSC_ATTR_STREAM_TYPE, continuous, sizeof(continuous));
+	event.length = writer.pos;
+	assert(ssc_read_als_attributes(&event, &info) && !ssc_als_configuration(&info));
+	put_als_attribute(&writer, SSC_ATTR_SAMPLE_RATE, rates, sizeof(rates));
+	assert(!writer.overflow);
+	event.length = writer.pos;
+	assert(ssc_read_als_attributes(&event, &info) && ssc_als_configuration(&info) == SSC_MSG_CONFIG);
+	assert(info.minimum_rate == 0x3f800000);
+	--event.length;
+	assert(!ssc_read_als_attributes(&event, &info));
+	put_als_attribute(&writer, SSC_ATTR_STREAM_TYPE, on_change, sizeof(on_change));
+	event.length = writer.pos;
+	assert(!ssc_read_als_attributes(&event, &info));
+}
+
+static void
+test_environment(void)
+{
+	const uint8_t raw_channels[36] = { 0, 0, 0x80, 0x3f };
+	const uint32_t invalid_lux[] = {
+		0xbf800000, /* negative lux */
+		0x7f800000, /* infinity */
+		0x7fc00000, /* NaN */
+	};
+	uint8_t payload[72];
+	struct pb_writer writer = { payload, sizeof(payload), 0, false };
+	struct ssc_event event = { .type = SSC_EVENT_SAMPLE, .data = payload };
+	uint32_t value, status;
+	pb_put_len_delim(&writer, 1, raw_channels, sizeof(raw_channels));
+	size_t next = writer.pos;
+	const uint8_t more[] = { 0, 0, 0x46, 0x42, 0, 0, 0x80, 0x3f };
+	pb_put_len_delim(&writer, 1, more, sizeof(more));
+	pb_put_tag(&writer, 2, 0);
+	pb_put_varint(&writer, 3);
+	event.length = writer.pos;
+	assert(ssc_read_illuminance(&event, &value, &status) && value == 0x42460000 && status == 3);
+	writer.pos = next;
+	pb_put_fixed32(&writer, 1, 0);
+	pb_put_tag(&writer, 2, 0);
+	pb_put_varint(&writer, 2);
+	size_t valid_size = writer.pos;
+	event.length = valid_size;
+	assert(ssc_read_illuminance(&event, &value, &status) && value == 0 && status == 2);
+	for (size_t length = 0; length < valid_size; length++) {
+		event.length = length;
+		assert(!ssc_read_illuminance(&event, &value, &status));
+	}
+	for (unsigned i = 0; i < sizeof(invalid_lux) / sizeof(invalid_lux[0]); i++) {
+		writer.pos = next;
+		pb_put_fixed32(&writer, 1, invalid_lux[i]);
+		event.length = valid_size;
+		assert(!ssc_read_illuminance(&event, &value, &status));
+	}
+	writer.pos = next;
+	pb_put_tag(&writer, 2, 0);
+	pb_put_varint(&writer, 3);
+	event.length = writer.pos;
+	assert(!ssc_read_illuminance(&event, &value, &status));
+
+	uint8_t proximity[] = { 0x08, 0, 0x10, 0xa8, 2, 0x18, 3 };
+	event = (struct ssc_event){ .type = SSC_EVENT_PROXIMITY, .data = proximity, .length = sizeof(proximity) };
+	assert(ssc_read_proximity(&event, &value, &status) && value == 0 && status == 3);
+	proximity[1] = 1;
+	assert(ssc_read_proximity(&event, &value, &status) && value == 1 && status == 3);
+	proximity[1] = 2;
+	assert(!ssc_read_proximity(&event, &value, &status));
+	proximity[1] = 1;
+	for (size_t length = 0; length < sizeof(proximity); length++) {
+		event.length = length;
+		assert(!ssc_read_proximity(&event, &value, &status));
+	}
+}
+
+static void
+test_proximity_history(void)
+{
+	struct ace6_proximity_history history = { 0 };
+	struct ace6_environment_update update = { 0 };
+	for (unsigned i = 1; i <= ACE6_ENV_PROXIMITY_QUEUE + 3; i++) {
+		struct ace6_environment_reading edge = { .ssc_ticks = i, .received_at = i * 2, .value = i % 2, .status = 3 };
+		proximity_history_push(&history, &edge);
+	}
+	proximity_history_read(&history, 0, &update);
+	assert(update.proximity_count == ACE6_ENV_PROXIMITY_QUEUE);
+	assert(update.proximity_edges[0].ssc_ticks == 4 && update.proximity_edges[0].value == 0);
+	assert(update.proximity_edges[1].ssc_ticks == 5 && update.proximity_edges[1].value == 1);
+	uint64_t cursor = history.head;
+	proximity_history_clear(&history);
+	update.proximity_count = 0;
+	proximity_history_read(&history, 0, &update);
+	assert(update.proximity_count == 0 && history.generation == 1);
+	struct ace6_environment_reading initial = { .ssc_ticks = 1, .received_at = 100, .value = 0, .status = 3 };
+	proximity_history_push(&history, &initial);
+	proximity_history_read(&history, cursor, &update);
+	assert(update.proximity_count == 1 && update.proximity_edges[0].received_at == 100);
+}
+
 int
 main(void)
 {
@@ -203,6 +332,9 @@ main(void)
 	test_lookup();
 	test_calibration();
 	test_rotv();
-	puts("PLQ110 SSC motion protocol tests passed");
+	test_als_attributes();
+	test_environment();
+	test_proximity_history();
+	puts("PLQ110 SSC motion and environmental protocol tests passed");
 	return 0;
 }

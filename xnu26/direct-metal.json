@@ -37,6 +37,8 @@
     "bsd/dev/ace6/ace6_guard.c",
     "bsd/dev/ace6/ace6_cpufreq.c",
     "iokit/Kernel/Ace6GPU.cpp",
+    "iokit/Kernel/Ace6AmbientLight.cpp",
+    "iokit/Kernel/Ace6IORegistryEntry.cpp",
     "iokit/Kernel/MiniIOSurface.cpp",
     "iokit/Kernel/MiniIOMobileFramebuffer.cpp",
     "iokit/Kernel/MiniM2Scaler.cpp",
@@ -98,6 +100,7 @@
     "osfmk/ipc/mach_msg.c"
   ],
   "xnu_recipes": {
+    "iokit/Kernel/Ace6IORegistryEntry.cpp": "iokit/Kernel/IORegistryEntry.cpp",
     "common/drivers/iokit/BoardHaptics.cpp": "iokit/Kernel/BoardHaptics.cpp",
     "bsd/kern/kern_minimac.c": "bsd/kern/kern_minimac.c",
     "libkern/amfi/miniamfi_entitlements.cpp": "libkern/amfi/miniamfi_entitlements.cpp",
@@ -142,6 +145,7 @@
     "BoardHaptics.cpo",
     "GenericARMPE.cpo",
     "IOBufferMemoryDescriptor.cpo",
+    "IORegistryEntry.cpo",
     "IONVRAM.cpo",
     "MiniIOMobileFramebuffer.cpo",
     "MiniIOSurface.cpo",

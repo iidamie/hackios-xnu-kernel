@@ -166,6 +166,31 @@ struct ace6_rotv_snapshot_v1 {
 };
 #define ACE6_SENSORS_GET_ROTV_V1 _IOR('S', 16, struct ace6_rotv_snapshot_v1)
 
+enum { ACE6_ENV_ALS, ACE6_ENV_PROXIMITY, ACE6_ENV_CHANNELS };
+#define ACE6_ENV_PROXIMITY_QUEUE 16
+
+struct ace6_environment_reading {
+	uint64_t received_at; /* zero until a valid sample, even when the measured value is zero */
+	uint64_t ssc_ticks;
+	uint32_t value;       /* ALS: lux as binary32 bits. Proximity: zero far, one near. */
+	uint32_t status;      /* SSC accuracy, 0–3 */
+};
+
+struct ace6_environment_update {
+	uint64_t revision; /* start at zero, echo for the next wait */
+	uint64_t proximity_cursor; /* echo with revision to drain near/far transitions */
+	uint64_t proximity_generation; /* advances when pending edges are invalidated */
+	uint32_t available;        /* channels known to SSC, 1u << ACE6_ENV_* */
+	uint32_t proximity_count;
+	struct ace6_environment_reading channels[ACE6_ENV_CHANNELS];
+	struct ace6_environment_reading proximity_edges[ACE6_ENV_PROXIMITY_QUEUE];
+};
+#define ACE6_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 18, struct ace6_environment_update)
+#define ACE6_SENSORS_WAIT_ENVIRONMENT_V2 _IOWR('S', 19, struct ace6_environment_update)
+#define ACE6_SENSORS_ENABLE_PROXIMITY _IOW('S', 20, uint32_t)
+#define ACE6_SENSORS_BIND_ALS_HID _IOW('S', 21, uint64_t)
+#define ACE6_SENSORS_UNBIND_ALS_HID _IOW('S', 22, uint64_t)
+
 #ifdef KERNEL
 void ace6_sensors_init(void);
 void ace6_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,

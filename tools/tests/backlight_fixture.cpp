@@ -221,7 +221,7 @@ static void applied(uint64_t millinits, uint64_t value)
     check(brightness != nullptr && raw != nullptr && nits != nullptr, "published ranges missing");
     check(getNumber(brightness, "min") == 0 && getNumber(brightness, "max") == 65536, "slider range changed");
     check(getNumber(raw, "min") == 8 && getNumber(raw, "max") == 3515, "panel range changed");
-    check(getNumber(nits, "min") == 5000 && getNumber(nits, "max") == 400000, "nits range changed");
+    check(getNumber(nits, "min") == 2062 && getNumber(nits, "max") == 783965, "nits range changed");
     check(getNumber(brightness, "value") == millinits_to_slider16((uint32_t)millinits), "published slider mismatch");
     check(getNumber(raw, "value") == value && getNumber(nits, "value") == millinits, "published state mismatch");
 }
@@ -229,34 +229,61 @@ using Case = std::pair<std::string, std::function<void()>>;
 static std::vector<Case> cases()
 {
     return {
-        {"marketing_midpoint_supplies_140_nits", [] {
-            check(sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0]) == 11, "marketing table size changed");
-            check(kBLMarketingMilliNits[5] == 140000 && fixed_nits(kBLMarketingMilliNits[5]) == 9175040, "marketing midpoint changed");
+        {"marketing_midpoint_matches_stock_slider_shape", [] {
+            check(sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0]) == 65, "marketing table size changed");
+            check(bl_dbv(kBLMilliNitsMid) == 1763, "midpoint did not match Apollo");
         }},
-        {"physical_120", [] { backlight(nested("NitsPhysical", 120)); applied(120000, 1029); }},
-        {"physical_113", [] { backlight(nested("NitsPhysical", 113)); applied(113000, 966); }},
-        {"physical_109", [] { backlight(nested("NitsPhysical", 109)); applied(109000, 931); }},
-        {"nits_fallback_60", [] { backlight(nested("Nits", 60)); applied(60000, 496); }},
-        {"physical_precedes_nits", [] { backlight(nested("NitsPhysical", 120)); applied(120000, 1029); }},
-        {"plain_one_clamps_to_min", [] { backlight(nested("NitsPhysical", 1)); applied(5000, 8); }},
-        {"plain_min", [] { backlight(nested("NitsPhysical", 5)); applied(5000, 8); }},
-        {"plain_max", [] { backlight(nested("NitsPhysical", 400)); applied(400000, 3515); }},
-        {"plain_above_max", [] { backlight(nested("NitsPhysical", 1000)); applied(400000, 3515); }},
-        {"plain_large_no_overflow", [] { backlight(nested("NitsPhysical", INT64_MAX)); applied(400000, 3515); }},
-        {"plain_multiply_overflow_boundary", [] { backlight(nested("NitsPhysical", 18446744073709552ULL)); applied(400000, 3515); }},
-        {"fixed_120_backlight", [] { backlight(fixed("brightness-nits", 7864320)); applied(120000, 1029); }},
-        {"fixed_120_framebuffer", [] { framebuffer(fixed("IOMFBBrightnessLevel", 7864320)); applied(120000, 1029); }},
-        {"fixed_scene_117", [] { framebuffer(fixed("IOMFBBrightnessLevel", 7680368)); applied(117193, 1004); }},
-        {"fixed_fractional_clamps", [] { framebuffer(fixed("IOMFBBrightnessLevel", 32768)); applied(5000, 8); }},
-        {"fixed_one_raw_clamps", [] { backlight(fixed("brightness-nits", 1)); applied(5000, 8); }},
+        {"calibration_dbv_round_trips_monotonically", [] {
+            uint32_t previous = 0;
+            for (uint32_t dbv = kBLValueMin; dbv <= kBLValueMax; ++dbv) {
+                uint32_t millinits = bl_millinits(dbv);
+                check(millinits > previous && bl_dbv(millinits) == dbv, "non-invertible panel calibration");
+                previous = millinits;
+            }
+            check(bl_millinits(1255) == 80689 && bl_dbv(80693) == 1255, "stock runtime sample differs from Apollo");
+            check(bl_millinits(3000) == 582417, "3000 DBV differs from Apollo");
+        }},
+        {"slider_follows_stock_apollo_levels", [] {
+            constexpr uint32_t stock_dbv[] = {8, 851, 1763, 2556, 3515};
+            constexpr uint32_t stock_millinits[] = {2062, 36579, 170918, 416322, 783965};
+            for (unsigned i = 0; i < sizeof(stock_dbv) / sizeof(stock_dbv[0]); ++i) {
+                auto nits = kBLMarketingMilliNits[i * 16];
+                check(nits == stock_millinits[i] && bl_dbv(nits) == stock_dbv[i], "slider anchor differed from Apollo");
+            }
+            for (unsigned i = 0; i <= kAce6SliderSegments; ++i) {
+                check(millinits_to_slider16(kBLMarketingMilliNits[i]) == i * 1024, "slider anchor did not round-trip");
+            }
+        }},
+        {"physical_120", [] { backlight(nested("NitsPhysical", 120)); applied(120000, 1510); }},
+        {"physical_113", [] { backlight(nested("NitsPhysical", 113)); applied(113000, 1470); }},
+        {"physical_109", [] { backlight(nested("NitsPhysical", 109)); applied(109000, 1446); }},
+        {"nits_fallback_60", [] { backlight(nested("Nits", 60)); applied(60000, 1077); }},
+        {"physical_precedes_nits", [] { backlight(nested("NitsPhysical", 120)); applied(120000, 1510); }},
+        {"plain_one_clamps_to_min", [] { backlight(nested("NitsPhysical", 1)); applied(2062, 8); }},
+        {"plain_min", [] { backlight(nested("NitsPhysical", 5)); applied(5000, 292); }},
+        {"plain_max", [] { backlight(nested("NitsPhysical", 783)); applied(783000, 3514); }},
+        {"plain_above_max", [] { backlight(nested("NitsPhysical", 1000)); applied(783965, 3515); }},
+        {"plain_large_no_overflow", [] { backlight(nested("NitsPhysical", INT64_MAX)); applied(783965, 3515); }},
+        {"plain_multiply_overflow_boundary", [] { backlight(nested("NitsPhysical", 18446744073709552ULL)); applied(783965, 3515); }},
+        {"fixed_120_backlight", [] { backlight(fixed("brightness-nits", 7864320)); applied(120000, 1510); }},
+        {"fixed_120_framebuffer", [] { framebuffer(fixed("IOMFBBrightnessLevel", 7864320)); applied(120000, 1510); }},
+        {"fixed_scene_117", [] { framebuffer(fixed("IOMFBBrightnessLevel", 7680368)); applied(117193, 1494); }},
+        {"fixed_fractional_clamps", [] { framebuffer(fixed("IOMFBBrightnessLevel", 32768)); applied(2062, 8); }},
+        {"fixed_one_raw_clamps", [] { backlight(fixed("brightness-nits", 1)); applied(2062, 8); }},
         {"fixed_mid_no_brightness_guess", [] {
             auto request = nested("NitsPhysical", 1);
-            number(request, "brightness-nits", 9175040);
+            number(request, "brightness-nits", fixed_nits(kBLMilliNitsMid));
             backlight(request);
-            applied(140000, 1206);
+            applied(kBLMilliNitsMid, 1763);
         }},
-        {"fixed_large_no_overflow", [] { framebuffer(fixed("IOMFBBrightnessLevel", INT64_MAX)); applied(400000, 3515); }},
-        {"fixed_multiply_overflow_boundary", [] { framebuffer(fixed("IOMFBBrightnessLevel", 18446744073709552ULL)); applied(400000, 3515); }},
+        {"fixed_nominal_max_and_floor", [] {
+            backlight(fixed("brightness-nits", fixed_nits(kBLMilliNitsMax)));
+            applied(783965, 3515);
+            backlight(fixed("brightness-nits", fixed_nits(kBLMilliNitsMin)));
+            applied(2062, 8);
+        }},
+        {"fixed_large_no_overflow", [] { framebuffer(fixed("IOMFBBrightnessLevel", INT64_MAX)); applied(783965, 3515); }},
+        {"fixed_multiply_overflow_boundary", [] { framebuffer(fixed("IOMFBBrightnessLevel", 18446744073709552ULL)); applied(783965, 3515); }},
         {"nvram_does_not_change_live_panel_or_overwrite_restored", [] {
             bl.last_v = 3109;
             bl.last_millinits = 354468;
@@ -267,45 +294,45 @@ static std::vector<Case> cases()
             check(dcs_values.empty() && saves.empty(), "DisplayBrightnessNitsNVRAM touched DCS or overwrote NVRAM");
             auto parameters = OSDynamicCast(OSDictionary, service.properties["IODisplayParameters"]);
             auto brightness = OSDynamicCast(OSDictionary, parameters->getObject("brightness"));
-            check(getNumber(brightness, "value") == 60519, "published slider did not invert marketing table");
+            check(getNumber(brightness, "value") == millinits_to_slider16(354468), "published slider did not invert marketing table");
         }},
         {"nvram_seeds_only_when_unseeded", [] {
             bl.nvram_seeded = false;
             backlight(fixed("DisplayBrightnessNitsNVRAM", 9175040));
-            check(bl.last_v == 3515 && bl.last_millinits == 400000, "DisplayBrightnessNitsNVRAM changed boot panel state");
+            check(bl.last_v == 3515 && bl.last_millinits == 783965, "DisplayBrightnessNitsNVRAM changed boot panel state");
             check(dcs_values.empty(), "DisplayBrightnessNitsNVRAM sent DCS command");
-            check(saves.size() == 1 && saves.back() == std::make_pair(1206u, 140000u), "unseeded NVRAM did not store initial level");
+            check(saves.size() == 1 && saves.back() == std::make_pair(1617u, 140000u), "unseeded NVRAM did not store initial level");
             backlight(fixed("DisplayBrightnessNitsNVRAM", 7864320));
             check(saves.size() == 1, "seeded NVRAM accepted second seed");
         }},
         {"marketing_inverse_matches_endpoints_and_midpoint", [] {
-            check(millinits_to_slider16(5000) == 0, "min millinits slider mismatch");
-            check(millinits_to_slider16(140000) == 32768, "mid millinits slider mismatch");
-            check(millinits_to_slider16(400000) == 65536, "max millinits slider mismatch");
+            check(millinits_to_slider16(2062) == 0, "min millinits slider mismatch");
+            check(millinits_to_slider16(kBLMilliNitsMid) == 32768, "mid millinits slider mismatch");
+            check(millinits_to_slider16(783965) == 65536, "max millinits slider mismatch");
         }},
         {"dictionary_precedes_nvram", [] {
             auto request = nested("NitsPhysical", 120);
             number(request, "DisplayBrightnessNitsNVRAM", 13107200);
             backlight(request);
-            applied(120000, 1029);
+            applied(120000, 1510);
         }},
         {"top_fixed_precedes_dictionary", [] {
             auto request = nested("NitsPhysical", 120);
             number(request, "brightness-nits", 13107200);
             backlight(request);
-            applied(200000, 1739);
+            applied(200000, 1881);
         }},
         {"panel_precedes_dictionary", [] {
             auto request = nested("NitsPhysical", 120);
             number(request, "brightness", 3515);
             backlight(request);
-            applied(400000, 3515);
+            applied(783965, 3515);
         }},
         {"top_fixed_precedes_panel", [] {
             auto request = fixed("brightness", 3515);
             number(request, "brightness-nits", 7864320);
             backlight(request);
-            applied(120000, 1029);
+            applied(120000, 1510);
         }},
         {"plain_and_fixed_same_value", [] {
             backlight(nested("NitsPhysical", 120));
@@ -318,36 +345,36 @@ static std::vector<Case> cases()
             host_touch = host_now;
             auto request = nested("NitsPhysical", 0);
             backlight(request);
-            check(bl.last_millinits == 400000 && bl.last_v == 3515, "off changed saved state");
+            check(bl.last_millinits == 783965 && bl.last_v == 3515, "off changed saved state");
             check(saves.empty() && dcs_values.back() == 0, "off persisted or did not reach DCS");
         }},
         {"fixed_zero_preserves_saved", [] {
             host_touch = host_now;
             framebuffer(fixed("IOMFBBrightnessLevel", 0));
-            check(bl.last_millinits == 400000 && saves.empty(), "fixed off changed saved state");
+            check(bl.last_millinits == 783965 && saves.empty(), "fixed off changed saved state");
             check(dcs_values.back() == 0, "fixed off did not reach DCS");
         }},
         {"fixed_negative_is_off", [] {
             framebuffer(fixed("IOMFBBrightnessLevel", UINT64_MAX));
-            check(bl.last_millinits == 400000 && dcs_values.back() == 0, "negative nits did not turn off");
+            check(bl.last_millinits == 783965 && dcs_values.back() == 0, "negative nits did not turn off");
         }},
         {"panel_zero_is_off", [] {
             backlight(fixed("brightness", 0));
             check(bl.last_v == 3515 && dcs_values.back() == 0 && saves.empty(), "panel off changed state");
         }},
-        {"panel_range_min", [] { backlight(fixed("brightness", 1)); applied(5000, 8); }},
-        {"panel_range_max", [] { backlight(fixed("brightness", 8000)); applied(400000, 3515); }},
+        {"panel_range_min", [] { backlight(fixed("brightness", 1)); applied(2062, 8); }},
+        {"panel_range_max", [] { backlight(fixed("brightness", 8000)); applied(783965, 3515); }},
         {"recent_touch_persists", [] {
             host_touch = host_now - 3000000000;
             backlight(nested("NitsPhysical", 120));
-            applied(120000, 1029);
-            check(saves.size() == 1 && saves.back() == std::make_pair(1029u, 120000u), "recent touch not persisted");
+            applied(120000, 1510);
+            check(saves.size() == 1 && saves.back() == std::make_pair(1510u, 120000u), "recent touch not persisted");
             check(service.properties["annibale-bl-restored"] == kOSBooleanTrue, "restore state missing");
         }},
         {"expired_touch_does_not_persist", [] {
             host_touch = host_now - 3000000001;
             backlight(nested("NitsPhysical", 120));
-            applied(120000, 1029);
+            applied(120000, 1510);
             check(saves.empty(), "expired touch persisted");
         }},
         {"future_touch_does_not_persist", [] {
@@ -360,21 +387,21 @@ static std::vector<Case> cases()
             auto request = nested("NitsPhysical", 120);
             number(request, "DisplayBrightnessSliderPosition", 32768);
             backlight(request);
-            applied(120000, 1029);
+            applied(120000, 1510);
             check(bl.slider_initialized && bl.last_slider_pos == 32768 && bl.user_until == 0, "first slider changed its contract");
         }},
         {"slider_drag_uses_native_nits", [] {
             host_touch = host_now;
-            auto initial = nested("NitsPhysical", 5);
+            auto initial = fixed("brightness-nits", fixed_nits(2062));
             number(initial, "DisplayBrightnessSliderPosition", 0);
             backlight(initial);
-            applied(5000, 8);
+            applied(2062, 8);
             auto moved = nested("NitsPhysical", 140);
             number(moved, "DisplayBrightnessSliderPosition", 32768);
             backlight(moved);
-            applied(140000, 1206);
+            applied(140000, 1617);
             check(bl.user_until == host_now + 400000000 && saves.size() == 2, "slider window or persistence changed");
-            check(saves.back() == std::make_pair(1206u, 140000u), "slider saved a different brightness");
+            check(saves.back() == std::make_pair(1617u, 140000u), "slider saved a different brightness");
         }},
         {"slider_and_iomfb_do_not_alternate", [] {
             host_touch = host_now;
@@ -382,15 +409,15 @@ static std::vector<Case> cases()
             auto moved = nested("NitsPhysical", 140);
             number(moved, "DisplayBrightnessSliderPosition", 32768);
             backlight(moved);
-            applied(140000, 1206);
+            applied(140000, 1617);
             framebuffer(fixed("IOMFBBrightnessLevel", 9175040));
-            applied(140000, 1206);
+            applied(140000, 1617);
             backlight(moved);
-            applied(140000, 1206);
+            applied(140000, 1617);
             framebuffer(fixed("IOMFBBrightnessLevel", 9175040));
-            applied(140000, 1206);
-            check(dcs_values == std::vector<uint32_t>({1206, 1206, 1206, 1206}), "same nits alternated panel values");
-            check(saves.size() == 4 && saves.back() == std::make_pair(1206u, 140000u), "same nits did not persist");
+            applied(140000, 1617);
+            check(dcs_values == std::vector<uint32_t>({1617, 1617, 1617, 1617}), "same nits alternated panel values");
+            check(saves.size() == 4 && saves.back() == std::make_pair(1617u, 140000u), "same nits did not persist");
         }},
         {"slider_top_fixed_uses_native_nits", [] {
             host_touch = host_now;
@@ -398,9 +425,9 @@ static std::vector<Case> cases()
             auto moved = fixed("brightness-nits", 9175040);
             number(moved, "DisplayBrightnessSliderPosition", 32768);
             backlight(moved);
-            applied(140000, 1206);
+            applied(140000, 1617);
             framebuffer(fixed("IOMFBBrightnessLevel", 9175040));
-            check(dcs_values == std::vector<uint32_t>({1206, 1206}), "fixed nits changed after slider request");
+            check(dcs_values == std::vector<uint32_t>({1617, 1617}), "fixed nits changed after slider request");
         }},
         {"nested_slider_uses_native_nits", [] {
             host_touch = host_now;
@@ -409,7 +436,7 @@ static std::vector<Case> cases()
             auto brightness = OSDynamicCast(OSDictionary, moved->getObject("DisplayBrightness"));
             number(brightness, "DisplayBrightnessSliderPosition", 32768);
             backlight(moved);
-            applied(140000, 1206);
+            applied(140000, 1617);
             check(bl.last_slider_pos == 32768 && bl.user_until == host_now + 400000000, "nested slider did not record interaction");
         }},
         {"slider_only_records_window", [] {
@@ -417,7 +444,7 @@ static std::vector<Case> cases()
             bl.slider_initialized = true;
             backlight(fixed("DisplayBrightnessSliderPosition", 32768));
             check(bl.last_slider_pos == 32768 && bl.user_until == host_now + 400000000, "slider-only request lost interaction");
-            check(bl.last_millinits == 400000 && bl.last_v == 3515, "slider-only request changed brightness");
+            check(bl.last_millinits == 783965 && bl.last_v == 3515, "slider-only request changed brightness");
             check(dcs_values.empty() && saves.empty(), "slider-only request reached panel or persistence");
         }},
         {"slider_window_persists_after_touch_expires", [] {
@@ -428,8 +455,8 @@ static std::vector<Case> cases()
             backlight(moved);
             host_now += 20000000;
             framebuffer(fixed("IOMFBBrightnessLevel", 9175040));
-            applied(140000, 1206);
-            check(saves.size() == 2 && saves.back() == std::make_pair(1206u, 140000u), "slider window did not outlast touch window");
+            applied(140000, 1617);
+            check(saves.size() == 2 && saves.back() == std::make_pair(1617u, 140000u), "slider window did not outlast touch window");
         }},
         {"slider_off_preserves_saved", [] {
             host_touch = host_now;
@@ -437,7 +464,7 @@ static std::vector<Case> cases()
             auto moved = nested("NitsPhysical", 0);
             number(moved, "DisplayBrightnessSliderPosition", 32768);
             backlight(moved);
-            check(bl.last_millinits == 400000 && bl.last_v == 3515, "slider off changed saved state");
+            check(bl.last_millinits == 783965 && bl.last_v == 3515, "slider off changed saved state");
             check(saves.empty() && dcs_values == std::vector<uint32_t>({0}), "slider off persisted or missed DCS");
         }},
         {"slider_panel_value_keeps_panel_contract", [] {
@@ -446,7 +473,7 @@ static std::vector<Case> cases()
             auto moved = fixed("brightness", 3515);
             number(moved, "DisplayBrightnessSliderPosition", 32768);
             backlight(moved);
-            applied(400000, 3515);
+            applied(783965, 3515);
         }},
         {"slider_threshold_is_inclusive", [] {
             host_touch = host_now;
@@ -455,7 +482,7 @@ static std::vector<Case> cases()
             auto moved = nested("NitsPhysical", 140);
             number(moved, "DisplayBrightnessSliderPosition", 1064);
             backlight(moved);
-            applied(140000, 1206);
+            applied(140000, 1617);
             check(bl.last_slider_pos == 1064 && bl.user_until == host_now + 400000000, "64-step slider threshold changed");
         }},
         {"slider_position_clamps_without_applying", [] {
@@ -473,7 +500,7 @@ static std::vector<Case> cases()
             auto moved = nested("NitsPhysical", 113);
             number(moved, "DisplayBrightnessSliderPosition", 1063);
             backlight(moved);
-            applied(113000, 966);
+            applied(113000, 1470);
             check(bl.last_slider_pos == 1000 && bl.user_until == 0, "small slider movement changed threshold");
         }},
         {"idle_slider_uses_nits", [] {
@@ -483,7 +510,7 @@ static std::vector<Case> cases()
             auto moved = nested("NitsPhysical", 113);
             number(moved, "DisplayBrightnessSliderPosition", 65536);
             backlight(moved);
-            applied(113000, 966);
+            applied(113000, 1470);
             check(saves.empty() && bl.last_slider_pos == 65536, "idle slider persisted");
         }},
         {"active_window_persists_framebuffer", [] {
@@ -503,14 +530,14 @@ static std::vector<Case> cases()
             number(request, "DisplayBrightnessSliderPosition", 65536);
             number(request, "IOMFBBrightnessLevel", 7864320);
             framebuffer(request);
-            applied(120000, 1029);
+            applied(120000, 1510);
             check(bl.last_slider_pos == 0, "framebuffer read slider position");
         }},
         {"no_dcs_keeps_dim_mapping", [] {
             use_dcs = false;
             backlight(nested("NitsPhysical", 120));
-            applied(120000, 1029);
-            check(ace6_backlight_level == 307 && dim_values.back() == 307, "dim conversion changed");
+            applied(120000, 1510);
+            check(ace6_backlight_level == 156 && dim_values.back() == 156, "dim conversion changed");
         }},
         {"dcs_keeps_full_mixer", [] {
             ace6_backlight_level = 512;
@@ -534,11 +561,11 @@ static std::vector<Case> cases()
             backlight(nested("NitsPhysical", 140));
             check(bl.def_pending && dcs_values.empty(), "integer request was not deferred");
             backlight(fixed("brightness-nits", fixed_nits(140000)));
-            applied(140000, 1206);
+            applied(140000, 1617);
             check(!bl.def_pending && bl.service_active, "service failed to supersede pending request");
             framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(200000)));
             bl_def_fire(nullptr, nullptr);
-            check(dcs_values == std::vector<uint32_t>{1206}, "framebuffer overwrote service brightness");
+            check(dcs_values == std::vector<uint32_t>{1617}, "framebuffer overwrote service brightness");
         }},
         {"deferred_integer_commits_once", [] {
             gBLArb = gBLDedup = 1;
@@ -546,7 +573,7 @@ static std::vector<Case> cases()
             check(bl.def_pending && dcs_values.empty(), "integer request was not deferred");
             host_now += kBLDedupUS * NSEC_PER_USEC;
             bl_def_fire(nullptr, nullptr);
-            applied(140000, 1206);
+            applied(140000, 1617);
             check(bl.service_active && !bl.def_pending, "deferred callback did not commit");
             bl_def_fire(nullptr, nullptr);
             check(dcs_values.size() == 1, "deferred request applied twice");
@@ -557,25 +584,39 @@ static std::vector<Case> cases()
             nvram["backlight-nits"] = "0x008c0000"; // 140 nits
             uint32_t value = 0, millinits = 0;
             check(ace6_backlight_load(&value, &millinits), "saved brightness not loaded");
-            check(value == 1206 && millinits == 140000, "panel value not derived from the saved nits");
+            check(value == 1617 && millinits == 140000, "panel value not derived from the saved nits");
         }},
         {"nvram_load_preserves_raw_ace6_value", [] {
             nvram["backlight-level"] = "1638";
             nvram["backlight-nits"] = "0x00bc96c9"; // 188.589 nits, rounded down from raw DBV 1638
             uint32_t value = 0, millinits = 0;
             check(ace6_backlight_load(&value, &millinits), "saved raw brightness not loaded");
-            check(value == 1638 && millinits == 188589, "raw DBV changed across reload");
+            check(value == 1638 && millinits == 144143, "raw DBV changed across reload");
+        }},
+        {"nvram_load_preserves_panel_dbv_of_previous_nits_request", [] {
+            nvram["backlight-level"] = "1206";
+            nvram["backlight-nits"] = "0x008c0000"; // 140 nits produced DBV 1206 before calibration
+            uint32_t value = 0, millinits = 0;
+            check(ace6_backlight_load(&value, &millinits), "previous nits request not loaded");
+            check(value == 1206 && millinits == 74794, "legacy nits request changed physical DBV");
+        }},
+        {"nvram_load_preserves_calibrated_nits_request", [] {
+            nvram["backlight-level"] = "1617";
+            nvram["backlight-nits"] = "0x008c0000";
+            uint32_t value = 0, millinits = 0;
+            check(ace6_backlight_load(&value, &millinits), "calibrated nits request not loaded");
+            check(value == 1617 && millinits == 140000, "calibrated nits changed across reload");
         }},
         {"nvram_load_converts_previous_minimum", [] {
             nvram["backlight-level"] = "1";
             nvram["backlight-nits"] = "0x00050000";
             uint32_t value = 0, millinits = 0;
             check(ace6_backlight_load(&value, &millinits), "old minimum brightness not loaded");
-            check(value == 8 && millinits == 5000, "old minimum mapped to a dark panel value");
+            check(value == 292 && millinits == 5000, "legacy nits could not be restored");
         }},
         {"nvram_load_rejects_out_of_range_nits", [] {
             nvram["backlight-level"] = "3515";
-            nvram["backlight-nits"] = "0x01f40000"; // 500 nits
+            nvram["backlight-nits"] = "0x03200000"; // 800 nits
             check(!ace6_backlight_load(nullptr, nullptr), "out-of-range nits loaded");
         }},
         {"nvram_load_requires_both_keys", [] {
@@ -583,7 +624,7 @@ static std::vector<Case> cases()
             check(!ace6_backlight_load(nullptr, nullptr), "brightness loaded without backlight-level");
         }},
         {"default_start_is_panel_default", [] {
-            check(kBLValueDefault == 0x666 && kBLMilliNitsDefault == 188589, "default start brightness changed");
+            check(kBLValueDefault == 0x666 && kBLMilliNitsDefault == 144143, "default start brightness changed");
         }},
         {"bad_object_rejected", [] {
             auto object = make<OSNumber>(120);
