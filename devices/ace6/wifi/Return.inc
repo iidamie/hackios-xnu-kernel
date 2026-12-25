@@ -13,7 +13,7 @@ ace6_wifi_stop(void)
     if (__atomic_load_n(&ace6_wifi_state, __ATOMIC_ACQUIRE) != 2) return;
     if (mhi_pcie_radio()) {
         loader_log_line("ace6-wifi: stopping station and ath12k\n");
-        annibale_lx_stop();
+        ace6_lx_compat_stop();
         loader_log_line("ace6-wifi: station and ath12k stopped\n");
     }
     if (ace6_mhi_stop() && ace6_wifi_quiesce()) {

@@ -30,7 +30,7 @@ static bool locked, full;
 static bool gTouchLat = true;
 static unsigned reports;
 static uint64_t micros(uint64_t ticks) { return ticks / 1000; }
-static void annibale_tl(const char *, ...) { assert(!locked); reports++; }
+static void ace6_tl(const char *, ...) { assert(!locked); reports++; }
 static void IOLog(const char *, ...) {}
 static uint64_t mach_absolute_time() { return clockTicks; }
 static unsigned refreshHz() { return hz; }

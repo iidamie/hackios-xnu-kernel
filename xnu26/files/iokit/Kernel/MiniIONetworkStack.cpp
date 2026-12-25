@@ -4,7 +4,7 @@
  *
  * The real one gives the BSD names (en0, en1, ...) to the IONetworkInterface objects of the
  * drivers, when the interface namer asks. Here interfaces are made with the BSD interface KPI
- * (bsd/dev/annibale_net.c) and are born with their names, so there is never anything to name.
+ * (bsd/dev/ace6_net.c) and are born with their names, so there is never anything to name.
  * But the namer wants this object all the same: until it has opened it, it does not say in
  * configd's store that the registry has gone quiet (the key Plugin:InterfaceNamer, "*QUIET*"),
  * and gives up only after five minutes ("*TIMEOUT*"). SystemConfiguration's
@@ -117,7 +117,7 @@ MiniIONetworkStackStart(void)
  * AHSFirmwareReadyNotifier: AudioToolbox's HapticServerManager (in audiomxd) waits for an IOService
  * of class AHSFirmwareReadyNotifier on non-VM hardware (when kern.hv_vmm_present == 0) before
  * calling DeferFuncUntilFWReadyAndActuatorVADRouted's completion and resuming the NSXPCListener for
- * com.apple.audio.hapticd. Published once /dev/annibale-haptic is ready (bsd/dev/annibale/annibale_haptic.c).
+ * com.apple.audio.hapticd. Published once /dev/annibale-haptic is ready (bsd/dev/ace6/annibale_haptic.c).
  */
 class AHSFirmwareReadyNotifier : public IOService
 {

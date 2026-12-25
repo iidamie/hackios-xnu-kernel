@@ -40,7 +40,7 @@ using thread_call_t = void *;
 #define FB_DPU_SCALE_HOST_TEST 1
 #define IOLog(...) (void)0
 static uint32_t gDpuScale, gDpuRgb10;
-static void annibale_tl(const char *, ...) {}
+static void ace6_tl(const char *, ...) {}
 static uint64_t now = 1, occupied, published;
 static uint64_t micros(uint64_t absolute) { return absolute; }
 static unsigned sleepDelay;

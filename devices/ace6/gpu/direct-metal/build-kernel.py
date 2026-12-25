@@ -51,13 +51,13 @@ def compile_unit(unit, args, config, database):
         ]
         if path.suffix == ".c":
             flags.extend(("-include", "vm/vm_kern_xnu.h"))
-        flags.extend(("-Dannibale_tl=hakios_tl", "-Dannibale_battery_temperature=hakios_battery_temperature"))
-        if path.name in {"annibale_adsp.c", "annibale_adsp_dma.c"}:
+        flags.extend(("-Dace6_tl=hakios_tl", "-Dace6_battery_temperature=hakios_battery_temperature"))
+        if path.name in {"ace6_adsp.c", "ace6_adsp_dma.c"}:
             flags.append(f"-I{BOARD / 'power'}")
         if path.name == "mhi_pcie_power.c":
             flags.append(f"-I{BOARD / 'power'}")
         if path.name == "adreno8_hfi.c":
-            flags.append("-Dannibale_cpufreq_touched=ace6_gpu_touch_last")
+            flags.append("-Dace6_cpufreq_touched=ace6_gpu_touch_last")
         if unit in config["wifi_units"] and unit not in config["xnu_recipes"]:
             flags.extend(("-include", str(BOARD / "wifi/K90Namespace.h")))
     if unit in {"bsd/dev/board/drivers.c", "loader_return.c"}:

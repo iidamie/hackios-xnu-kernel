@@ -16,7 +16,7 @@
 #define kfree_data(ptr, bytes) do { (void)(bytes); free(ptr); } while (0)
 
 static size_t
-strlcpy(char *out, const char *in, size_t capacity)
+fixture_strlcpy(char *out, const char *in, size_t capacity)
 {
 	size_t len = strlen(in);
 	if (capacity) {
@@ -26,6 +26,8 @@ strlcpy(char *out, const char *in, size_t capacity)
 	}
 	return len;
 }
+
+#define strlcpy fixture_strlcpy
 
 static char *
 strnstr(const char *haystack, const char *needle, size_t size)
@@ -41,10 +43,10 @@ static void frpc_cache(uint64_t va, uint32_t bytes, bool publish)
 	(void)publish;
 }
 
-#include "../../xnu26/files/bsd/dev/annibale/adsp/fastrpc/ace6_fastrpc_rpc.inc"
+#include "../../xnu26/files/bsd/dev/ace6/adsp/fastrpc/ace6_fastrpc_rpc.inc"
 #define ACE6_SSC_RFS_HOST_TEST
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
-#include "../../xnu26/files/bsd/dev/annibale/adsp/rfs/ace6_ssc_rfs.inc"
+#include "../../xnu26/files/bsd/dev/ace6/adsp/rfs/ace6_ssc_rfs.inc"
 
 static void
 test_invoke(void)

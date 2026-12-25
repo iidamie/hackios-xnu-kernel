@@ -14,6 +14,7 @@ def fixture():
     parts = {node.targets[0].id: ast.literal_eval(node.value) for node in ast.parse(script).body
              if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)}
     head = parts['head'].replace('cpus[2]', 'cpus[8]').replace('idle_ns[2]', 'idle_ns[8]')
+    head = head.replace('annibale_', 'ace6_')
     head = head.replace('i < 2; i++)\n        idle_ns', 'i < 8; i++)\n        idle_ns')
     # An already signalled wait resumes before even a short work interval expires.
     head = head.replace('static void thread_wakeup', 'static unsigned at_wait;\nstatic void thread_wakeup')
@@ -32,8 +33,8 @@ def fixture():
     }
     if (!strcmp(name, "cpufreq")''')
     head = head.replace('*idle = idle_ns[cpu]; return true;', '*idle = idle_ns[cpu]; return cpu != offline;')
-    head = head.replace('static void annibale_tl(const char *format, ...) { (void)format; }',
-                        '#define annibale_tl printf_stub')
+    head = head.replace('static void ace6_tl(const char *format, ...) { (void)format; }',
+                        '#define ace6_tl printf_stub')
     head = head.replace('typedef void *thread_t', 'typedef struct thread *thread_t')
     # Simulate stale or busy replies after an acknowledged SET on domain 1.
     head = head.replace('static void firmware(void)', '''static unsigned stale_reads, pending_reads, old_key;
@@ -69,7 +70,7 @@ static int cpu_immediate_xcall(int cpu, void (*fn)(void *), void *arg) {
     return KERN_SUCCESS;
 }
 kern_return_t thread_terminate(thread_t t) { return 0; }
-void annibale_cpufreq_init(void);
+void ace6_cpufreq_init(void);
 #define PROCESSOR_NULL NULL
 #define MAX_CPUS 8
 #define PROCESSOR_IDLE 4
@@ -182,15 +183,15 @@ static void check_wake_before_wait(void) {
     /* Fake wakeups are counted, even when the thread has no wait yet.
      * The governor must signal once more after registering its wait. */
     gpu_wakes = 0;
-    annibale_cpufreq_touch();
+    ace6_cpufreq_touch();
     unsigned before = wakeups;
-    annibale_cpufreq_touch();
+    ace6_cpufreq_touch();
     assert(wakeups == before && gpu_wakes == 1);
     run(1);
     assert(wakeups == before + 1 && level_key[1] == 6);
     run(12);
     assert(wakeups == before + 1 && !level_key[1]);
-    annibale_perfctl_work_interval(8, WORK_INTERVAL_TYPE_COREAUDIO, 1, 10, 11);
+    ace6_perfctl_work_interval(8, WORK_INTERVAL_TYPE_COREAUDIO, 1, 10, 11);
     before = wakeups;
     run(1);
     assert(wakeups == before + 1 && now_ns < wi_overrun_until);
@@ -205,18 +206,18 @@ static void check_frame_escalation(void) {
     busy_now = 0;
     run(12);
     const unsigned render = WORK_INTERVAL_TYPE_CA_RENDER_SERVER;
-    annibale_perfctl_work_interval(6, render, now_ns, 0, now_ns + 8333333);
+    ace6_perfctl_work_interval(6, render, now_ns, 0, now_ns + 8333333);
     now_ns += 8333333;
     uint64_t start = now_ns;
-    annibale_perfctl_work_interval(6, render, start, 0, start + 8333333);
+    ace6_perfctl_work_interval(6, render, start, 0, start + 8333333);
     run(1);
     assert(level_key[1] == 6);
     /* A 120 Hz frame can consume 75% of its budget before the 8 ms
      * wake debounce expires. The 50 ms poll would miss a 32 ms boost. */
     now_ns = start + 6300000;
     unsigned before = wakeups;
-    annibale_perfctl_work_interval(8, render, start, now_ns, start + 8333333);
-    annibale_perfctl_work_interval(8, render, start, now_ns, start + 8333333);
+    ace6_perfctl_work_interval(8, render, start, now_ns, start + 8333333);
+    ace6_perfctl_work_interval(8, render, start, now_ns, start + 8333333);
     assert(wakeups == before + 1);
     run(1);
     assert(level_key[0] == 9 && level_key[1] == 9 && now_ns < wi_overrun_until);
@@ -224,7 +225,7 @@ static void check_frame_escalation(void) {
     assert(!level_key[1]);
     /* A late update alone does not establish a new run. */
     before = wakeups;
-    annibale_perfctl_work_interval(7, render, now_ns, 0, now_ns + 8333333);
+    ace6_perfctl_work_interval(7, render, now_ns, 0, now_ns + 8333333);
     assert(wakeups == before && wi_boost_until < now_ns);
     /* A delayed callback from another CPU cannot rewind the run. */
     assert(!perfctl_wi_frame(0, 6, now_ns));
@@ -278,7 +279,7 @@ int main(void) {
     run(2);
     assert(sets == previous_sets);
     assert(ace6_cpu_pll_suspend(1, 7));
-    annibale_cpufreq_touch();
+    ace6_cpufreq_touch();
     run(1);
     assert(kicks == 1 && level_key[1] == 0);
     ace6_cpu_pll_resumed(1);
@@ -288,14 +289,14 @@ int main(void) {
     run(12);
     assert(level_key[1] == 0);
     /* K90 test-annibale-perf3: a second frame starts a run, then a 75% budget overrun. */
-    annibale_perfctl_work_interval(6, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, now_ns, 0, now_ns + 500000000);
+    ace6_perfctl_work_interval(6, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, now_ns, 0, now_ns + 500000000);
     assert(!wi_boost_until);
     now_ns += 16000000;
     uint64_t second_frame = now_ns;
-    annibale_perfctl_work_interval(6, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, now_ns, 0, now_ns + 500000000);
+    ace6_perfctl_work_interval(6, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, now_ns, 0, now_ns + 500000000);
     assert(wi_boost_until == second_frame + 25000000);
     now_ns += 10000000;
-    annibale_perfctl_work_interval(8, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000, 109000000, 112000000);
+    ace6_perfctl_work_interval(8, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 100000000, 109000000, 112000000);
     assert(wi_overrun_until > now_ns);
     assert(perf_want(1, 100, now_ns, true, 500, 6) == 9);
     struct perfcontrol_thread_data ui = {PERFCONTROL_CLASS_USER_INITIATED};
@@ -344,7 +345,7 @@ int main(void) {
     direct_cpu_init();
     run(1);
     assert(ace6_cluster_preference == 0x3f);
-    annibale_cpufreq_touch();
+    ace6_cpufreq_touch();
     run(1);
     assert(ace6_cluster_preference == 0xc0);
     run(12);
@@ -460,7 +461,7 @@ int main(void) {
 
 def main():
     head, tail = fixture()
-    cpu = SRC/'bsd/dev/annibale/annibale_cpufreq.c'
+    cpu = SRC/'bsd/dev/ace6/ace6_cpufreq.c'
     source = cpu.read_text()
     # Substitute the ARM instruction-chain calibration on the host.
     block = source[source.index('#define SCMI_SHMEM_PHYS'):]

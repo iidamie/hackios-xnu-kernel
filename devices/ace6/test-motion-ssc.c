@@ -1,6 +1,6 @@
 #include <assert.h>
 #include <stdio.h>
-#include "../../xnu26/files/bsd/dev/annibale/motion/Ace6SscProtobuf.h"
+#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6SscProtobuf.h"
 
 static const struct ssc_suid sample_id = { 0x1234, 0x5678 };
 

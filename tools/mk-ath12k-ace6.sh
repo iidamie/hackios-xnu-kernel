@@ -138,7 +138,7 @@ K=$ROOT/xnu26/files/bsd/sys
 DFLAGS="-Isrc/ath12k -Isrc -include $W/include/lx_prelude.h -include $W/ath12k/lx_ath12k.h -DCONFIG_ATH12K_DEBUG
 	-DLX_POOL_MB=80u -DLX_RINGS_MB=48u -DLX_ALIGN_NATURAL
 	-DKBUILD_MODNAME=\"ath12k\"
-	-DLX_ANNIBALE_LX_H=\"$K/annibale_lx.h\" -DLX_ANNIBALE_QMI_H=\"$K/annibale_qmi.h\""
+	-DLX_ACE6_LX_H=\"$K/ace6_lx.h\" -DLX_ACE6_QMI_H=\"$K/ace6_qmi.h\""
 # Timestamp-based incremental skip: if out/ath12k.o exists and is newer than all inputs, return early
 if [ -f out/ath12k.o ] && [ -d "$W" ] && [ -d src/ath12k ]; then
 	if [ -z "$(find "$ROOT/tools/mk-ath12k-ace6.sh" "$W" src/ath12k "$AWDL" "$K" -newer out/ath12k.o 2>/dev/null | head -1)" ]; then
@@ -200,7 +200,7 @@ missing=
 for s in $(cat out/undefined.txt); do
 	case " $(echo $KERNEL) " in *" $s "*) continue ;; esac
 	case $s in
-	ace6_lx_os_*|ace6_qmi_*|lx_os_*|qmi_*|annibale_qmi_*|section\$*) continue ;;
+	ace6_lx_os_*|ace6_qmi_*|lx_os_*|qmi_*|section\$*) continue ;;
 	ath12k_*|__ath12k_*) ;;
 	*) echo "mk-ath12k.sh: nothing defines $s" >&2; missing=1; continue ;;
 	esac

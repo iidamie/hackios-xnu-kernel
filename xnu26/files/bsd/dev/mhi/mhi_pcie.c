@@ -63,7 +63,7 @@
  *           goes back to the card's config space for it and stays there.
  *   step 8  once step 7 reached mission mode: QRTR's MHI channels, the router on them (mhi_pcie_fw.c).
  *   step 9  the exchange with the firmware's WLFW service up to FW_READY (mhi_pcie_wlfw.c).
- *   step 10 in place of steps 7 to 9: the Wi-Fi driver (ath12k, tools/mk-ath12k.sh, through annibale_lx.c), which
+ *   step 10 in place of steps 7 to 9: the Wi-Fi driver (ath12k, tools/mk-ath12k.sh, through ace6_lx.c), which
  *           has steps 7 and 8 run when it powers the card up, and talks to the WLFW service itself.
  *
  * Without pcie_power=1 nothing persists -- everything written is restored -- so there is no quiesce on the
@@ -80,14 +80,14 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
-#include <sys/annibale_input.h>
-#include <sys/annibale_qrtr.h>
+#include <sys/ace6_input.h>
+#include <sys/ace6_qrtr.h>
 #include <sys/systm.h>
 
 #include "mhi_pcie_private.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern const uint8_t *ace6_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
 extern void loader_log_line(const char *line);
@@ -236,7 +236,7 @@ static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
 #define MHI_STATUS                0x48              /* [15:8] what the device is, bit 2 SYS_ERR */
 
 /* SM8750 apps SMMU, device-tree reg 0x15000000+0x100000. */
-#include "../annibale/annibale_apps_smmu_private.h"
+#include "../ace6/ace6_apps_smmu_private.h"
 
 #define APPS_SMMU_PHYS             0x15000000UL
 #define APPS_SMMU_SIZE             0x00100000UL
@@ -827,7 +827,7 @@ read_apps_smmu_header(void)
 	}
 	printf("pcie: step 6: apps SMMU SCR0 %#010x (client port %s) IDR0 %#010x IDR1 %#010x\n", scr0,
 	    (scr0 & SMMU_SCR0_CLIENTPD) ? "disabled, all SIDs pass through" : "enabled", idr0, idr1);
-	annibale_apps_smmu_set_ready();
+	ace6_apps_smmu_set_ready();
 	mhi_pcie_pause("step 6: read apps SMMU GBPA and global fault status");
 	gbpa = rd(smmu + SMMU_GBPA);
 	gfsr = rd(smmu + SMMU_GFSR);
@@ -999,7 +999,7 @@ mhi_pcie_pause(const char *what)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-/* ---- step 10: the card, for the driver (annibale_lx.c) ------------------------------------------------- */
+/* ---- step 10: the card, for the driver (ace6_lx.c) ------------------------------------------------- */
 
 static struct mhi_pcie_card radio_card;         /* set when the driver is started on it */
 
@@ -1056,7 +1056,7 @@ mhi_pcie_radio_file(const char *name, uint64_t *size)
 		file = firmware == 3 ? "lfw-m3.bin" : "phy_ucode20.elf";
 	}
 	printf("pcie: the driver asks for %s: %s\n", last, file == NULL ? "not there" : file);
-	return file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);
+	return file == NULL ? NULL : ace6_image_file("fw", file, size, &disk);
 }
 
 static void
@@ -1128,9 +1128,9 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		if (steps >= 10) {
 			/* (the driver asks for the WLFW service before it powers the card up and the router has a link) */
 			radio_card = card;
-			annibale_qmi_set_transport(&annibale_qrtr);
-			int error = annibale_lx_start();
-			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", error);
+			ace6_qmi_set_transport(&ace6_qrtr);
+			int error = ace6_lx_compat_start();
+			printf("pcie: step 10: the driver starts (ace6_lx.c): %d\n", error);
 		} else if (mhi_pcie_firmware(&card) && steps >= 8 && mhi_pcie_ipcr() && steps >= 9) {
 			mhi_pcie_wlfw();
 		}
@@ -1144,7 +1144,7 @@ out:
 	thread_terminate(current_thread());
 }
 
-extern void annibale_lx_net_early(void);
+extern void ace6_lx_net_early(void);
 
 void
 mhi_pcie_init(void)
@@ -1164,7 +1164,7 @@ mhi_pcie_init(void)
 	if (!__atomic_compare_exchange_n(&ace6_wifi_state, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
 	steps = 10;
 	power = 1;
-	annibale_lx_net_early();
+	ace6_lx_net_early();
 	if (kernel_thread_start(pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
@@ -1186,7 +1186,7 @@ ace6_wifi_stop(void)
     if (__atomic_load_n(&ace6_wifi_state, __ATOMIC_ACQUIRE) != 2) return;
     if (mhi_pcie_radio()) {
         loader_log_line("ace6-wifi: stopping station and ath12k\n");
-        annibale_lx_stop();
+        ace6_lx_compat_stop();
         loader_log_line("ace6-wifi: station and ath12k stopped\n");
     }
     if (ace6_mhi_stop() && ace6_wifi_quiesce()) {

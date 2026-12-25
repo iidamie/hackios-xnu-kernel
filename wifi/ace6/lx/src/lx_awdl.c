@@ -275,7 +275,7 @@ lx_awdl_listen(unsigned frequency)
 			goto out;
 		}
 		nw_awdl_proto_set_enabled(proto, true, NW_AWDL_OPER_MODE_AUTO, now);
-		nw_awdl_proto_set_country(proto, ANNIBALE_STA_COUNTRY);
+		nw_awdl_proto_set_country(proto, ACE6_STA_COUNTRY);
 		/* The pinned encoder's Version TLV identifies a macOS sender. */
 		proto->omit_mask = NW_AWDL_OMIT_VERSION;
 		radio->awdl_proto = proto;

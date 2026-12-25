@@ -300,7 +300,7 @@ static const uint8_t *
 adreno8_image_file(const char *directory, const char *name, uint64_t *size)
 {
 	int disk = -1;
-	const uint8_t *data = annibale_image_file(directory, name, size, &disk);  /* (annibale_image.c) */
+	const uint8_t *data = ace6_image_file(directory, name, size, &disk);  /* (ace6_image.c) */
 
 	if (data != NULL) {
 		if (!adreno8_image_asked_quietly) {

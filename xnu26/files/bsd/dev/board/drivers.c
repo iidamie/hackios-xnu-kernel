@@ -32,7 +32,7 @@ extern void ace6_torch_init(void);
 extern void hakios_bt_uart_init(void);
 extern void hakios_bt_wcn6750_init(void);
 extern void hakios_scmi_perf_init(void);
-extern void annibale_iris_init(void);
+extern void ace6_iris_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
@@ -175,7 +175,7 @@ hakios_drivers_init(void)
 	/* sound, and the parts that are looked at or switched by hand */
 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
 	if (hakios_board_has(HAKIOS_HAS_GPU_A830)) {
-		annibale_iris_init();  /* SM8750 Iris VPU: hardware starts only when a codec session opens */
+		ace6_iris_init();  /* SM8750 Iris VPU: hardware starts only when a codec session opens */
 	}
 	static const struct ace6_adsp_client *const ace6_adsp_clients[] = {
 		&ace6_adsp_motion_client, &ace6_adsp_audio_client,

@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 static int
-annibale_register_vcphevc_encoder(const char **missing_reason)
+ace6_register_vcphevc_encoder(const char **missing_reason)
 {
 	void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);

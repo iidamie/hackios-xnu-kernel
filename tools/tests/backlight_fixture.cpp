@@ -80,7 +80,7 @@ public:
 struct IOLock {};
 using thread_call_t = void *;
 using thread_call_param_t = void *;
-static uint32_t gBLArb, gBLDedup, annibale_bl_trace;
+static uint32_t gBLArb, gBLDedup, ace6_bl_trace;
 static constexpr uint64_t NSEC_PER_USEC = 1000;
 static void thread_call_cancel(thread_call_t) {}
 static int lock_depth;
@@ -90,7 +90,7 @@ static uint64_t host_now, host_touch;
 static constexpr uint64_t NSEC_PER_MSEC = 1000000;
 static uint64_t mach_absolute_time() { return host_now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
-static uint64_t annibale_cpufreq_touched() { return host_touch; }
+static uint64_t ace6_cpufreq_touched() { return host_touch; }
 static std::vector<uint64_t> delays;
 static void thread_call_enter_delayed(thread_call_t, uint64_t deadline) { delays.push_back(deadline); }
 static std::vector<std::string> logs;
@@ -115,11 +115,11 @@ static bool MiniIOMobileFramebufferDCS(uint32_t value)
 static void MiniIOMobileFramebufferDim(uint32_t value) { dim_values.push_back(value); }
 static uint32_t MiniIOMobileFramebufferDCSWanted() { return dcs_values.empty() ? 0 : dcs_values.back(); }
 static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks; }
-#define annibale_tl IOLog
+#define ace6_tl IOLog
 static int MiniIOMobileFramebufferDimShown() { return -1; }
 static std::vector<std::pair<uint32_t, uint32_t>> saves;
-static void annibale_backlight_save(uint32_t value, uint32_t millinits) { saves.emplace_back(value, millinits); }
-static uint32_t annibale_backlight_level;
+static void ace6_backlight_save(uint32_t value, uint32_t millinits) { saves.emplace_back(value, millinits); }
+static uint32_t ace6_backlight_level;
 static std::map<std::string, std::string> nvram;
 static bool PEReadNVRAMProperty(const char *name, void *value, unsigned int *len)
 {
@@ -189,7 +189,7 @@ static void reset()
     host_now = 10000000000;
     host_touch = 0;
     lock_depth = 0;
-    annibale_backlight_level = kBLLevelFull;
+    ace6_backlight_level = kBLLevelFull;
     use_dcs = true;
     delays.clear();
     logs.clear();
@@ -510,12 +510,12 @@ static std::vector<Case> cases()
             use_dcs = false;
             backlight(nested("NitsPhysical", 120));
             applied(120000, 1029);
-            check(annibale_backlight_level == 307 && dim_values.back() == 307, "dim conversion changed");
+            check(ace6_backlight_level == 307 && dim_values.back() == 307, "dim conversion changed");
         }},
         {"dcs_keeps_full_mixer", [] {
-            annibale_backlight_level = 512;
+            ace6_backlight_level = 512;
             backlight(nested("NitsPhysical", 120));
-            check(annibale_backlight_level == 1024 && dim_values.back() == 1024, "DCS did not keep mixer full");
+            check(ace6_backlight_level == 1024 && dim_values.back() == 1024, "DCS did not keep mixer full");
             backlight(nested("NitsPhysical", 120));
             check(dim_values.size() == 1, "unchanged mixer was rewritten");
         }},
@@ -556,31 +556,31 @@ static std::vector<Case> cases()
             nvram["backlight-level"] = "2310";      // 140 nits under the K90's 5 to 0x1a5e
             nvram["backlight-nits"] = "0x008c0000"; // 140 nits
             uint32_t value = 0, millinits = 0;
-            check(annibale_backlight_load(&value, &millinits), "saved brightness not loaded");
+            check(ace6_backlight_load(&value, &millinits), "saved brightness not loaded");
             check(value == 1206 && millinits == 140000, "panel value not derived from the saved nits");
         }},
         {"nvram_load_preserves_raw_ace6_value", [] {
             nvram["backlight-level"] = "1638";
             nvram["backlight-nits"] = "0x00bc96c9"; // 188.589 nits, rounded down from raw DBV 1638
             uint32_t value = 0, millinits = 0;
-            check(annibale_backlight_load(&value, &millinits), "saved raw brightness not loaded");
+            check(ace6_backlight_load(&value, &millinits), "saved raw brightness not loaded");
             check(value == 1638 && millinits == 188589, "raw DBV changed across reload");
         }},
         {"nvram_load_converts_previous_minimum", [] {
             nvram["backlight-level"] = "1";
             nvram["backlight-nits"] = "0x00050000";
             uint32_t value = 0, millinits = 0;
-            check(annibale_backlight_load(&value, &millinits), "old minimum brightness not loaded");
+            check(ace6_backlight_load(&value, &millinits), "old minimum brightness not loaded");
             check(value == 8 && millinits == 5000, "old minimum mapped to a dark panel value");
         }},
         {"nvram_load_rejects_out_of_range_nits", [] {
             nvram["backlight-level"] = "3515";
             nvram["backlight-nits"] = "0x01f40000"; // 500 nits
-            check(!annibale_backlight_load(nullptr, nullptr), "out-of-range nits loaded");
+            check(!ace6_backlight_load(nullptr, nullptr), "out-of-range nits loaded");
         }},
         {"nvram_load_requires_both_keys", [] {
             nvram["backlight-nits"] = "0x008c0000";
-            check(!annibale_backlight_load(nullptr, nullptr), "brightness loaded without backlight-level");
+            check(!ace6_backlight_load(nullptr, nullptr), "brightness loaded without backlight-level");
         }},
         {"default_start_is_panel_default", [] {
             check(kBLValueDefault == 0x666 && kBLMilliNitsDefault == 188589, "default start brightness changed");

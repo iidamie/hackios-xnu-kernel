@@ -34,7 +34,7 @@ panel_power_command(uint8_t type, uint8_t command, bool lp, unsigned settleMs)
 	if (failure == NULL) {
 		failure = dcs_problem(&before, &after);
 	}
-	annibale_tl("fb panel: cmd=%02x type=%02x lp=%u result=%s\n", command, type, lp,
+	ace6_tl("fb panel: cmd=%02x type=%02x lp=%u result=%s\n", command, type, lp,
 	    failure == NULL ? "sent" : failure);
 	if (failure != NULL) {
 		dcs_fail(failure);
@@ -55,7 +55,7 @@ panel_power_sleep_locked(void)
 	/* DCS 0x0a bit 4 is Sleep Out and bit 2 is Display On. */
 	int32_t mode = dcs_read(0x0a, 1, true);
 	bool confirmed = mode >= 0 && (mode & 0x14) == 0;
-	annibale_tl("fb panel: sleep power_mode=%d confirmed=%u\n", mode, confirmed);
+	ace6_tl("fb panel: sleep power_mode=%d confirmed=%u\n", mode, confirmed);
 	return confirmed;
 }
 
@@ -70,7 +70,7 @@ panel_power_wake_locked(void)
 	}
 	int32_t mode = dcs_read(0x0a, 1, true);
 	panelPower.displayOn = mode == DCS_PANEL_ON;
-	annibale_tl("fb panel: wake power_mode=%d confirmed=%u\n", mode, panelPower.displayOn);
+	ace6_tl("fb panel: wake power_mode=%d confirmed=%u\n", mode, panelPower.displayOn);
 	if (panelPower.displayOn) {
 		dcs.canRead = true;
 	}

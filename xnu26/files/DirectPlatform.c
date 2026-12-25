@@ -6,7 +6,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/param.h>
 #include <sys/sysctl.h>
-#include <sys/annibale_input.h>
+#include <sys/ace6_input.h>
 #include <dev/adreno8/adreno8_private.h>
 #include "board.h"
 #include "log.h"
@@ -18,7 +18,7 @@ extern void adreno8_return_quiesce(void);
 extern bool adreno8_reset_required, adreno8_init_done;
 extern bool adreno8_memory_retained(void);
 extern kern_return_t thread_terminate(thread_t);
-extern bool annibale_gpu_accepting(void);
+extern bool ace6_gpu_accepting(void);
 extern void hakios_memory_line(char *, size_t);
 extern void loader_screen_shown(uint64_t);
 extern void loader_screen_shown_frame(uint64_t, uint32_t, uint32_t, uint32_t);
@@ -36,11 +36,11 @@ extern void ace6_s3910_display_power(bool on);
 #endif
 bool direct_gpu_quiesce(void);
 bool hakios_ace6_gpu_probe_prepare_return(void);
-void annibale_touch_display_power(bool on);
+void ace6_touch_display_power(bool on);
 void loader_set_scanout_pa(uint64_t pa);
 void loader_set_scanout_mode(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride, uint32_t format);
 
-uint32_t annibale_frames_shown;
+uint32_t ace6_frames_shown;
 /* The five-second records exceed hakios_tl's 192-byte line. Use common's
  * larger board logger, with no console writes while the GPU lock is held. */
 void direct_stats(const char *format, ...) __printflike(1, 2);
@@ -54,23 +54,23 @@ void direct_stats(const char *format, ...)
 
 SYSCTL_NODE(_kern, OID_AUTO, annibale, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Direct Metal");
 SYSCTL_UINT(_kern_annibale, OID_AUTO, frames, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &annibale_frames_shown, 0, "Displayed swaps, including software");
+    &ace6_frames_shown, 0, "Displayed swaps, including software");
 
-bool annibale_platform_is_annibale(void)
+bool ace6_platform_is_annibale(void)
 {
     return hakios_board_has(HAKIOS_HAS_GPU_A830) && hakios_board_has(HAKIOS_HAS_TOUCH_S3910);
 }
 
 /* Keep the S3910 running for wake. Ignore old touch timestamps across a power transition. */
 static uint64_t display_on_since;
-void annibale_touch_display_power(bool on)
+void ace6_touch_display_power(bool on)
 {
     os_atomic_store(&display_on_since, on ? mach_absolute_time() : UINT64_MAX, release);
 #ifdef ACE6_FULL_PERFORMANCE
     ace6_s3910_display_power(on);
 #endif
 }
-uint64_t annibale_touch_last(void)
+uint64_t ace6_touch_last(void)
 {
     uint64_t t = os_atomic_load(&hakios_touch_last, relaxed);
     return t >= os_atomic_load(&display_on_since, acquire) ? t : 0;
@@ -78,20 +78,20 @@ uint64_t annibale_touch_last(void)
 
 /* K90 boosts from the shared input queue. Apply the PLQ110 panel power filter
  * to this timestamp as well as to the physical-only watchdog timestamp. */
-extern uint64_t annibale_cpufreq_touched(void);
+extern uint64_t ace6_cpufreq_touched(void);
 uint64_t ace6_gpu_touch_last(void);
 uint64_t ace6_gpu_touch_last(void)
 {
-    uint64_t t = annibale_cpufreq_touched();
+    uint64_t t = ace6_cpufreq_touched();
     return t >= os_atomic_load(&display_on_since, acquire) ? t : 0;
 }
-void annibale_freeze_check(uint64_t touched)
+void ace6_freeze_check(uint64_t touched)
 {
     static uint32_t frames;
     static uint64_t last, reported;
     uint64_t now = mach_absolute_time(), ns;
-    if (!last || frames != annibale_frames_shown) {
-        frames = annibale_frames_shown;
+    if (!last || frames != ace6_frames_shown) {
+        frames = ace6_frames_shown;
         last = now;
     } else if (touched > last && touched > reported) {
         absolutetime_to_nanoseconds(now - last, &ns);
@@ -141,7 +141,7 @@ static void direct_gpu_tick(__unused void *arg, __unused wait_result_t result)
     uint64_t deadline;
     PE_parse_boot_argn("touch_lat", &profile, sizeof(profile));
     clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
-    while (!os_atomic_load(&stop_tick, acquire) && annibale_gpu_accepting()) {
+    while (!os_atomic_load(&stop_tick, acquire) && ace6_gpu_accepting()) {
         assert_wait_deadline((event_t)&gpu_evaluation_pending, THREAD_UNINT, deadline);
         if (os_atomic_load(&gpu_evaluation_pending, acquire) || os_atomic_load(&stop_tick, acquire)) {
             thread_wakeup((event_t)&gpu_evaluation_pending);
@@ -150,11 +150,11 @@ static void direct_gpu_tick(__unused void *arg, __unused wait_result_t result)
         if (os_atomic_load(&stop_tick, acquire)) break;
         bool requested = os_atomic_xchg(&gpu_evaluation_pending, false, acquire);
         if (!requested && mach_absolute_time() < deadline) continue;
-        AnnibaleGPUIdleSpeed();
+        Ace6GPUIdleSpeed();
         /* Early evaluations do not change the watchdog or periodic sample schedule. */
         if (mach_absolute_time() < deadline) continue;
         clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
-        annibale_freeze_check(annibale_touch_last());
+        ace6_freeze_check(ace6_touch_last());
         if (profile && ++ticks == 20) {
             char line[256];
             int32_t tenths = 0;
@@ -163,11 +163,11 @@ static void direct_gpu_tick(__unused void *arg, __unused wait_result_t result)
             ticks = 0;
             hakios_memory_line(line, sizeof(line));
             loader_log_line(line);
-            bool valid = annibale_gpu_temperature(&tenths);
+            bool valid = ace6_gpu_temperature(&tenths);
             adreno8_speed_state(&mhz, &changes);
             absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
             hakios_tl("direct: sample at %llu MHz %u changes %u temp_valid %u tenths %d swaps %u\n",
-                ns / 1000, mhz, changes, (unsigned)valid, tenths, annibale_frames_shown);
+                ns / 1000, mhz, changes, (unsigned)valid, tenths, ace6_frames_shown);
             ace6_ufs_sample();
 #ifdef ACE6_FULL_PERFORMANCE
             ace6_psci_idle_sample();
@@ -180,7 +180,7 @@ static void direct_gpu_tick(__unused void *arg, __unused wait_result_t result)
 void hakios_ace6_gpu_inputs_init(void)
 {
     uint32_t steps = 0;
-    if (!annibale_platform_is_annibale() || !PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) ||
+    if (!ace6_platform_is_annibale() || !PE_parse_boot_argn("adreno8", &steps, sizeof(steps)) ||
         steps != 23 || !os_atomic_cmpxchg(&state, DIRECT_IDLE, STARTING, acq_rel)) return;
     /* Like NativeClientPlatform26, let DWC3 enumerate before GPU MMIO. */
     uint32_t profile = 0;
@@ -192,7 +192,7 @@ void hakios_ace6_gpu_inputs_init(void)
     direct_cpu_init();
     adreno8_init();
     os_atomic_store(&state, READY, release);
-    if (annibale_gpu_accepting()) {
+    if (ace6_gpu_accepting()) {
         thread_t thread;
         if (kernel_thread_start(direct_gpu_tick, NULL, &thread) == KERN_SUCCESS) {
             thread_deallocate(thread);
@@ -229,10 +229,10 @@ bool direct_gpu_quiesce(void)
 }
 
 #include <sys/proc.h>
-#define ANNIBALE_SAY_PER_SECOND  200
+#define ACE6_SAY_PER_SECOND  200
 
 static int
-annibale_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+ace6_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
 	static uint64_t window;
@@ -256,12 +256,12 @@ annibale_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	if (now - window >= second) {
 		if (dropped != 0) {
-			annibale_tl("say: %u lines over %u a second not printed\n", dropped, ANNIBALE_SAY_PER_SECOND);
+			ace6_tl("say: %u lines over %u a second not printed\n", dropped, ACE6_SAY_PER_SECOND);
 		}
 		window = now;
 		said = dropped = 0;
 	}
-	if (++said > ANNIBALE_SAY_PER_SECOND) {
+	if (++said > ACE6_SAY_PER_SECOND) {
 		dropped++;
 		return 0;
 	}
@@ -273,5 +273,5 @@ annibale_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 }
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, say, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    NULL, 0, annibale_say_sysctl, "A", "a line for the kernel log, from any process");
+    NULL, 0, ace6_say_sysctl, "A", "a line for the kernel log, from any process");
 

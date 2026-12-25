@@ -22,9 +22,9 @@ static int32_t saved_dbv;
 static IOLock lock;
 
 extern "C" {
-uint32_t annibale_bl_trace;
-void annibale_tl(const char *, ...) {}
-bool annibale_backlight_load(uint32_t *dbv, uint32_t *)
+uint32_t ace6_bl_trace;
+void ace6_tl(const char *, ...) {}
+bool ace6_backlight_load(uint32_t *dbv, uint32_t *)
 {
     if (saved_dbv < 0) return false;
     *dbv = static_cast<uint32_t>(saved_dbv);

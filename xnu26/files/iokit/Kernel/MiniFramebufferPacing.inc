@@ -43,7 +43,7 @@ publish_refresh(IOService * fb)
 	setNumber(refresh, "displayRefreshStepMachTime", ticks);
 	fb->setProperty("IOMFBDisplayRefresh", refresh);
 	refresh->release();
-	if (measured) annibale_tl("fb scan: measured_period_ns=%llu published_ticks=%llu\n", measured, ticks);
+	if (measured) ace6_tl("fb scan: measured_period_ns=%llu published_ticks=%llu\n", measured, ticks);
 	IOLog("MiniIOMobileFramebuffer: IOMFBDisplayRefresh: %u Hz (frames paced at %u: fb_hz), an interval of %llu "
 	    "(2^-32 s), %llu ticks\n", told, refreshHz(), interval, ticks);
 }

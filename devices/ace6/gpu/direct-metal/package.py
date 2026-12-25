@@ -64,7 +64,7 @@ def build_video_toolbox(destination):
     require(all(source.is_file() for source in sources), 'missing Ace 6 VideoToolbox sources')
     destination.parent.mkdir(parents=True, exist_ok=True)
     command = [str(clang), '-target', 'arm64e-apple-ios26.5', '-isysroot', str(sdk),
-               '-Os', '-fblocks', '-Wno-four-char-constants', '-DANNIBALE_AVC',
+               '-Os', '-fblocks', '-Wno-four-char-constants', '-DACE6_AVC',
                '-dynamiclib', f'-fuse-ld={dylib_ld}', '-Wl,-adhoc_codesign',
                '-iquote', str(VT_HEADER), '-framework', 'Foundation',
                '-framework', 'CoreFoundation', '-framework', 'CoreMedia',

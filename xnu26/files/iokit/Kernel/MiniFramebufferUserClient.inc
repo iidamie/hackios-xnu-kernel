@@ -148,7 +148,7 @@ IOMobileFramebufferUserClient::vsync(void)
 	}
 	IOLockUnlock(fLock);
 	if (gTouchLat && due && (missed || result != kIOReturnSuccess || (fired > due && micros(fired - due) >= 2000))) {
-		annibale_tl("tl: vsync due %llu fired %llu missed %llu result %x\n",
+		ace6_tl("tl: vsync due %llu fired %llu missed %llu result %x\n",
 		    micros(due), micros(fired), missed, (unsigned)result);
 	}
 }
@@ -244,7 +244,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			char who[24] = "?";
 
 			proc_selfname(who, sizeof(who));
-			annibale_tl("tl: b %u %d %llu %s at %llu\n", (unsigned) out[0],
+			ace6_tl("tl: b %u %d %llu %s at %llu\n", (unsigned) out[0],
 			    proc_pid(current_proc()), (unsigned long long) thread_tid(current_thread()), who,
 			    micros(mach_absolute_time()));
 #if defined(ACE6_FULL_PERFORMANCE)
@@ -264,7 +264,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
 		if (gTouchLat) {
-			annibale_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
+			ace6_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
 		return kIOReturnSuccess;
@@ -276,7 +276,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 
 	case kFBMethodRequestPowerChange:
 		if (args->scalarInputCount == 1 && in[0] <= 1) {
-			annibale_touch_display_power(in[0] == 1);
+			ace6_touch_display_power(in[0] == 1);
 		}
 		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
 			IOLockLock(fOwner->fLock);
@@ -284,7 +284,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			    __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0);
 			uint64_t requested = mach_absolute_time();
 			fOwner->fPowerOffRequested = in[0] == 0;
-			annibale_tl("fb power: request=%llu last_frame=%u last_at=%llu at=%llu us\n",
+			ace6_tl("fb power: request=%llu last_frame=%u last_at=%llu at=%llu us\n",
 			    in[0], fOwner->fLastFrameRefresh, micros(fOwner->fLastFrame), micros(requested));
 			if (in[0] == 1) {
 				if (resume && fOwner->fGpuWakeStarted == 0) {

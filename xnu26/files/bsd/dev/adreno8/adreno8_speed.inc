@@ -9,7 +9,7 @@
  *    (default 300) of a touch, waking from the configured floor on the first submission;
  *  - back to the floor, adreno8_floor (default 1, 160 MHz), once it would have stayed below 10% at
  *    speed 1 for 500 ms, or down to speed 3 after 500 ms when a higher speed is no longer needed;
- *  - a thermal limit moved a step at a time, as annibale_cpufreq.c does for the processors: one
+ *  - a thermal limit moved a step at a time, as ace6_cpufreq.c does for the processors: one
  *    speed down each tick that a GPU sensor reads 90 C or more, one up every 2 ticks while all read
  *    under 85 C; at 95 C, or without a reading, speed 1 at once. Battery >= 42 C caps at step_floor
  *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). The limit goes under the floor.
@@ -120,7 +120,7 @@ adreno8_speed_ack(uint32_t status)
 		uint64_t began, ended;
 		absolutetime_to_nanoseconds(speed_vote.queued_at, &began);
 		absolutetime_to_nanoseconds(mach_absolute_time(), &ended);
-		annibale_tl("tl: gx %u to %u start %llu ack %llu hwsched=1 seq=%u\n",
+		ace6_tl("tl: gx %u to %u start %llu ack %llu hwsched=1 seq=%u\n",
 		    adreno8_speed_now, speed_vote.target, began / 1000, ended / 1000, request >> 20);
 	}
 	adreno8_speed_light_since = 0;
@@ -155,8 +155,8 @@ adreno8_speed_vote_pending(void)
 void
 adreno8_speed_tick(void)
 {
-	extern bool annibale_perfctl_gpu_interactive_active(uint64_t now);
-	extern bool annibale_gpu_focal_active(uint64_t now);
+	extern bool ace6_perfctl_gpu_interactive_active(uint64_t now);
+	extern bool ace6_gpu_focal_active(uint64_t now);
 	uint64_t now, since, light, touched, touch_age, permille, busy_ns;
 	uint32_t want, msg[3], floor, step_floor, load_want;
 	int32_t tenths = 0;
@@ -167,11 +167,11 @@ adreno8_speed_tick(void)
 	}
 	if (adreno8_speed_vote_pending()) return;
 	want = adreno8_speed_now;
-	touched = annibale_cpufreq_touched();
+	touched = ace6_cpufreq_touched();
 	now = mach_absolute_time();
 	absolutetime_to_nanoseconds(now - touched, &touch_age);
 	touch_boost = touched != 0 && touch_age < (uint64_t)adreno8_touch_ms * 1000000;
-	interactive_boost = touch_boost || annibale_perfctl_gpu_interactive_active(now) || annibale_gpu_focal_active(now);
+	interactive_boost = touch_boost || ace6_perfctl_gpu_interactive_active(now) || ace6_gpu_focal_active(now);
 	floor = MIN(MAX(adreno8_speed_floor, 1u), adreno8_speed_asked);
 	step_floor = MIN(MAX(floor, 3u), adreno8_speed_asked);
 	uint32_t wake_want = adreno8_speed_wake_target(now, step_floor);
@@ -228,7 +228,7 @@ adreno8_speed_tick(void)
 	if (adreno8_speed_limit == 0) {
 		adreno8_speed_limit = adreno8_speed_asked;
 	}
-	if (!annibale_gpu_temperature(&tenths) || tenths >= SPEED_CUT_TENTHS) {
+	if (!ace6_gpu_temperature(&tenths) || tenths >= SPEED_CUT_TENTHS) {
 		adreno8_speed_limit = 1;
 		adreno8_speed_cool_ticks = 0;
 	} else if (tenths >= SPEED_HOT_TENTHS) {
@@ -246,7 +246,7 @@ adreno8_speed_tick(void)
 		adreno8_speed_cool_ticks = 0;
 	}
 	{
-		int batt_c = annibale_battery_temperature();
+		int batt_c = ace6_battery_temperature();
 		uint8_t next = adreno8_speed_batt_state;
 		if (batt_c > -100) {
 			if (batt_c >= SPEED_BATT_HOT_C) {
@@ -280,7 +280,7 @@ adreno8_speed_tick(void)
 		if (gx_profile && wake_want > adreno8_speed_now) {
 			uint64_t at;
 			absolutetime_to_nanoseconds(now, &at);
-			annibale_tl("tl: gx-wake load_level %u vote_level %u at %llu\n", wake_want, want, at / 1000);
+			ace6_tl("tl: gx-wake load_level %u vote_level %u at %llu\n", wake_want, want, at / 1000);
 		}
 		if (!adreno8_hfi_enqueue(HFI_GX_BW_PERF_VOTE, msg, 3, &speed_vote.request)) {
 			printf("adreno8: could not queue runtime GX vote for %u MHz\n", adreno8_gx_hz[want] / 1000000);
@@ -312,7 +312,7 @@ adreno8_speed_tick(void)
 		uint64_t end_ns, start_ns;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &end_ns);
 		absolutetime_to_nanoseconds(now, &start_ns);
-		annibale_tl("tl: gx %u to %u start %llu ack %llu early %u touch %u age %llu\n",
+		ace6_tl("tl: gx %u to %u start %llu ack %llu early %u touch %u age %llu\n",
 		    adreno8_speed_now, want, start_ns / 1000, end_ns / 1000, (unsigned)early,
 		    (unsigned)touch_boost, touch_boost ? touch_age / 1000 : 0ull);
 	}
@@ -327,7 +327,7 @@ adreno8_speed_tick(void)
 void
 adreno8_speed_idle_tick(void)
 {
-	uint64_t touched = annibale_cpufreq_touched(), now = mach_absolute_time(), idle, touch_age;
+	uint64_t touched = ace6_cpufreq_touched(), now = mach_absolute_time(), idle, touch_age;
 
 	if (adreno8_speed_wake_active(now) && !speed_vote.request) {
 		/* Collect retirements even while the panel thread waits for DCS. */

@@ -34,7 +34,7 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
-extern void AnnibaleWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
+extern void Ace6WLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
 
@@ -415,7 +415,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 	if (link->wireless) {
 		/* (a radio's address is the phone's own: not for the log; and Darwin's Wi-Fi side finds the interface by a service) */
 		printf("net: en%u attached on %s (a radio), link %s\n", unit, link->name, n->up ? "up" : "down");
-		AnnibaleWLANStart(uniqueid + 7, address);
+		Ace6WLANStart(uniqueid + 7, address);
 	} else {
 		printf("net: en%u attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", unit, link->name, address[0],
 		    address[1], address[2], address[3], address[4], address[5], n->up ? "up" : "down");

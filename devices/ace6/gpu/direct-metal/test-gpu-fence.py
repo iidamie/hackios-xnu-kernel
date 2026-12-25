@@ -8,7 +8,7 @@ files = Path(__file__).resolve().parents[4] / 'xnu26/files'
 driver = files / 'bsd/dev/adreno8'
 context = (driver / 'adreno8_context.c').read_text()
 hfi = (driver / 'adreno8_hfi.c').read_text()
-wait = (files / 'iokit/Kernel/AnnibaleGPUWait.inc').read_text()
+wait = (files / 'iokit/Kernel/Ace6GPUWait.inc').read_text()
 
 
 def section(start, end):
@@ -74,7 +74,7 @@ static void adreno8_sleep_us(unsigned us) {
     eop[0]++;
 }
 static bool PE_parse_boot_argn(const char *, void *, int) { return false; }
-static void annibale_tl(const char *, ...) {}
+static void ace6_tl(const char *, ...) {}
 #define __printflike(a, b)
 #define __unused __attribute__((unused))
 #define NSEC_PER_MSEC 1000000ULL
@@ -87,7 +87,7 @@ static unsigned adreno8_step, adreno8_gpu8_secure_mode;
 static bool adreno8_direct_ring;
 static constexpr unsigned SECURE_MODE_TRANSLATION_B = 1;
 static bool adreno8_gpu_faulted() { return false; }
-#define printf annibale_tl
+#define printf ace6_tl
 ''' + hfi_section('#define HFI_IRQ_MESSAGE', 'static vm_offset_t') + hfi_section(
     'static bool\nadreno8_hfi_health', '/*\n * How long') + hfi_section(
     '#define ADRENO8_HFI_INTID', 'void\nadreno8_hfi_irq_attach') + hfi_section(
@@ -109,19 +109,19 @@ static struct { uint32_t waits; uint64_t waiting; } gGPUStat;
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks = ns; }
 static void IOLockUnlock(int) { assert(locked); locked = false; }
 static void IOLockLock(int) { assert(!locked); now += 70; locked = true; }
-static bool annibale_gpu_ready() { return !context_failed; }
-static bool annibale_gpu_context_healthy(int slot) { return context_slot_health(slot); }
-static bool annibale_gpu_done(uint32_t target) { assert(locked); return adreno8_context_done(target); }
-static uint32_t annibale_gpu_irqs() { return 0; }
-static void annibale_gpu_pause(uint32_t, uint32_t, uint32_t) {
+static bool ace6_gpu_ready() { return !context_failed; }
+static bool ace6_gpu_context_healthy(int slot) { return context_slot_health(slot); }
+static bool ace6_gpu_done(uint32_t target) { assert(locked); return adreno8_context_done(target); }
+static uint32_t ace6_gpu_irqs() { return 0; }
+static void ace6_gpu_pause(uint32_t, uint32_t, uint32_t) {
     assert(!locked);
     now += 3000;
     eop[0]++;
 }
-static uint32_t annibale_gpu_retired_for(uint32_t) { return eop[0]; }
-static bool annibale_gpu_progress(uint64_t *) { return false; }
-static bool annibale_gpu_recover() { assert(false); return false; }
-static void annibale_gpu_report(const char *) { assert(false); }
+static uint32_t ace6_gpu_retired_for(uint32_t) { return eop[0]; }
+static bool ace6_gpu_progress(uint64_t *) { return false; }
+static bool ace6_gpu_recover() { assert(false); return false; }
+static void ace6_gpu_report(const char *) { assert(false); }
 ''' + wait + r'''
 int main() {
     gmu_info = HFI_IRQ_MESSAGE | HFI_IRQ_DEBUG;

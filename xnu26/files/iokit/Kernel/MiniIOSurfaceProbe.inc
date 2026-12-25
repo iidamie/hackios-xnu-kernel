@@ -1,5 +1,5 @@
 /* Logging helpers and the surfprobe implementation, included by MiniIOSurface.cpp. */
-extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void ace6_tl(const char * format, ...) __printflike(1, 2);
 
 /* A line about a traced surface: IOLog lands in the loader's log through
  * console_write, where it outlives the kernel's own, short log. */
@@ -156,7 +156,7 @@ probeBudget(MiniIOSurface * s, uint32_t event)
 	}
 	IOLockUnlock(gSurfaceProbeLock);
 	if (reportDropped != 0) {
-		annibale_tl("surfprobe: %u events over the per-second budget not printed\n", reportDropped);
+		ace6_tl("surfprobe: %u events over the per-second budget not printed\n", reportDropped);
 	}
 	return allowed;
 }
@@ -210,7 +210,7 @@ MiniIOSurfaceProbe(MiniIOSurface * s, uint32_t event, uint32_t options)
 		}
 	}
 	probeSampleBytes(pixelBytes, s->info.allocSize, &base);
-	annibale_tl("surfprobe: %s %s[%d] sid %u seed %u opt %#x %ux%u '%s' alloc %u pl %u ioff %u %s bo %llu bl %llu kd %s "
+	ace6_tl("surfprobe: %s %s[%d] sid %u seed %u opt %#x %ux%u '%s' alloc %u pl %u ioff %u %s bo %llu bl %llu kd %s "
 	    "base f %u/%u h %08x nz %u/%u sum %u mx %u\n", names[event], procname, proc_selfpid(), s->sid,
 	    s->shared() != NULL ? s->shared()->seed : 0, options, s->info.width, s->info.height, format,
 	    s->info.allocSize, s->info.planeCount, s->info.offset, backingKind,
@@ -231,7 +231,7 @@ MiniIOSurfaceProbe(MiniIOSurface * s, uint32_t event, uint32_t options)
 			size = available;
 		}
 		probeSampleBytes(pixelBytes != NULL ? pixelBytes + plane->offset : NULL, size, &sample);
-		annibale_tl("surfprobe: %s %s[%d] sid %u p%u %ux%u off %u row %u sz %u f %u/%u h %08x nz %u/%u sum %u mx %u\n",
+		ace6_tl("surfprobe: %s %s[%d] sid %u p%u %ux%u off %u row %u sz %u f %u/%u h %08x nz %u/%u sum %u mx %u\n",
 		    names[event], procname, proc_selfpid(), s->sid, i, plane->width, plane->height, plane->offset,
 		    plane->bytesPerRow, plane->size, sample.firstNZ, sample.firstSize, sample.hash, sample.nz, sample.steps,
 		    sample.sum, sample.max);

@@ -173,14 +173,14 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
-extern void annibale_cpufreq_touch(void);
+extern void ace6_cpufreq_touch(void);
 
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
 	struct hakios_touch *t;
 
-	if (type <= HAKIOS_TOUCH_UP) annibale_cpufreq_touch();
+	if (type <= HAKIOS_TOUCH_UP) ace6_cpufreq_touch();
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
