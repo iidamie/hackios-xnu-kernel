@@ -23,7 +23,9 @@
 #define SSC_LOOKUP_SUID                UINT64_C(0xabababababababab)
 #define SSC_MSG_LOOKUP                 512u
 #define SSC_MSG_CONFIG                 513u
+#define SSC_MSG_ON_CHANGE_CONFIG       514u
 #define SSC_EVENT_LOOKUP               768u
+#define SSC_EVENT_CALIBRATION          1022u
 #define SSC_EVENT_SAMPLE               1025u
 
 struct pb_writer {
@@ -471,6 +473,98 @@ ssc_read_axes(const struct ssc_event *event, int32_t axes[3], uint64_t *status)
 		if (((values[i] >> 23) & 255) == 255) return false;
 		axes[i] = ssc_to_milli(values[i]);
 	}
+	return true;
+}
+
+struct ssc_calibration {
+	uint32_t bias[3], scale[3], matrix[9], status, id;
+	bool have_bias, have_scale, have_matrix, have_id;
+};
+
+/* Qualcomm sensinghub sns_rotv.proto: the first four values are XYZW.
+ * Keep the unitless binary32 values intact for the userspace consumer. */
+static inline bool
+ssc_read_rotv(const struct ssc_event *event, uint32_t xyzw[4], uint32_t *status)
+{
+	struct pb_reader reader = { event->data, event->length, 0 };
+	struct pb_field field;
+	unsigned count = 0;
+	bool have_status = false;
+	while (reader.pos < reader.len) {
+		if (!pb_next(&reader, &field)) return false;
+		if (field.number == 1 && field.wire == 5) {
+			if (count < 4) xyzw[count++] = (uint32_t)field.value;
+		} else if (field.number == 1 && field.wire == 2) {
+			if (field.length % 4 != 0) return false;
+			struct pb_reader packed = { field.bytes, field.length, 0 };
+			while (count < 4 && pb_get_fixed32(&packed, &xyzw[count])) count++;
+		} else if (field.number == 2 && field.wire == 0 && field.value <= 3) {
+			*status = (uint32_t)field.value;
+			have_status = true;
+		} else if (field.number <= 2) {
+			return false;
+		}
+	}
+	if (count != 4 || !have_status) return false;
+	uint32_t magnitude = 0;
+	for (unsigned i = 0; i < 4; i++) {
+		uint32_t component = xyzw[i] & 0x7fffffffu;
+		if (component > 0x3f800008u) return false; /* allow binary32 rounding around one */
+		magnitude |= component;
+	}
+	return magnitude != 0;
+}
+
+static inline bool
+ssc_cal_array(const struct pb_field *field, uint32_t *out, unsigned *count, unsigned max)
+{
+	struct pb_reader packed = { field->bytes, field->length, 0 };
+	if (field->wire == 5) {
+		if (*count == max || (field->value & 0x7f800000u) == 0x7f800000u) return false;
+		out[(*count)++] = (uint32_t)field->value;
+		return true;
+	}
+	if (field->wire != 2 || field->length % 4 != 0) return false;
+	while (packed.pos < packed.len) {
+		uint32_t bits;
+		if (*count == max || !pb_get_fixed32(&packed, &bits) || (bits & 0x7f800000u) == 0x7f800000u) return false;
+		out[(*count)++] = bits;
+	}
+	return true;
+}
+
+/* Qualcomm sensinghub sns_cal.proto, calibration event 1022. Keep coefficients as bits in XNU. */
+static inline bool
+ssc_read_calibration(const struct ssc_event *event, struct ssc_calibration *out)
+{
+	struct pb_reader reader = { event->data, event->length, 0 };
+	struct ssc_calibration calibration = { 0 };
+	unsigned bias = 0, scale = 0, matrix = 0;
+	bool have_status = false;
+	while (reader.pos < reader.len) {
+		struct pb_field field;
+		if (!pb_next(&reader, &field)) return false;
+		switch (field.number) {
+		case 1: if (!ssc_cal_array(&field, calibration.bias, &bias, 3)) return false; break;
+		case 2: if (!ssc_cal_array(&field, calibration.scale, &scale, 3)) return false; break;
+		case 3: if (!ssc_cal_array(&field, calibration.matrix, &matrix, 9)) return false; break;
+		case 4:
+			if (field.wire != 0 || field.value > 3) return false;
+			calibration.status = (uint32_t)field.value;
+			have_status = true;
+			break;
+		case 5:
+			if (field.wire != 5) return false;
+			calibration.id = (uint32_t)field.value;
+			calibration.have_id = true;
+			break;
+		}
+	}
+	if (!have_status || (bias && bias != 3) || (scale && scale != 3) || (matrix && matrix != 9)) return false;
+	calibration.have_bias = bias != 0;
+	calibration.have_scale = scale != 0;
+	calibration.have_matrix = matrix != 0;
+	*out = calibration;
 	return true;
 }
 #endif
