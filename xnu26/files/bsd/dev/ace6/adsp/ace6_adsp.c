@@ -64,11 +64,11 @@ static bool adsp_handover_seen;
 static bool adsp_crypto_ready;
 static bool adsp_sysmon_ready;
 
-/* PLQ110 has two boot-time ADSP clients. The worker owns their active state. */
+/* The ADSP worker owns the clients' active state. */
 static struct adsp_client_state {
 	const struct ace6_adsp_client *ops;
 	bool prepared, active;
-} adsp_clients[2];
+} adsp_clients[3];
 static unsigned adsp_client_count;
 
 static bool adsp_shutdown_ack(void)

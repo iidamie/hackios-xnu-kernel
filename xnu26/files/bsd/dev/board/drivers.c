@@ -178,7 +178,7 @@ hakios_drivers_init(void)
 		ace6_iris_init();  /* SM8750 Iris VPU: hardware starts only when a codec session opens */
 	}
 	static const struct ace6_adsp_client *const ace6_adsp_clients[] = {
-		&ace6_adsp_motion_client, &ace6_adsp_audio_client,
+		&ace6_adsp_battery_client, &ace6_adsp_motion_client, &ace6_adsp_audio_client,
 	};
 	ace6_adsp_init(ace6_adsp_clients, sizeof(ace6_adsp_clients) / sizeof(ace6_adsp_clients[0]));
 	ace6_haptics_init();

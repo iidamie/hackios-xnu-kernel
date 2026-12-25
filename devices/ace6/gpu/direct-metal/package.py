@@ -727,6 +727,8 @@ def main():
     parser.add_argument('--ramlog', action='store_true', help='PLQ110 reserved RAM exit log, requires rooted Android for retrieval')
     parser.add_argument('--trace-init', action='store_true', help='Allow time to read USB logs during GPU initialization')
     parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
+    parser.add_argument('--battery-telemetry', action='store_true',
+                        help='Enable experimental read-only PLQ110 PMIC GLINK battery telemetry')
     parser.add_argument('--ssc-registry', type=Path,
                         help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
@@ -788,6 +790,8 @@ def main():
     require(not args.ufs_data or args.ufs_root, '--ufs-data requires --ufs-root')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
+    require(not args.battery_telemetry or args.speaker_firmware,
+            '--battery-telemetry requires the local PLQ110 ADSP firmware')
     require(not args.wifi_firmware or args.ufs_data, '--wifi-firmware requires the UFS Data volume')
     require(not args.wifi_test or args.wifi_firmware, '--wifi-test requires --wifi-firmware')
     require(0 <= args.return_after <= 2147483647, 'invalid --return-after seconds')
@@ -999,6 +1003,9 @@ def main():
     if args.speaker_firmware:
         require(b'ace6-speaker: ADSP and GPR ready' in raw, 'kernel lacks the PLQ110 AudioReach speaker path')
         cmd += ' speaker=1'
+    if args.battery_telemetry:
+        require(b'ace6_battmgr' in raw and b'PMIC_RTR_ADSP_APPS' in raw, 'kernel lacks the PLQ110 battery client')
+        cmd += ' ace6_battmgr=1'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
     has_torch = b'ace6-torch: /dev/hakios-torch ready' in raw

@@ -25,6 +25,7 @@
     "bsd/dev/ace6/adsp/ace6_adsp_glink.c",
     "bsd/dev/ace6/adsp/ace6_adsp_dma.c",
     "bsd/dev/ace6/adsp/ace6_adsp_sysmon.c",
+    "bsd/dev/ace6/power/ace6_battery.c",
     "bsd/dev/ace6/motion/ace6_motion.c",
     "bsd/dev/ace6/audio/ace6_audio_mic_device.c",
     "bsd/dev/ace6/audio/ace6_audio_mic_hw.c",
