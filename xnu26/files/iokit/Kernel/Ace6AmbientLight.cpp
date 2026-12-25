@@ -14,7 +14,7 @@ static Ace6AmbientLight *hidNode;
 static task_t hidOwner;
 static LCK_GRP_DECLARE(alsLockGroup, "ace6-als");
 static LCK_MTX_DECLARE(alsLock, &alsLockGroup);
-static TUNABLE(uint32_t, stockBrightnessProfile, "blp", 0);
+static TUNABLE(uint32_t, stockBrightnessProfile, "blp", 1);
 
 /*
  * 23G90 AABC::open parses the six four-float arrays from the registry entry

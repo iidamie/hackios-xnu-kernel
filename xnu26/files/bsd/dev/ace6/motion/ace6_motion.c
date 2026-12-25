@@ -777,7 +777,9 @@ static bool
 ace6_motion_enabled(void)
 {
 	uint32_t requested = 0;
-	return PE_parse_boot_argn("ace6_motion", &requested, sizeof(requested)) && requested == 1;
+	if (PE_parse_boot_argn("ace6_motion", &requested, sizeof(requested))) return requested == 1;
+	uint64_t size = 0;
+	return ace6_image_file("etc", "ace6-environment", &size, NULL) != NULL;
 }
 
 static bool

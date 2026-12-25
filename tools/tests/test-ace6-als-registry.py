@@ -139,7 +139,7 @@ int main() {
     failStart = false;
     assert(ace6_ambient_light_bind_hid(firstID, true) == 0);
     assert(ace6_ambient_light_bind_hid(firstID, true) == 0);
-    assert(!hidNode->profileArrays && !hidNode->profileEnabled);
+    assert(hidNode->profileArrays == 6 && hidNode->profileEnabled);
     assert(registrations == 2 && first.references == 1);
     ace6_ambient_light_publish(false);
     assert(!terminations && first.references == 1);
@@ -150,15 +150,16 @@ int main() {
     failTermination = true;
     assert(ace6_ambient_light_bind_hid(secondID, true) == EBUSY && first.references == 1);
     failTermination = false;
-    stockBrightnessProfile = 1;
+    stockBrightnessProfile = 0;
     assert(ace6_ambient_light_bind_hid(secondID, true) == 0);
-    assert(hidNode->profileArrays == 6 && hidNode->profileEnabled);
+    assert(!hidNode->profileArrays && !hidNode->profileEnabled);
     assert(registrations == 3 && !first.references && second.references == 1);
     second.active = false;
     ace6_ambient_light_publish(true);
     assert(!second.references && !hidNode && ambientLight);
     ace6_ambient_light_stop();
     assert(!ambientLight && !hidNode && releases == 6);
+    stockBrightnessProfile = 1;
     caller = &first;
     first.active = true;
     failProfileProperty = true;

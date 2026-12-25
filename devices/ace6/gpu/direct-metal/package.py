@@ -30,6 +30,9 @@ VT_SOURCE = KERNEL / 'common/userland/userland/src'
 VT_HEADER = KERNEL / 'xnu26/files/bsd/sys'
 VT_LIBRARY = 'lib/libhakios-vt.dylib'
 TORCH_LIBRARY = 'lib/libhakios-torch.dylib'
+AMBIENT_LIBRARY = 'lib/libace6-ambient-brightness.dylib'
+SSC_REGISTRY = 'fw/ace6-ssc.bin'
+ENVIRONMENT_MARKER = 'etc/ace6-environment'
 VPU_FIRMWARE = 'fw/vpu35_4v.mbn'
 METAL = 'lib/AnnibaleMetal.bundle/AnnibaleMetal'
 LIBS = ('lib/libannibaleair.dylib', 'lib/libannibalemetal.dylib',
@@ -424,6 +427,42 @@ def build_screenshot_log(tmp, dest):
                     '-install_name', '/hakios/lib/' + dest.name, source, '-o', dest], check=True)
 
 
+def stage_environment(tree, registry=None):
+    """Stage the PLQ110 registry, SSC flag and BackBoard profile as a unit."""
+    registry_path = tree / SSC_REGISTRY
+    conf = tree / 'etc/inject.conf'
+    name = '/hakios/' + AMBIENT_LIBRARY
+    lines = [line for line in conf.read_text().splitlines()
+             if line.split(maxsplit=1)[:1] != [name]]
+    if registry is None and registry_path.is_file():
+        registry = registry_path
+    if registry is None:
+        (tree / ENVIRONMENT_MARKER).unlink(missing_ok=True)
+        (tree / AMBIENT_LIBRARY).unlink(missing_ok=True)
+        conf.write_text(''.join(line + '\n' for line in lines))
+        return {}
+
+    require(registry.is_file() and 8 <= registry.stat().st_size <= (4 << 20),
+            'missing or oversized PLQ110 SSC registry')
+    with registry.open('rb') as stream:
+        magic, entries = struct.unpack('<4sI', stream.read(8))
+    require(magic == b'SSR1' and 0 < entries <= 1024, 'invalid PLQ110 SSC registry header')
+    if registry != registry_path:
+        shutil.copyfile(registry, registry_path)
+    clang = Path(os.environ.get('XNU_CLANG_DIR', '/opt/unixnu-linux/llvm/bin')) / 'clang'
+    sdk = os.environ.get('DARWIN_SDK', '/root/hakios26-sdk/iPhoneOS26.5.sdk')
+    ld = os.environ.get('DARWIN_DYLIB_LD', '/root/hakios26-tools/darwin-tools-v2.4.0/linux/iphone/bin/ld')
+    subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os',
+                    '-Wall', '-Wextra', '-Werror', '-dynamiclib', f'--ld-path={ld}', '-Wl,-adhoc_codesign',
+                    '-framework', 'CoreFoundation', '-lobjc', '-install_name', name,
+                    RUNTIME / 'ambient-brightness.c', '-o', tree / AMBIENT_LIBRARY], check=True)
+    lines.append(f'{name} backboardd')
+    conf.write_text(''.join(line + '\n' for line in lines))
+    require(conf.stat().st_size < 4096, 'inject.conf exceeds the XNU configuration buffer')
+    (tree / ENVIRONMENT_MARKER).write_text('1\n')
+    return {path: sha(tree / path) for path in (AMBIENT_LIBRARY, SSC_REGISTRY, ENVIRONMENT_MARKER)}
+
+
 def touch_arguments(cmd, fast, kernel):
     if not fast:
         return cmd
@@ -582,10 +621,12 @@ def stage_wifi_test(tree, credentials):
 def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
               shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
               full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
-              vpu_firmware=None, torch=False):
+              vpu_firmware=None, torch=False, ssc_registry=None):
     tree = tmp / 'aux'
     tree.mkdir()
     P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
+    (tree / 'taps.txt').unlink(missing_ok=True)
+    (tree / 'sbin/performance-touch').unlink(missing_ok=True)
     tap_args = None
     if kernel_taps:
         tap_args = kernel_tap_arguments(tap_script.read_text(encoding='utf8'))
@@ -631,6 +672,7 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
     torch_digest = stage_torch_bridge(tree, torch)
     if torch_digest:
         files[TORCH_LIBRARY] = torch_digest
+    files.update(stage_environment(tree, ssc_registry))
     for name in (*LIBS, 'lib/AnnibaleMetal.bundle/Info.plist'):
         dest = tree / name
         dest.parent.mkdir(exist_ok=True, parents=True)
@@ -685,6 +727,8 @@ def main():
     parser.add_argument('--ramlog', action='store_true', help='PLQ110 reserved RAM exit log, requires rooted Android for retrieval')
     parser.add_argument('--trace-init', action='store_true', help='Allow time to read USB logs during GPU initialization')
     parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
+    parser.add_argument('--ssc-registry', type=Path,
+                        help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
     parser.add_argument('--wifi-test', type=Path, help='JSON credentials for a one-boot WPA2 test network')
     video = parser.add_mutually_exclusive_group()
@@ -966,6 +1010,10 @@ def main():
     if wifi:
         limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')
     require(len(cmd.encode()) <= limit, 'boot arguments exceed init buffer')
+    registry = args.ssc_registry
+    default_registry = P['WORK'] / 'inputs/ace6-ssc.bin'
+    if registry is None and args.ufs_root and default_registry.is_file():
+        registry = default_registry
     stage = 'ace6-stage1-ramboot'
     info = json.loads((args.stage1 / (stage + '.json')).read_text())
     require(info['purpose'] == 'usb-ram-root' and info['image_sha256'] == sha(args.stage1 / (stage + '.img')),
@@ -988,7 +1036,10 @@ def main():
                                                 latency_perf, grouped_io, presentation_perf, delivery_perf,
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
-                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch)
+                                                args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch,
+                                                registry)
+        if AMBIENT_LIBRARY in graphics:
+            require(b'TCS3720 HID registry binding' in raw, 'kernel lacks the PLQ110 environment driver')
         for ext in ('.img', '.json'):
             shutil.copy2(args.stage1 / (stage + ext), target)
         identity = target / 'identity.bin'
@@ -1018,6 +1069,9 @@ def main():
             metadata['boot_args'] = cmd.replace(mac, '<factory Wi-Fi address>')
         if args.speaker_firmware:
             metadata['speaker_firmware_sha256'] = speaker_digest
+        if AMBIENT_LIBRARY in graphics:
+            metadata['environment'] = {'ssc_registry_sha256': graphics[SSC_REGISTRY],
+                                       'ambient_brightness_sha256': graphics[AMBIENT_LIBRARY]}
         if args.vpu_firmware:
             metadata['vpu_firmware_sha256'] = graphics[VPU_FIRMWARE]
             metadata['video_toolbox'] = 'annibale-iris-v3.5'
