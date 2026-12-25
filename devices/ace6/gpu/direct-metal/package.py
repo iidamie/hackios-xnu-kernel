@@ -405,7 +405,7 @@ def build_input_bridge(tmp, dest, script_timeline, trace_screenshot):
     swaps = ('SwapBegin', 'SwapEnd', 'SwapSetLayer', 'SwapSetEventWait', 'SwapSetEventSignal')
     subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os', '-fblocks',
                     '-dynamiclib', f'-fuse-ld={ld}', '-Wl,-adhoc_codesign', '-I', source, '-I', BOARD / 'input', '-I', HERE,
-                    '-iquote', VT_HEADER,
+                    '-iquote', VT_HEADER, '-iquote', P['COMMON'] / 'drivers/board',
                     '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'IOSurface',
                     '-lobjc', '-install_name', '/hakios/lib/libhakios26.dylib', *definitions,
                     *(f'-Wl,-U,_IOMobileFramebuffer{name}' for name in swaps), inject, '-o', dest], check=True)
