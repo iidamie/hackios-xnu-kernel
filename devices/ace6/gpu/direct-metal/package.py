@@ -285,7 +285,22 @@ def data_identity(directory, system_hash):
                 data_start=start, data_blocks=count, gpt_crc32=f'{crc:08x}')
 
 
-def stage_job_cache(system, tree, tap_args=None, wifi_jobs=None, wifi_test=False, ipa=None):
+def restore_resident_locationd(jobs, original, volume):
+    # System03 contains locationd, but its prebuilt UFS launchd cache omits the job.
+    label = 'com.apple.locationd'
+    executable = '/usr/libexec/locationd'
+    if any(job.get('Label') == label for job in jobs.values()) or not volume.lookup(executable):
+        return
+    path = f'/System/Library/LaunchDaemons/{label}.plist'
+    job = plistlib.loads((original / path.lstrip('/')).read_bytes())
+    require(job.get('Label') == label and job.get('ProgramArguments') == [executable],
+            'unexpected 23G90 locationd job')
+    require({'com.apple.locationd.spi', 'com.apple.locationd.synchronous'} <= job.get('MachServices', {}).keys(),
+            '23G90 locationd job lacks CoreMotion Mach services')
+    jobs[path] = job
+
+
+def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None):
     # Existing UFS installations have the original job cache. Use common's
     # bindfs layout so the board job list can be updated with the RAM payload.
     container = P['Container'](system)
@@ -304,13 +319,14 @@ def stage_job_cache(system, tree, tap_args=None, wifi_jobs=None, wifi_test=False
                 require(removed is None or removed['Label'] == 'com.apple.nearbyd', 'unexpected UWB job')
                 require(jobs and all(job.get('Label') != 'com.apple.nearbyd' for job in jobs.values()),
                         'unexpected UWB job alias')
-                if wifi_jobs is not None:
+                restore_resident_locationd(jobs, original, volume)
+                if wifi:
                     labels = {job.get('Label') for job in jobs.values()}
                     for label in ('com.apple.wifid', 'com.apple.wifip2pd', 'com.apple.configd'):
                         if label in labels:
                             continue
                         job_path = f'System/Library/LaunchDaemons/{label}.plist'
-                        job = plistlib.loads((wifi_jobs / job_path).read_bytes())
+                        job = plistlib.loads((original / job_path).read_bytes())
                         require(job.get('Label') == label, f'unexpected launchd label for {label}')
                         # Match common's mkjobs.py for explicitly selected jobs.
                         job.pop('_LimitLoadToDeviceTree', None)
@@ -324,7 +340,7 @@ def stage_job_cache(system, tree, tap_args=None, wifi_jobs=None, wifi_test=False
                         Label=label, ProgramArguments=['/hakios/sbin/performance-touch', *tap_args],
                         RunAtLoad=True, UserName='root', ProcessType='Interactive',
                         StandardOutPath='/dev/console', StandardErrorPath='/dev/console')
-                if wifi_jobs is not None:
+                if wifi:
                     label = 'com.hakios.wifi'
                     job = plistlib.loads((P['COMMON'] / 'userland/userland/launchd/wifi.plist').read_bytes())
                     require(job['Label'] == label and job['ProgramArguments'] == ['/hakios/bin/net_test', 'wifi'],
@@ -389,6 +405,7 @@ def build_input_bridge(tmp, dest, script_timeline, trace_screenshot):
     swaps = ('SwapBegin', 'SwapEnd', 'SwapSetLayer', 'SwapSetEventWait', 'SwapSetEventSignal')
     subprocess.run([clang, '-target', 'arm64e-apple-ios26.5', '-isysroot', sdk, '-Os', '-fblocks',
                     '-dynamiclib', f'-fuse-ld={ld}', '-Wl,-adhoc_codesign', '-I', source, '-I', BOARD / 'input', '-I', HERE,
+                    '-iquote', VT_HEADER,
                     '-framework', 'CoreFoundation', '-framework', 'IOKit', '-framework', 'IOSurface',
                     '-lobjc', '-install_name', '/hakios/lib/libhakios26.dylib', *definitions,
                     *(f'-Wl,-U,_IOMobileFramebuffer{name}' for name in swaps), inject, '-o', dest], check=True)
@@ -580,7 +597,7 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
     build_input_bridge(tmp, tree / input_bridge, tap_script is not None and not kernel_taps, trace_screenshot)
     if ufs_root:
         build_ufs_init(tmp, tree / 'sbin/init', shader_cache, extended_cache, presentation_perf, full_perf, bool(wifi))
-        stage_job_cache(base / 'system-23g90.apfs', tree, tap_args, original if wifi else None,
+        stage_job_cache(base / 'system-23g90.apfs', tree, original, tap_args, wifi,
                         bool(wifi_test), ipa)
     require(not any('vulkan' in p.name.lower() or 'HakiosMetal' in p.name or p.name == 'rc.gpu'
                     for p in tree.rglob('*')), 'legacy graphics in base auxiliary image')
