@@ -32,8 +32,12 @@ makeLightNode(IOService *provider, uint64_t hidID)
 	Ace6AmbientLight *sensor = OSTypeAlloc(Ace6AmbientLight);
 	if (!sensor) return nullptr;
 	/* Only the physical provider advertises the MobileGestalt capability. */
+	/* CoreBrightness reads this device-tree property from the HID-matched
+	 * node as four bytes. The HID event carries the calibrated float lux. */
+	uint32_t supportsFloatLux = 1;
 	if (!sensor->init() ||
-	    (hidID ? !sensor->initHIDRegistryID(hidID) :
+	    (hidID ? (!sensor->initHIDRegistryID(hidID) ||
+	    !sensor->setProperty("supports-float-lux", &supportsFloatLux, sizeof(supportsFloatLux))) :
 	    (!sensor->setProperty("PrimaryUsagePage", HID_PAGE_APPLE_VENDOR, 32) ||
 	    !sensor->setProperty("PrimaryUsage", HID_USAGE_APPLE_ALS, 32))) ||
 	    !sensor->attach(provider)) {

@@ -26,7 +26,7 @@ static constexpr uint64_t firstID = 0x1016fdc000003;
 static constexpr uint64_t secondID = firstID + 1;
 static unsigned registrations, terminations, releases;
 static uint64_t collision;
-static bool failStart, failTermination;
+static bool failStart, failTermination, failFloatLuxProperty;
 static task_t current_task() { return caller; }
 static bool IOTaskHasEntitlement(task_t task, const char *name) {
     assert(!std::strcmp(name, "com.apple.private.hid.client.event-dispatch"));
@@ -42,6 +42,7 @@ struct Match { uint64_t id; void release() { delete this; } };
 struct IOService {
     uint64_t id = 0;
     unsigned properties = 0;
+    bool floatLux = false;
     bool attached = false;
     static IOService *getResourceService() { static IOService resources; return &resources; }
     static Match *registryEntryIDMatching(uint64_t id) { return new Match{id}; }
@@ -50,11 +51,22 @@ struct IOService {
     }
     bool init() { return true; }
     bool setProperty(const char *, unsigned, unsigned) { properties++; return true; }
+    bool setProperty(const char *key, void *bytes, unsigned length) {
+        assert(id && !attached && !std::strcmp(key, "supports-float-lux"));
+        uint32_t supported = 0;
+        assert(length == sizeof(supported));
+        std::memcpy(&supported, bytes, length);
+        assert(supported == 1);
+        if (failFloatLuxProperty) return false;
+        floatLux = true;
+        return true;
+    }
     bool attach(IOService *provider) { assert(provider); attached = true; return true; }
     bool start(IOService *provider) { assert(provider && attached); return !failStart; }
     void detach(IOService *provider) { assert(provider && attached); attached = false; }
     void registerService(unsigned options = 0) {
-        assert(attached && (id ? (options == kIOServiceSynchronous && !properties) : properties == 2));
+        assert(attached && (id ? (options == kIOServiceSynchronous && floatLux && !properties) :
+                            (!floatLux && properties == 2)));
         registrations++;
     }
     bool terminate(unsigned flags) {
@@ -88,6 +100,10 @@ int main() {
     collision = firstID;
     assert(ace6_ambient_light_bind_hid(firstID, true) == EEXIST && !first.references);
     collision = 0;
+    failFloatLuxProperty = true;
+    assert(ace6_ambient_light_bind_hid(firstID, true) == ENOMEM && !first.references);
+    assert(registrations == 1 && !hidNode);
+    failFloatLuxProperty = false;
     failStart = true;
     assert(ace6_ambient_light_bind_hid(firstID, true) == ENOMEM && !first.references);
     failStart = false;
@@ -109,7 +125,7 @@ int main() {
     ace6_ambient_light_publish(true);
     assert(!second.references && !hidNode && ambientLight);
     ace6_ambient_light_stop();
-    assert(!ambientLight && !hidNode && releases == 5);
+    assert(!ambientLight && !hidNode && releases == 6);
 }
 '''
 
@@ -127,4 +143,4 @@ with TemporaryDirectory() as directory:
                         '-fsanitize=address,undefined', '-I', str(tmp), '-I', str(ROOT / 'xnu26/files/bsd'),
                         str(fixture), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
-        print(f'{compiler}: ALS identity, collisions, ownership, SSC reset and teardown passed')
+        print(f'{compiler}: ALS float precision, identity, collisions, ownership, SSC reset and teardown passed')
