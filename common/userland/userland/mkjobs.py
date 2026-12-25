@@ -17,14 +17,10 @@ left out as too big really is absent. With the Darwin volume on the phone's flas
 FLASHBOOT=1), the root is Apple's whole volume: --root-volume names the technical listing of its image
 (darwin165/rootfs.slt) and a program counts as there if Apple ships it. Seven jobs turn on that --
 fairplayd, identityservicesd, passd, assistantd, callservicesd, lskdd, searchpartyd -- and were being
-refused on a flash boot for a reason true only of the thinned copy here. (fairplayd now runs on the phone
-and is never missed from a lookup again, but it does not stay: it exits 0 the moment it starts, says nothing,
-and launchd brought it back every ten seconds -- 22 times in a session, not one signal; it now waits ten
-minutes before it does (FAIRPLAYD_THROTTLE below). It wants the IOKit
-user client com_apple_driver_FairPlayIOKitUserClient, which this kernel has not got. The empty App Store and
-Weather were never its doing: see the network section of README.md.) Eight more, Safari's and
-AuthenticationServicesAgent, hang on the App cryptex being unpacked beside it at all (see CRYPTEXES
-below); a workspace used to lose those silently, which tools/new-workspace.sh no longer does.
+refused on a flash boot for a reason true only of the thinned copy here. The fairplayd job is retained
+with its Mach services and uses a ten-minute restart throttle (FAIRPLAYD_THROTTLE below).
+Eight more, Safari's and AuthenticationServicesAgent, require the App cryptex to be unpacked
+beside the root filesystem (see CRYPTEXES below). A workspace used to lose those silently.
 
 With --rest, the other jobs of Darwin follow (their standard error on the console as well, their os_log
 only when named in OSLOG), and with them the "launch angels" (System/Library/LaunchAngels: the
@@ -295,22 +291,19 @@ STDERR_LOG = {'OS_ACTIVITY_DT_MODE': 'YES', 'ACTIVITY_LOG_STDERR': '1', 'CFLOG_F
 if os.environ.get('OSLOG_LEVEL'):
     STDERR_LOG['OS_ACTIVITY_MODE'] = os.environ['OSLOG_LEVEL']
 
-# fairplayd (com.apple.fairplayd.H2) exits the moment it starts here, and launchd starts it again as soon as its
-# throttle lets it: at once for KeepAlive, which Apple's job has, and on demand too, because a message to one of its
-# Mach services is still waiting when it goes -- so every ten seconds, launchd's default ThrottleInterval, for the
-# whole session, whether the job is named or comes with --rest (which takes KeepAlive out already). The job stays,
-# with every Mach service it registers: what its clients do when a name they know is gone has not been seen on any
-# phone, and with the names there they keep doing what they do now. Only the restarts are spaced out. KeepAlive is
-# off, and ThrottleInterval -- the time launchd waits before it starts again a job that ran for less than that -- is
-# ten minutes, which costs nothing if fairplayd ever comes to work here: one that runs longer is restarted at once,
-# as before. Nothing waits on a restart: locationd's signer no longer asks it (components/location/inject_locationd.c)
-# and its other clients never had an answer. After the idea of the OnePlus Nord 2 port's respawn1
-# (frxncyyy/ios-denniz, heat-20261114), which measured the same loop and would take the job out instead.
+# Space out restarts of this short-lived job. Both the named and --rest paths
+# preserve its MachServices and set the same restart policy.
+# The restart-loop investigation drew on the OnePlus Nord 2 port's respawn1
+# (frxncyyy/ios-denniz, heat-20261114).
+# On PLQ110 with 23G90 (motion-25 and motion-27), locationd still sends a request
+# after fairplayd.H2 exits. At that point launchd holds the service port and the
+# job is throttled. A synchronous caller can wait to send if the queue is full
+# or wait for a reply if the send succeeds. See the board's motion-28 record.
 FAIRPLAYD_THROTTLE = 600
 
 
 def quiet_fairplayd(label, job):
-    """fairplayd's job not restarted every ten seconds (above); any other job as it is."""
+    """Apply the restart policy to fairplayd job labels."""
     if label.startswith('com.apple.fairplayd.'):        # (not com.apple.fairplaydeviceidentityd, a daemon of its own)
         job['KeepAlive'] = False
         job['ThrottleInterval'] = FAIRPLAYD_THROTTLE
