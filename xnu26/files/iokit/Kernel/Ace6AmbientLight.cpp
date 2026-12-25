@@ -1,45 +1,119 @@
 /* Publish the SSC-backed front light sensor in the IOKit service plane. */
-#include <IOKit/IOService.h>
+#include "Ace6AmbientLight.h"
+#include <IOKit/IOBSD.h>
+#include <kern/locks.h>
+#include <kern/task.h>
 #include <sys/ace6_sensors.h>
-
-class Ace6AmbientLight : public IOService {
-	OSDeclareDefaultStructors(Ace6AmbientLight);
-};
+#include <sys/errno.h>
 OSDefineMetaClassAndStructors(Ace6AmbientLight, IOService);
 
 static Ace6AmbientLight *ambientLight;
+static Ace6AmbientLight *hidNode;
+static task_t hidOwner;
+static LCK_GRP_DECLARE(alsLockGroup, "ace6-als");
+static LCK_MTX_DECLARE(alsLock, &alsLockGroup);
 
-/* Called only by the ADSP client worker, outside the motion and QRTR locks.
- * MobileGestalt matches these properties in IOService. CoreBrightness gets
- * the readings from the same SSC channel via the environmental HID bridge. */
-extern "C" void
-ace6_ambient_light_publish(bool ready)
+static bool
+removeHIDNode()
 {
-	if (!ready) {
-		if (ambientLight && ambientLight->terminate(kIOServiceRequired)) {
-			OSSafeReleaseNULL(ambientLight);
-		}
-		return;
+	if (hidNode) {
+		if (!hidNode->terminate(kIOServiceRequired)) return false;
+		OSSafeReleaseNULL(hidNode);
+		task_deallocate(hidOwner);
+		hidOwner = TASK_NULL;
 	}
-	if (ambientLight) return;
+	return true;
+}
 
-	IOService *provider = IOService::getResourceService();
-	if (!provider) return;
+static Ace6AmbientLight *
+makeLightNode(IOService *provider, uint64_t hidID)
+{
+	if (!provider) return nullptr;
 	Ace6AmbientLight *sensor = OSTypeAlloc(Ace6AmbientLight);
-	if (!sensor) return;
+	if (!sensor) return nullptr;
+	/* Only the physical provider advertises the MobileGestalt capability. */
 	if (!sensor->init() ||
-	    !sensor->setProperty("PrimaryUsagePage", HID_PAGE_APPLE_VENDOR, 32) ||
-	    !sensor->setProperty("PrimaryUsage", HID_USAGE_APPLE_ALS, 32) ||
+	    (hidID ? !sensor->initHIDRegistryID(hidID) :
+	    (!sensor->setProperty("PrimaryUsagePage", HID_PAGE_APPLE_VENDOR, 32) ||
+	    !sensor->setProperty("PrimaryUsage", HID_USAGE_APPLE_ALS, 32))) ||
 	    !sensor->attach(provider)) {
 		sensor->release();
-		return;
+		return nullptr;
 	}
 	if (!sensor->start(provider)) {
 		sensor->detach(provider);
 		sensor->release();
-		return;
+		return nullptr;
 	}
-	ambientLight = sensor;
-	sensor->registerService();
-	IOLog("ace6-env: TCS3720 ambient light service published in IORegistry\n");
+	return sensor;
+}
+
+/* The ADSP worker calls this outside the motion and QRTR locks. */
+extern "C" void
+ace6_ambient_light_publish(bool ready)
+{
+	lck_mtx_lock(&alsLock);
+	if (hidOwner && !task_is_active(hidOwner)) removeHIDNode();
+	/* A transient SSC reset invalidates samples, not the installed sensor or
+	 * the HID service that owns this binding. */
+	if (ready && !ambientLight) {
+		ambientLight = makeLightNode(IOService::getResourceService(), 0);
+		if (ambientLight) {
+			ambientLight->registerService();
+			IOLog("ace6-env: TCS3720 ambient light service published in IORegistry\n");
+		}
+	}
+	lck_mtx_unlock(&alsLock);
+}
+
+extern "C" void
+ace6_ambient_light_stop(void)
+{
+	lck_mtx_lock(&alsLock);
+	if (removeHIDNode() && ambientLight && ambientLight->terminate(kIOServiceRequired)) {
+		OSSafeReleaseNULL(ambientLight);
+	}
+	lck_mtx_unlock(&alsLock);
+}
+
+static int
+bindHIDNode(task_t task, uint64_t id)
+{
+	if (!ambientLight) return EAGAIN;
+	if (id < (1ULL << 48)) return EINVAL;
+	if (hidNode) {
+		if (task_is_active(hidOwner)) {
+			return hidOwner == task && hidNode->getRegistryEntryID() == id ? 0 : EBUSY;
+		}
+		if (!removeHIDNode()) return EBUSY;
+	}
+	auto matching = IOService::registryEntryIDMatching(id);
+	if (!matching) return ENOMEM;
+	IOService *existing = IOService::copyMatchingService(matching);
+	matching->release();
+	if (existing) {
+		existing->release();
+		return EEXIST;
+	}
+	hidNode = makeLightNode(ambientLight, id);
+	if (!hidNode) return ENOMEM;
+	hidOwner = task;
+	task_reference(hidOwner);
+	/* The HID enumeration callback can return the ALS usage after this call. */
+	hidNode->registerService(kIOServiceSynchronous);
+	IOLog("ace6-env: TCS3720 HID registry binding %#llx\n", (unsigned long long)id);
+	return 0;
+}
+
+extern "C" int
+ace6_ambient_light_bind_hid(uint64_t id, bool bind)
+{
+	task_t task = current_task();
+	if (!IOTaskHasEntitlement(task, "com.apple.private.hid.client.event-dispatch")) return EPERM;
+	lck_mtx_lock(&alsLock);
+	int error = 0;
+	if (bind) error = bindHIDNode(task, id);
+	else if (hidNode && hidOwner == task && hidNode->getRegistryEntryID() == id && !removeHIDNode()) error = EBUSY;
+	lck_mtx_unlock(&alsLock);
+	return error;
 }

@@ -22,6 +22,8 @@
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern const uint8_t *ace6_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern void ace6_ambient_light_publish(bool ready);
+extern void ace6_ambient_light_stop(void);
+extern int ace6_ambient_light_bind_hid(uint64_t id, bool bind);
 
 enum { SSC_NODE = 5, SSC_SERVICE = 400, SSC_VERSION = 1, SSC_DISABLE = 10 };
 enum { MOBILE_GID = 501 };
@@ -705,6 +707,9 @@ motion_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused, s
 		return environment_read((struct ace6_environment_update *)data, cmd == ACE6_SENSORS_WAIT_ENVIRONMENT_V2);
 	case ACE6_SENSORS_ENABLE_PROXIMITY:
 		return environment_set_proximity(*(const uint32_t *)data);
+	case ACE6_SENSORS_BIND_ALS_HID:
+	case ACE6_SENSORS_UNBIND_ALS_HID:
+		return ace6_ambient_light_bind_hid(*(const uint64_t *)data, cmd == ACE6_SENSORS_BIND_ALS_HID);
 	case ACE6_SENSORS_GET_ROTV_V1: {
 		if (stream_count <= MOTION_ROTV) return ENOTTY;
 		lck_mtx_lock(&motion_lock);
@@ -855,7 +860,7 @@ motion_client_poll(void)
 static void
 motion_client_stop(void)
 {
-	if (environment_enabled) ace6_ambient_light_publish(false);
+	if (environment_enabled) ace6_ambient_light_stop();
 	ace6_adsp_fastrpc_stop();
 	ace6_motion_stop();
 }

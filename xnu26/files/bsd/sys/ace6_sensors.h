@@ -203,6 +203,8 @@ struct ace6_environment_update {
 #define ACE6_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 18, struct ace6_environment_update)
 #define ACE6_SENSORS_WAIT_ENVIRONMENT_V2 _IOWR('S', 19, struct ace6_environment_update)
 #define ACE6_SENSORS_ENABLE_PROXIMITY _IOW('S', 20, uint32_t)
+#define ACE6_SENSORS_BIND_ALS_HID _IOW('S', 21, uint64_t)
+#define ACE6_SENSORS_UNBIND_ALS_HID _IOW('S', 22, uint64_t)
 
 #ifdef KERNEL
 void ace6_sensors_init(void);
