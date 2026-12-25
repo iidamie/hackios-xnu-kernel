@@ -474,6 +474,40 @@ from_the_dsp(void)
 
 static const struct hakios_battery_state *told(void) { return (const struct hakios_battery_state *)(const void *)last_report; }
 
+static void
+from_the_dual_cell_gauge(void)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = 4900, .voltage_uv = 7702000,
+		.current_ua = -139000, .temperature_hundredths = 2940, .present = 1,
+		.external = -1, .cell_voltage_uv = { 3861000, 3856000 },
+	};
+	phone("phone-cmd");
+	hakios_battery_report(&state);
+	CHECK(reported == 1 && told()->size == sizeof(state) && told()->percent_hundredths == 4900 &&
+	    told()->voltage_uv == 7702000 && told()->cell_voltage_uv[0] == 3861000 &&
+	    told()->cell_voltage_uv[1] == 3856000, "the two cells and pack arrive independently");
+	CHECK(told()->external == -1 && told()->status == 0 && s("battery_charging") == 0 &&
+	    s("battery_charger_present") == 0 && s("battery_from_dsp") == 0, "unknown USB and charging stay unknown");
+	state.external = 1;
+	hakios_battery_report(&state);
+	CHECK(told()->external == 1 && s("battery_charger_present") == 1 && s("battery_charging") == 0,
+	    "USB presence says nothing about charging");
+
+	/* Model an existing caller whose allocation ends before the extension. */
+	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
+	struct hakios_battery_state *legacy = malloc(state.size);
+	if (!legacy) abort();
+	memcpy(legacy, &state, state.size);
+	hakios_battery_report(legacy);
+	free(legacy);
+	CHECK(reported == 3 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
+	    told()->cell_voltage_uv[1] == 0 && s("battery_from_dsp") == 1, "the old ABI remains valid");
+	state.size--;
+	hakios_battery_report(&state);
+	CHECK(reported == 3, "invalid caller size is rejected");
+}
+
 /* the arithmetic: the table, the resistance, the firmware's figure believed only when the voltage agrees */
 static void
 the_arithmetic(void)
@@ -1137,6 +1171,7 @@ main(int argc, char **argv)
 		{ "torn_update", torn_update }, { "updated_while_copied", updated_while_copied }, { "empty_and_full", empty_and_full }, { "impossible_values", impossible_values }, { "not_a_cache", not_a_cache }, { "shorter_cache", shorter_cache }, { "goes_bad_later", goes_bad_later },
 		{ "another_version", another_version }, { "no_address", no_address }, { "off_by_default", off_by_default },
 		{ "board_without_it", board_without_it }, { "from_the_dsp", from_the_dsp }, { "asked_for_none", asked_for_none },
+		{ "from_the_dual_cell_gauge", from_the_dual_cell_gauge },
 		{ "the_arithmetic", the_arithmetic }, { "a_stale_figure_is_not_shown", a_stale_figure_is_not_shown },
 		{ "on_a_port_that_gives_too_little", on_a_port_that_gives_too_little },
 		{ "shown_a_little_at_a_time", shown_a_little_at_a_time }, { "the_dsp_knows_better", the_dsp_knows_better }, { "at_the_edges", at_the_edges },

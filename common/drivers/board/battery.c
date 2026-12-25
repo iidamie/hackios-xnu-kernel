@@ -102,6 +102,7 @@ battery_snapshot(struct loader_battery *out)
 	return false;
 }
 
+static enum { BATTERY_FROM_LOADER, BATTERY_FROM_DSP, BATTERY_FROM_SN28 } battery_source;
 static int battery_source_dsp;
 
 /*
@@ -119,7 +120,11 @@ static uint32_t loader_polls, loader_sequence;  /* the cache's at the last whole
 static const char *
 battery_source_name(void)
 {
-	return battery_source_dsp ? "the audio DSP's battery manager" : "xnuloader's cache";
+	switch (battery_source) {
+	case BATTERY_FROM_SN28: return "the SN28Z729 fuel gauge";
+	case BATTERY_FROM_DSP: return "the audio DSP's battery manager";
+	default: return "xnuloader's cache";
+	}
 }
 
 /* nothing new from the source in use for BATTERY_QUIET_SECONDS, at `now` */
@@ -239,7 +244,7 @@ battery_time_tell(struct hakios_battery_state *state)
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	way = bat_time_way(state->external, state->status);
+	way = state->external < 0 ? 0 : bat_time_way(state->external, state->status);
 	bat_time_look(&battery_time, way, state->current_ua, now_ns / NSEC_PER_MSEC);
 	/* (no battery: no time. The average is the look's own way, which is this reading's unless its current cannot be) */
 	minutes = state->present && battery_time.way == way ? bat_time_minutes(&battery_time,
@@ -288,7 +293,7 @@ battery_tell_ios(const struct loader_battery *sample)
 	const int gaining = external && ma < BAT_GAINING_MA;
 	struct hakios_battery_state state;
 
-	if (battery_source_dsp) {
+	if (battery_source != BATTERY_FROM_LOADER) {
 		return;
 	}
 	battery_shown_tenths = bat_shown_tenths(battery_shown_tenths,
@@ -307,7 +312,7 @@ battery_tell_ios(const struct loader_battery *sample)
 	/* (POWER_SUPPLY_STATUS_*: charging 1, discharging 2, not charging 3, full 4) */
 	state.status = !external ? 2 : gaining ? 1 : battery_shown_tenths >= 1000 ? 4 : 3;
 	lck_mtx_lock(&battery_report_lock);
-	if (!battery_source_dsp) {
+	if (battery_source == BATTERY_FROM_LOADER) {
 		battery_time_tell(&state);
 		HakiosBatteryReport(&state, sizeof(state));
 	}
@@ -344,13 +349,14 @@ battery_poll(void)
 	fresh = loader_polls != sample.polls || loader_sequence != sample.sequence || !battery_heard;
 	loader_polls = sample.polls;
 	loader_sequence = sample.sequence;
-	if (battery_source_dsp && fresh && battery_silent_at(mach_absolute_time())) {
+	if (battery_source != BATTERY_FROM_LOADER && fresh && battery_silent_at(mach_absolute_time())) {
+		battery_source = BATTERY_FROM_LOADER;
 		battery_source_dsp = 0;
 		battery_dsp_gave_way = taken_over = true;
 		/* (what is shown goes on from the DSP's last figure, not from the cache's of before the DSP spoke) */
 		battery_shown_tenths = battery_soc_percent * 10;
 	}
-	if (battery_source_dsp) {
+	if (battery_source != BATTERY_FROM_LOADER) {
 		lck_mtx_unlock(&battery_report_lock);
 		return;
 	}
@@ -398,9 +404,16 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED
 void
 hakios_battery_report(const struct hakios_battery_state *b)
 {
+	struct hakios_battery_state told = {0};
+	/* Direct Metal can link existing callers that predate the per-cell extension. */
+	if (b->size != sizeof(told) && b->size != offsetof(struct hakios_battery_state, cell_voltage_uv)) {
+		return;
+	}
+	memcpy(&told, b, b->size);
+	told.size = sizeof(told);
+	b = &told;
 	int percent = (b->percent_hundredths + 50) / 100;
 	const int hundredths = b->temperature_hundredths;
-	struct hakios_battery_state told = *b;  /* what is handed on: the DSP's, and how long the charge lasts */
 	bool back;
 
 	/* (under the lock, as the loader's readings: see battery_report_lock) */
@@ -415,7 +428,7 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_temperature_c = hundredths >= BATTERY_COLDEST_C * 100 && hundredths <= BATTERY_HOTTEST_C * 100 ?
 	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
 	battery_present = b->present != 0;
-	battery_charger_present = b->external != 0;
+	battery_charger_present = b->external > 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
 	battery_soc_estimated = 0;
 	battery_charger_action = b->status;
@@ -428,9 +441,11 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	back = !battery_source_dsp && battery_dsp_gave_way;
+	back = battery_source == BATTERY_FROM_LOADER && battery_dsp_gave_way;
 	battery_dsp_gave_way = false;
-	battery_source_dsp = 1;
+	battery_source = b->cell_voltage_uv[0] > 0 && b->cell_voltage_uv[1] > 0 ?
+	    BATTERY_FROM_SN28 : BATTERY_FROM_DSP;
+	battery_source_dsp = battery_source == BATTERY_FROM_DSP;
 	__atomic_store_n(&battery_fresh_at, mach_absolute_time(), __ATOMIC_RELAXED);
 	__atomic_store_n(&battery_heard, true, __ATOMIC_RELAXED);
 	battery_updates++;
@@ -438,7 +453,7 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	HakiosBatteryReport(&told, sizeof(told));
 	lck_mtx_unlock(&battery_report_lock);
 	if (back) {
-		printf("battery: the audio DSP's battery manager speaks again: its readings are passed on again\n");
+		printf("battery: %s speaks again: its readings are passed on again\n", battery_source_name());
 	}
 	(void)battery_quiet();          /* (that it speaks again, if it had gone quiet) */
 }

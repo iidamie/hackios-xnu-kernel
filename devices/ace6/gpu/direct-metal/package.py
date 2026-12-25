@@ -728,7 +728,7 @@ def main():
     parser.add_argument('--trace-init', action='store_true', help='Allow time to read USB logs during GPU initialization')
     parser.add_argument('--speaker-firmware', type=Path, help='Local PLQ110 ADSP firmware tar or packed container')
     parser.add_argument('--battery-telemetry', action='store_true',
-                        help='Enable experimental read-only PLQ110 PMIC GLINK battery telemetry')
+                        help='Enable experimental PLQ110 SN28Z729 and PMIC GLINK USB telemetry')
     parser.add_argument('--ssc-registry', type=Path,
                         help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
@@ -1004,8 +1004,8 @@ def main():
         require(b'ace6-speaker: ADSP and GPR ready' in raw, 'kernel lacks the PLQ110 AudioReach speaker path')
         cmd += ' speaker=1'
     if args.battery_telemetry:
-        require(b'ace6_battmgr' in raw and b'PMIC_RTR_ADSP_APPS' in raw, 'kernel lacks the PLQ110 battery client')
-        cmd += ' ace6_battmgr=1'
+        require(b'ace6-sn28: sample=' in raw and b'PMIC_RTR_ADSP_APPS' in raw, 'kernel lacks PLQ110 telemetry')
+        cmd += ' ace6_battmgr=2'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
     has_torch = b'ace6-torch: /dev/hakios-torch ready' in raw

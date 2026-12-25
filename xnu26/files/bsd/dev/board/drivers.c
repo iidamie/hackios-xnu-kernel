@@ -19,6 +19,7 @@
 #include <sys/board/audio.h>
 
 #include <sys/ace6_adsp.h>
+#include <sys/ace6_battery.h>
 extern void ace6_haptics_init(void);
 extern void ace6_torch_init(void);
 #include <sys/board/input.h>
@@ -181,6 +182,7 @@ hakios_drivers_init(void)
 		&ace6_adsp_battery_client, &ace6_adsp_motion_client, &ace6_adsp_audio_client,
 	};
 	ace6_adsp_init(ace6_adsp_clients, sizeof(ace6_adsp_clients) / sizeof(ace6_adsp_clients[0]));
+	ace6_sn28_init();
 	ace6_haptics_init();
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
