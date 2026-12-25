@@ -21,16 +21,17 @@
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern const uint8_t *ace6_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern void ace6_ambient_light_publish(bool ready);
 
 enum { SSC_NODE = 5, SSC_SERVICE = 400, SSC_VERSION = 1, SSC_DISABLE = 10 };
 enum { MOBILE_GID = 501 };
 enum { MOTION_MAG_CAL = ACE6_MOTION_STREAMS, MOTION_ROTV, MOTION_SSC_STREAMS };
 enum { SSC_ALS = MOTION_SSC_STREAMS, SSC_PROXIMITY, SSC_STREAM_COUNT };
-enum request_kind { MOTION_IDLE, MOTION_LOOKUP, MOTION_CONFIGURE, MOTION_DISABLE };
+enum request_kind { MOTION_IDLE, MOTION_LOOKUP, MOTION_CONFIGURE, MOTION_DISABLE, MOTION_ATTRIBUTES };
 static const char *const types[SSC_STREAM_COUNT] = {
 	[ACE6_MOTION_ACCEL] = "accel", [ACE6_MOTION_GYRO] = "gyro", [ACE6_MOTION_MAG] = "mag",
 	[MOTION_MAG_CAL] = "mag_cal", [MOTION_ROTV] = "rotv",
-	[SSC_ALS] = "ambient_light", [SSC_PROXIMITY] = "proximity",
+	[SSC_ALS] = "wise_rgb", [SSC_PROXIMITY] = "proximity",
 };
 static const struct ssc_suid lookup_suid = { SSC_LOOKUP_SUID, SSC_LOOKUP_SUID };
 static const uint32_t rate_bits = 0x40a00000u; /* K90's initial 5 Hz stream request */
@@ -58,6 +59,9 @@ static struct ace6_rotv_snapshot_v1 rotv_sample;
 static struct ace6_environment_reading environment[ACE6_ENV_CHANNELS];
 static struct ace6_environment_reading pending_environment;
 static struct ace6_proximity_history proximity_history;
+static struct ssc_als_attributes als_attributes;
+static uint64_t als_query_after;
+static bool als_validated;
 static uint64_t environment_revision = 1;
 static bool environment_enabled, environment_config_changed, proximity_wanted;
 static uint64_t compass_epoch;
@@ -99,6 +103,11 @@ invalidate_environment(unsigned index)
 {
 	environment[index - SSC_ALS] = (struct ace6_environment_reading){ 0 };
 	if (index == SSC_PROXIMITY) proximity_history_clear(&proximity_history);
+	if (index == SSC_ALS) {
+		als_attributes = (struct ssc_als_attributes){ 0 };
+		als_query_after = 0;
+		als_validated = false;
+	}
 	struct motion_stream *stream = &streams[index];
 	stream->resubscribe = valid_id(stream->subscribed);
 	if (pending.kind == MOTION_CONFIGURE && pending.index == index) {
@@ -147,6 +156,9 @@ reset_service(uint32_t port)
 	motion_updated();
 	if (environment_enabled) {
 		memset(environment, 0, sizeof(environment));
+		als_attributes = (struct ssc_als_attributes){ 0 };
+		als_query_after = 0;
+		als_validated = false;
 		proximity_history_clear(&proximity_history);
 		pending_environment = (struct ace6_environment_reading){ 0 };
 		environment_config_changed = false;
@@ -245,6 +257,9 @@ publish_environment(unsigned index, const struct ace6_environment_reading *readi
 		if (reading->status && (!current->status || current->value != reading->value)) {
 			proximity_history_push(&proximity_history, reading);
 		}
+	} else if (reading->status && !als_validated) {
+		als_validated = true;
+		hakios_tl("ace6-env: %s first reliable illuminance, binary32=%08x\n", types[index], reading->value);
 	}
 	*current = *reading;
 }
@@ -283,6 +298,22 @@ static void
 motion_event(void *context, struct ssc_suid sender, const struct ssc_event *event)
 {
 	struct motion_report *report = context;
+	if (environment_enabled && event->type == SSC_EVENT_ATTRIBUTES &&
+	    valid_id(sender) && ssc_same_suid(sender, streams[SSC_ALS].desired)) {
+		struct ssc_als_attributes info;
+		if (!ssc_read_als_attributes(event, &info)) return;
+		uint32_t old_config = ssc_als_configuration(&als_attributes);
+		if (info.has_stream_type) {
+			als_attributes.has_stream_type = true;
+			als_attributes.stream_type = info.stream_type;
+		}
+		if (info.minimum_rate) als_attributes.minimum_rate = info.minimum_rate;
+		uint32_t config = ssc_als_configuration(&als_attributes);
+		if (config && !old_config) {
+			hakios_tl("ace6-env: %s supports config message %u\n", types[SSC_ALS], config);
+		}
+		return;
+	}
 	if (event->type == SSC_EVENT_CALIBRATION) {
 		read_calibration(sender, event, report);
 		return;
@@ -375,6 +406,9 @@ motion_receive(void *context __unused, uint32_t node, uint32_t port, const void 
 							publish_environment(pending.index, &pending_environment);
 							environment_updated();
 						}
+						if (!stream->resubscribe && pending.index == SSC_ALS) {
+							hakios_tl("ace6-env: %s configuration acknowledged\n", types[SSC_ALS]);
+						}
 					}
 					if (pending.index == MOTION_MAG_CAL && mag_source_ready() && ssc_same_suid(pending.id, stream->desired)) {
 						calibration_source = streams[ACE6_MOTION_MAG].subscribed;
@@ -400,7 +434,7 @@ motion_receive(void *context __unused, uint32_t node, uint32_t port, const void 
 }
 
 static struct motion_request
-next_request(void)
+next_request(uint64_t now)
 {
 	for (unsigned offset = 0; offset < SSC_STREAM_COUNT; offset++) {
 		unsigned i = (next_stream + offset) % SSC_STREAM_COUNT;
@@ -421,13 +455,17 @@ next_request(void)
 		}
 		if (!stream->resubscribe && ssc_same_suid(stream->desired, stream->subscribed)) continue;
 		if (valid_id(stream->subscribed)) return (struct motion_request){ MOTION_DISABLE, stream->subscribed, i, 0 };
+		if (i == SSC_ALS && !ssc_als_configuration(&als_attributes)) {
+			if (now >= als_query_after) return (struct motion_request){ MOTION_ATTRIBUTES, stream->desired, i, 0 };
+			continue;
+		}
 		return (struct motion_request){ MOTION_CONFIGURE, stream->desired, i, 0 };
 	}
 	return (struct motion_request){ 0 };
 }
 
 static int
-send_request(uint32_t port, struct motion_request request)
+send_request(uint32_t port, struct motion_request request, const struct ssc_als_attributes *attributes)
 {
 	uint8_t inner[32], protobuf[96], qmi[128];
 	struct pb_writer writer = { inner, sizeof(inner), 0, false };
@@ -438,10 +476,18 @@ send_request(uint32_t port, struct motion_request request)
 		pb_put_len_delim(&writer, 1, name, strlen(name));
 		pb_put_tag(&writer, 2, 0);
 		pb_put_varint(&writer, 1); /* register_updates */
+		/* default_only defaults to true, but wise_rgb has no stock default_sensors group. */
 		pb_put_tag(&writer, 3, 0);
-		pb_put_varint(&writer, 1); /* default_only */
+		pb_put_varint(&writer, request.index != SSC_ALS);
+	} else if (request.kind == MOTION_ATTRIBUTES) {
+		message = SSC_MSG_ATTR_REQUEST;
+		pb_put_tag(&writer, 2, 0);
+		pb_put_varint(&writer, 0); /* One-shot attributes. */
 	} else if (request.kind == MOTION_CONFIGURE) {
-		if (request.index == MOTION_MAG_CAL || request.index >= SSC_ALS) {
+		if (request.index == SSC_ALS) {
+			message = ssc_als_configuration(attributes);
+			if (message == SSC_MSG_CONFIG) pb_put_fixed32(&writer, 1, attributes->minimum_rate);
+		} else if (request.index == MOTION_MAG_CAL || request.index == SSC_PROXIMITY) {
 			message = SSC_MSG_ON_CHANGE_CONFIG;
 		} else {
 			message = SSC_MSG_CONFIG;
@@ -474,7 +520,13 @@ ace6_motion_poll(void)
 		stream->subscribed = pending.id;
 		stream->resubscribe = true;
 	}
-	struct motion_request request = port ? next_request() : (struct motion_request){ 0 };
+	struct motion_request request = port ? next_request(now) : (struct motion_request){ 0 };
+	struct ssc_als_attributes attributes = als_attributes;
+	if (request.kind == MOTION_ATTRIBUTES) {
+		uint64_t interval;
+		nanoseconds_to_absolutetime(2ull * NSEC_PER_SEC, &interval);
+		als_query_after = now + interval;
+	}
 	if (request.kind != MOTION_IDLE) {
 		request.transaction = ++transaction;
 		next_stream = (request.index + 1) % SSC_STREAM_COUNT;
@@ -489,7 +541,7 @@ ace6_motion_poll(void)
 	lck_mtx_unlock(&motion_lock);
 	if (!port) {
 		ace6_qrtr_fresh();
-	} else if (request.kind != MOTION_IDLE && send_request(port, request) != 0) {
+	} else if (request.kind != MOTION_IDLE && send_request(port, request, &attributes) != 0) {
 		lck_mtx_lock(&motion_lock);
 		if (pending.kind != MOTION_IDLE && pending.transaction == request.transaction) {
 			pending.kind = MOTION_IDLE;
@@ -791,12 +843,19 @@ static unsigned
 motion_client_poll(void)
 {
 	ace6_motion_poll();
+	if (environment_enabled) {
+		lck_mtx_lock(&motion_lock);
+		bool ready = als_validated;
+		lck_mtx_unlock(&motion_lock);
+		ace6_ambient_light_publish(ready);
+	}
 	return 25;
 }
 
 static void
 motion_client_stop(void)
 {
+	if (environment_enabled) ace6_ambient_light_publish(false);
 	ace6_adsp_fastrpc_stop();
 	ace6_motion_stop();
 }
