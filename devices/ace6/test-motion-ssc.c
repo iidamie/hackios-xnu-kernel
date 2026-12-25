@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
-#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6SscProtobuf.h"
+#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6EnvironmentHistory.h"
+#include "../../xnu26/files/bsd/dev/ace6/motion/Ace6SscEnvironment.h"
 
 static const struct ssc_suid sample_id = { 0x1234, 0x5678 };
 
@@ -194,6 +195,72 @@ test_rotv(void)
 	assert(!ssc_read_rotv(&event, xyzw, &status));
 }
 
+static void
+test_environment(void)
+{
+	const uint8_t packed[] = { 0x0a, 8, 0, 0, 0x46, 0x42, 1, 2, 3, 4, 0x10, 3 };
+	const uint8_t dark[] = { 0x0d, 0, 0, 0, 0, 0x10, 2 };
+	const uint8_t invalid_lux[][sizeof(dark)] = {
+		{ 0x0d, 0, 0, 0x80, 0xbf, 0x10, 3 },  /* negative lux */
+		{ 0x0d, 0, 0, 0x80, 0x7f, 0x10, 3 },  /* infinity */
+		{ 0x0d, 0, 0, 0xc0, 0x7f, 0x10, 3 },  /* NaN */
+		{ 0x0a, 3, 0, 0, 0, 0x10, 3 },        /* partial packed float */
+		{ 0x0d, 0, 0, 0, 0, 0x10, 4 },        /* unknown status */
+	};
+	struct ssc_event event = { .type = SSC_EVENT_SAMPLE, .data = packed, .length = sizeof(packed) };
+	uint32_t value, status;
+	assert(ssc_read_illuminance(&event, &value, &status) && value == 0x42460000 && status == 3);
+	event.data = dark;
+	event.length = sizeof(dark);
+	assert(ssc_read_illuminance(&event, &value, &status) && value == 0 && status == 2);
+	for (size_t length = 0; length < sizeof(dark); length++) {
+		event.length = length;
+		assert(!ssc_read_illuminance(&event, &value, &status));
+	}
+	for (unsigned i = 0; i < sizeof(invalid_lux) / sizeof(invalid_lux[0]); i++) {
+		event.data = invalid_lux[i];
+		event.length = sizeof(invalid_lux[i]);
+		assert(!ssc_read_illuminance(&event, &value, &status));
+	}
+
+	uint8_t proximity[] = { 0x08, 0, 0x10, 0xa8, 2, 0x18, 3 };
+	event = (struct ssc_event){ .type = SSC_EVENT_PROXIMITY, .data = proximity, .length = sizeof(proximity) };
+	assert(ssc_read_proximity(&event, &value, &status) && value == 0 && status == 3);
+	proximity[1] = 1;
+	assert(ssc_read_proximity(&event, &value, &status) && value == 1 && status == 3);
+	proximity[1] = 2;
+	assert(!ssc_read_proximity(&event, &value, &status));
+	proximity[1] = 1;
+	for (size_t length = 0; length < sizeof(proximity); length++) {
+		event.length = length;
+		assert(!ssc_read_proximity(&event, &value, &status));
+	}
+}
+
+static void
+test_proximity_history(void)
+{
+	struct ace6_proximity_history history = { 0 };
+	struct ace6_environment_update update = { 0 };
+	for (unsigned i = 1; i <= ACE6_ENV_PROXIMITY_QUEUE + 3; i++) {
+		struct ace6_environment_reading edge = { .ssc_ticks = i, .received_at = i * 2, .value = i % 2, .status = 3 };
+		proximity_history_push(&history, &edge);
+	}
+	proximity_history_read(&history, 0, &update);
+	assert(update.proximity_count == ACE6_ENV_PROXIMITY_QUEUE);
+	assert(update.proximity_edges[0].ssc_ticks == 4 && update.proximity_edges[0].value == 0);
+	assert(update.proximity_edges[1].ssc_ticks == 5 && update.proximity_edges[1].value == 1);
+	uint64_t cursor = history.head;
+	proximity_history_clear(&history);
+	update.proximity_count = 0;
+	proximity_history_read(&history, 0, &update);
+	assert(update.proximity_count == 0 && history.generation == 1);
+	struct ace6_environment_reading initial = { .ssc_ticks = 1, .received_at = 100, .value = 0, .status = 3 };
+	proximity_history_push(&history, &initial);
+	proximity_history_read(&history, cursor, &update);
+	assert(update.proximity_count == 1 && update.proximity_edges[0].received_at == 100);
+}
+
 int
 main(void)
 {
@@ -203,6 +270,8 @@ main(void)
 	test_lookup();
 	test_calibration();
 	test_rotv();
-	puts("PLQ110 SSC motion protocol tests passed");
+	test_environment();
+	test_proximity_history();
+	puts("PLQ110 SSC motion and environmental protocol tests passed");
 	return 0;
 }
