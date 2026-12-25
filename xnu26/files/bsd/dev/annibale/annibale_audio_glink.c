@@ -5,7 +5,10 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <sys/annibale_qmi.h>
 #include <sys/annibale_qrtr.h>
 #include <sys/param.h>
@@ -13,11 +16,23 @@
 #include "ace6_audio.h"
 #include "Ace6AudioPrm.h"
 
+extern const uint8_t *annibale_image_file(const char *, const char *, uint64_t *, int *);
+extern kern_return_t thread_terminate(thread_t);
+extern kern_return_t gic_v3_spi_attach(uint32_t, bool, void (*)(void *, uint32_t), void *);
+extern void gic_v3_spi_detach(uint32_t);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define say(...) hakios_tl("ace6-gpr: " __VA_ARGS__)
 #define SMEM_SIZE 0x200000u
 #define IPCC_CLIENT_LPASS 3u
 #define IPCC_SIGNAL_GLINK 0u
+#define IPCC_ADSP_GLINK ((IPCC_CLIENT_LPASS << 16) | IPCC_SIGNAL_GLINK)
+#define IPCC_INTID (32u + 229u) /* PLQ110 qcom,ipcc@406000, active-high level. */
+#define IPCC_CONFIG 0x08u
+#define IPCC_CLEAR_ON_RECV_READ 1u
+#define IPCC_RECV_ID 0x10u
+#define IPCC_RECV_ENABLE 0x14u
+#define IPCC_RECV_DISABLE 0x18u
+#define IPCC_RECV_CLEAR 0x1cu
 #define GLINK_VERSION             0u
 #define GLINK_VERSION_ACK         1u
 #define GLINK_OPEN                2u
@@ -55,6 +70,10 @@ static LCK_MTX_DECLARE(glink_intent_lock, &aadsp_lck_grp);
 
 static volatile uint8_t *smem_base;
 static vm_offset_t ipcc_base;
+static bool adsp_doorbell_attached;
+static uint32_t ipcc_saved_config;
+static uint32_t *glink_rx_generation;
+static bool glink_qrtr_dispatching; /* protected by glink_rx_lock */
 static _Atomic bool adsp_hw_up;
 static _Atomic uint16_t glink_gpr_our_cid, glink_gpr_their_cid;
 static _Atomic bool gpr_open_ack;
@@ -99,6 +118,65 @@ static void ipcc_ring(uint32_t client, uint32_t signal)
 	__builtin_arm_dsb(0xf);
 	*(volatile uint32_t *)(ipcc_base + 0xc) = (client << 16) | signal;
 	__builtin_arm_dsb(0xf);
+}
+
+static void
+glink_wake_rx(uint32_t *generation)
+{
+	__atomic_add_fetch(generation, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)generation);
+}
+
+/* K90 annibale_ipcc.c (iola1999, 8df78e8): clear before waking the consumer. */
+static void
+adsp_doorbell_interrupt(void *context, __unused uint32_t intid)
+{
+	uint32_t *generation = context;
+	bool pending = false;
+	for (unsigned i = 0; i < 32; i++) {
+		uint32_t id = *(volatile uint32_t *)(ipcc_base + IPCC_RECV_ID);
+		if (id == UINT32_MAX) break;
+		*(volatile uint32_t *)(ipcc_base + IPCC_RECV_CLEAR) = id;
+		__builtin_arm_dsb(0xf);
+		pending |= id == IPCC_ADSP_GLINK;
+	}
+	if (pending) glink_wake_rx(generation);
+}
+
+bool
+ace6_adsp_glink_watch(uint32_t *generation)
+{
+	if (!adsp_hw_up || adsp_doorbell_attached) return false;
+	/* The audio worker also services work left by a synchronous GPR poll. */
+	lck_mtx_lock(&glink_rx_lock);
+	glink_rx_generation = generation;
+	lck_mtx_unlock(&glink_rx_lock);
+	/* Use explicit clear, as in qcom-ipcc. Restore the firmware mode on return. */
+	volatile uint32_t *config = (volatile uint32_t *)(ipcc_base + IPCC_CONFIG);
+	ipcc_saved_config = *config;
+	*config = ipcc_saved_config & ~IPCC_CLEAR_ON_RECV_READ;
+	__builtin_arm_dsb(0xf);
+	if (gic_v3_spi_attach(IPCC_INTID, false, adsp_doorbell_interrupt, generation) != KERN_SUCCESS) {
+		*config = ipcc_saved_config;
+		__builtin_arm_dsb(0xf);
+		return false;
+	}
+	*(volatile uint32_t *)(ipcc_base + IPCC_RECV_ENABLE) = IPCC_ADSP_GLINK;
+	__builtin_arm_dsb(0xf);
+	adsp_doorbell_attached = true;
+	return true;
+}
+
+static void
+adsp_doorbell_unwatch(void)
+{
+	if (!adsp_doorbell_attached) return;
+	*(volatile uint32_t *)(ipcc_base + IPCC_RECV_DISABLE) = IPCC_ADSP_GLINK;
+	__builtin_arm_dsb(0xf);
+	gic_v3_spi_detach(IPCC_INTID);
+	*(volatile uint32_t *)(ipcc_base + IPCC_CONFIG) = ipcc_saved_config;
+	__builtin_arm_dsb(0xf);
+	adsp_doorbell_attached = false;
 }
 
 static bool smem_peek(uint32_t offset, void *to, uint32_t size)
@@ -186,7 +264,9 @@ static bool glink_send_cmd2(uint16_t cmd, uint16_t p1, uint32_t p2)
 static bool glink_send_open(uint16_t cid, const char *name)
 {
 	uint8_t pkt[32] = { 0 };
-	uint16_t nlen = (uint16_t)(strlen(name) + 1), cmd = GLINK_OPEN;
+	size_t length = strlen(name) + 1;
+	if (length > sizeof(pkt) - 8) return false;
+	uint16_t nlen = (uint16_t)length, cmd = GLINK_OPEN;
 	memcpy(pkt + 0, &cmd, 2);
 	memcpy(pkt + 2, &cid, 2);
 	memcpy(pkt + 4, &nlen, 2);
@@ -380,20 +460,22 @@ static void glink_qrtr_announce_intents(void)
 	}
 }
 
+#include "ace6_adsp_fastrpc.inc"
+
 static void glink_poll_rx(void)
 {
-	uint8_t *router_packet = NULL;
 	uint32_t router_bytes = 0;
 	bool attach_router = false;
 	lck_mtx_lock(&glink_rx_lock);
-	if (!glink_their_q) {
+	if (!glink_their_q || glink_qrtr_dispatching) {
 		lck_mtx_unlock(&glink_rx_lock);
 		return;
 	}
 	uint32_t r = 0, w = 0;
 	smem_peek(glink_their_read_at, &r, 4);
 	smem_peek(glink_their_write_at, &w, 4);
-	for (unsigned frames = 0; frames < 256 && r != w && r < glink_their_q_size &&
+	unsigned frames = 0;
+	for (; frames < 256 && r != w && r < glink_their_q_size &&
 	    w < glink_their_q_size && ((r | w) & 7u) == 0; frames++) {
 		uint32_t available = (w + glink_their_q_size - r) % glink_their_q_size;
 		uint32_t w0 = glink_q_read32(glink_their_q, glink_their_q_size, r);
@@ -401,7 +483,9 @@ static void glink_poll_rx(void)
 		uint16_t cmd = (uint16_t)w0, cid = (uint16_t)(w0 >> 16);
 		bool audio = cid != 0 && cid == glink_gpr_their_cid;
 		bool router = cid != 0 && cid == qrtr_remote_cid;
-		struct glink_intent_pool *intents = audio ? &glink_gpr_intents : router ? &glink_qrtr_intents : NULL;
+		bool rpc = cid != 0 && cid == frpc_remote_cid;
+		struct glink_intent_pool *intents = audio ? &glink_gpr_intents : router ? &glink_qrtr_intents :
+		    rpc ? &frpc_intents : NULL;
 		uint32_t step = 8;
 		if (cmd == GLINK_VERSION) {
 			glink_send_cmd2(GLINK_VERSION_ACK, MIN(cid, 1), w1 & 1u);
@@ -409,19 +493,25 @@ static void glink_poll_rx(void)
 			uint32_t length = w1 & 0xffffu;
 			step += roundup(length, 8);
 			if (step > available) break;
-			if (!gpr_closing && cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR"))) {
-				char name[sizeof("adsp_apps")] = {0};
+			if (!gpr_closing && cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR") ||
+			    (frpc_enabled && length == sizeof(FRPC_CHAN)))) {
+				char name[sizeof(FRPC_CHAN)] = {0};
 				for (uint32_t i = 0; i < length; i++) {
 					smem_peek(glink_their_q + ((r + 8 + i) % glink_their_q_size), &name[i], 1);
 				}
-				if (memcmp(name, "adsp_apps", sizeof(name)) == 0 &&
+				if (memcmp(name, "adsp_apps", sizeof("adsp_apps")) == 0 &&
 				    glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) {
 					glink_gpr_their_cid = cid;
 					if (!glink_gpr_our_cid && glink_send_open(2, name)) glink_gpr_our_cid = 2;
 				} else if (memcmp(name, "IPCRTR", sizeof("IPCRTR")) == 0 &&
 				    glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) {
 					qrtr_remote_cid = cid;
-				if (!qrtr_open_sent) qrtr_open_sent = glink_send_open(ADSP_QRTR_CID, name);
+					if (!qrtr_open_sent) qrtr_open_sent = glink_send_open(ADSP_QRTR_CID, name);
+				} else if (frpc_enabled && !frpc_stop_requested && !frpc_remote_cid &&
+				    length == sizeof(FRPC_CHAN) && memcmp(name, FRPC_CHAN, length) == 0) {
+					if (!glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) break;
+					frpc_remote_cid = cid;
+					frpc_wake_worker();
 				}
 			}
 		} else if (!gpr_closing && cmd == GLINK_OPEN_ACK && cid && cid == glink_gpr_our_cid) {
@@ -430,11 +520,21 @@ static void glink_poll_rx(void)
 		} else if (cmd == GLINK_OPEN_ACK && cid == ADSP_QRTR_CID) {
 			if (!qrtr_open_ack) glink_qrtr_announce_intents();
 			qrtr_open_ack = true;
+		} else if (cmd == GLINK_OPEN_ACK && cid == FRPC_CID && frpc_open_sent) {
+			frpc_open_ack = true;
+			frpc_wake_worker();
+		} else if (cmd == GLINK_CLOSE_ACK && cid == FRPC_CID) {
+			frpc_close_ack = true;
 		} else if (cmd == GLINK_CLOSE) {
 			if (!glink_send_cmd2(GLINK_CLOSE_ACK, cid, 0)) break;
 			if (audio) {
 				glink_gpr_their_cid = 0;
 				adsp_hw_up = false;
+			}
+			if (rpc) {
+				frpc_remote_cid = 0;
+				frpc_peer_closed = true;
+				frpc_wake_worker();
 			}
 			if (router) {
 				qrtr_ready = false;
@@ -450,11 +550,14 @@ static void glink_poll_rx(void)
 				uint32_t id = glink_q_read32(glink_their_q, glink_their_q_size, r + 12 + 8 * i);
 				glink_add_their_intent(intents, id, size);
 			}
+			if (rpc) frpc_wake_worker();
 		} else if (cmd == GLINK_RX_INTENT_REQ) {
 			/* The graph's incoming events fit the eight resident 2 KiB intents. */
-			glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, cid, 0);
+			if (rpc) frpc_intent_request(w1);
+			else glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, cid, 0);
 		} else if (cmd == GLINK_RX_DONE || cmd == GLINK_DONE_REUSE) {
 			if (intents) glink_complete_their_intent(intents, w1, cmd == GLINK_DONE_REUSE);
+			if (rpc && cmd == GLINK_DONE_REUSE) frpc_wake_worker();
 		} else if (cmd == GLINK_TX_DATA || cmd == GLINK_TX_DATA_CONT) {
 			if (available < 16) break;
 			uint32_t chunk = glink_q_read32(glink_their_q, glink_their_q_size, r + 8);
@@ -462,6 +565,7 @@ static void glink_poll_rx(void)
 			if (chunk > available - 16) break;
 			step = 16 + roundup(chunk, 8);
 			if (step > available) break;
+			if (rpc) frpc_receive(cmd, w1, r, chunk, left);
 			if (audio && w1 >= 1 && w1 <= 8) {
 				if (cmd == GLINK_TX_DATA) {
 					gpr_rx.used = 0;
@@ -493,11 +597,7 @@ static void glink_poll_rx(void)
 						smem_peek(glink_their_q + ((r + 16 + i) % glink_their_q_size), &qrtr_rx.data[qrtr_rx.used + i], 1);
 					}
 					qrtr_rx.used += chunk;
-					if (!left) {
-						router_bytes = qrtr_rx.used;
-						router_packet = kalloc_data(router_bytes, Z_WAITOK);
-						if (router_packet) memcpy(router_packet, qrtr_rx.data, router_bytes);
-					}
+					if (!left) router_bytes = qrtr_rx.used;
 				}
 				if (!left) {
 					glink_send_cmd2(GLINK_DONE_REUSE, ADSP_QRTR_CID, w1);
@@ -521,15 +621,25 @@ static void glink_poll_rx(void)
 			qrtr_ready = true;
 			attach_router = true;
 		}
-		if (attach_router || router_packet) break;
+		if (attach_router || router_bytes) break;
 		smem_peek(glink_their_write_at, &w, 4);
 	}
-	lck_mtx_unlock(&glink_rx_lock);
-	if (attach_router) annibale_qrtr_attach_node(ADSP_QRTR_NODE, glink_qrtr_send);
-	if (router_packet) {
-		annibale_qrtr_input(router_packet, router_bytes);
-		kfree_data(router_packet, router_bytes);
+	/* Keep delivery ordered across the audio worker and synchronous GPR polls.
+	 * The RX gate also keeps the reassembly buffer owned until QRTR returns. */
+	bool dispatch = attach_router || router_bytes;
+	glink_qrtr_dispatching = dispatch;
+	if (dispatch) {
+		lck_mtx_unlock(&glink_rx_lock);
+		if (attach_router) annibale_qrtr_attach_node(ADSP_QRTR_NODE, glink_qrtr_send);
+		if (router_bytes) annibale_qrtr_input(qrtr_rx.data, router_bytes);
+		lck_mtx_lock(&glink_rx_lock);
+		glink_qrtr_dispatching = false;
+		smem_peek(glink_their_write_at, &w, 4);
 	}
+	/* A single IPCC indication can cover multiple frames in the shared ring. */
+	if ((dispatch || frames == 256) && r != w && glink_rx_generation)
+		glink_wake_rx(glink_rx_generation);
+	lck_mtx_unlock(&glink_rx_lock);
 }
 static bool glink_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words)
@@ -796,6 +906,7 @@ void
 ace6_adsp_glink_close(void)
 {
 	glink_close_audio();
+	adsp_doorbell_unwatch();
 	qrtr_ready = false;
 	if (qrtr_attached) annibale_qrtr_attach_node(ADSP_QRTR_NODE, NULL);
 	while (glink_qrtr_intents.head) {

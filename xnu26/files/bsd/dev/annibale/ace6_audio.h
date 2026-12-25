@@ -75,6 +75,10 @@ extern const struct ace6_audio_transport ace6_adsp_transport;
 bool ace6_adsp_glink_open(vm_offset_t smem, vm_offset_t ipcc, uint32_t desc,
     uint32_t tx, uint32_t tx_size, uint32_t rx, uint32_t rx_size);
 bool ace6_adsp_glink_poll(void);
+bool ace6_adsp_glink_watch(uint32_t *generation);
+void ace6_motion_start(void);
+void ace6_motion_poll(void);
+void ace6_motion_stop(void);
 void ace6_adsp_glink_abort(void);
 void ace6_adsp_glink_close(void);
 bool ace6_adsp_sysmon_stop(bool (*shutdown_ack)(void));
@@ -83,5 +87,12 @@ void ace6_adsp_speaker_stop(void);
 bool ace6_adsp_speaker_can_return(void);
 void annibale_audio_amp_release(void);
 void ace6_audio_playback_release(void);
+
+/* FastRPC is opt-in with ace6_motion=1. Its private context has two invoke slots. */
+#define ACE6_FASTRPC_SLOT_BYTES 0x20000u
+void ace6_adsp_fastrpc_start(void);
+void ace6_adsp_fastrpc_stop(void);
+bool ace6_fastrpc_dma_start(vm_offset_t *memory, uint64_t *iova);
+bool ace6_motion_service_online(void);
 
 #endif
