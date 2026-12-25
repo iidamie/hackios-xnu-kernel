@@ -3,8 +3,10 @@
 #include <IOKit/IOBSD.h>
 #include <kern/locks.h>
 #include <kern/task.h>
+#include <libkern/c++/OSData.h>
 #include <sys/ace6_sensors.h>
 #include <sys/errno.h>
+#include <sys/systm.h>
 OSDefineMetaClassAndStructors(Ace6AmbientLight, IOService);
 
 static Ace6AmbientLight *ambientLight;
@@ -12,6 +14,35 @@ static Ace6AmbientLight *hidNode;
 static task_t hidOwner;
 static LCK_GRP_DECLARE(alsLockGroup, "ace6-als");
 static LCK_MTX_DECLARE(alsLock, &alsLockGroup);
+static TUNABLE(uint32_t, stockBrightnessProfile, "blp", 0);
+
+/*
+ * 23G90 AABC::open parses the six four-float arrays from the registry entry
+ * matched by the ALS HID ID. Each array pair defines a three-segment curve.
+ * Fit the stock PLQ110 expressiveness spline in the AA605 DCS range. All
+ * three profile slots use the same stock baseline; AABC owns user learning.
+ */
+static void
+publishBrightnessProfile(IOService *sensor)
+{
+	static constexpr float lux[] = { 0.0f, 25.5f, 3800.0f, 6276.0f };
+	static constexpr float nits[] = { 2.5f, 79.08f, 431.76f, 560.365f };
+	auto *luxData = OSData::withBytes(lux, sizeof(lux));
+	auto *nitsData = OSData::withBytes(nits, sizeof(nits));
+	uint32_t supported = 1;
+	if (!luxData || !nitsData ||
+	    !sensor->setProperty("low-curve-lux-points", luxData) ||
+	    !sensor->setProperty("low-curve-nits-points", nitsData) ||
+	    !sensor->setProperty("med-curve-lux-points", luxData) ||
+	    !sensor->setProperty("med-curve-nits-points", nitsData) ||
+	    !sensor->setProperty("high-curve-lux-points", luxData) ||
+	    !sensor->setProperty("high-curve-nits-points", nitsData) ||
+	    !sensor->setProperty("support-custom-curve", &supported, sizeof(supported))) {
+		IOLog("ace6-env: cannot publish the AA605 automatic brightness profile\n");
+	}
+	OSSafeReleaseNULL(luxData);
+	OSSafeReleaseNULL(nitsData);
+}
 
 static bool
 removeHIDNode()
@@ -39,8 +70,12 @@ makeLightNode(IOService *provider, uint64_t hidID)
 	    (hidID ? (!sensor->initHIDRegistryID(hidID) ||
 	    !sensor->setProperty("supports-float-lux", &supportsFloatLux, sizeof(supportsFloatLux))) :
 	    (!sensor->setProperty("PrimaryUsagePage", HID_PAGE_APPLE_VENDOR, 32) ||
-	    !sensor->setProperty("PrimaryUsage", HID_USAGE_APPLE_ALS, 32))) ||
-	    !sensor->attach(provider)) {
+	    !sensor->setProperty("PrimaryUsage", HID_USAGE_APPLE_ALS, 32)))) {
+		sensor->release();
+		return nullptr;
+	}
+	if (hidID && stockBrightnessProfile == 1) publishBrightnessProfile(sensor);
+	if (!sensor->attach(provider)) {
 		sensor->release();
 		return nullptr;
 	}

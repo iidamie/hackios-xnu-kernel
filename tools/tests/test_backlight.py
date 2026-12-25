@@ -62,10 +62,13 @@ def function(source, name):
 
 
 def extract(source):
-    definitions = '#include "MiniAce6PanelBacklight.h"\n'
+    definitions = '#include "Ace6PanelLuminance.h"\n'
     definitions += "\n".join(re.findall(r"(?m)^#define kBL[^\n]+", source)) + "\n"
-    table_start = source.index("static const uint32_t kBLMarketingMilliNits[]")
-    definitions += source[table_start:source.index(";", table_start) + 1] + "\n"
+    table = "static const uint32_t kBLMarketingMilliNits[]"
+    if table in source:
+        definitions = definitions.replace("Ace6PanelLuminance.h", "MiniAce6PanelBacklight.h")
+        table_start = source.index(table)
+        definitions += source[table_start:source.index(";", table_start) + 1] + "\n"
     state_start = source.index("static struct {")
     state_end = block_end(source, source.index("{", state_start))
     state_end = source.index(";", state_end) + 1
@@ -81,7 +84,10 @@ def extract(source):
     for helper in ("bl_millinits", "bl_dbv"):
         if f"\n{helper}(" in source:
             definitions += function(source, helper)
-    return definitions + function(source, "fixed_nits") + source[state_start:state_end] + "\n" + "\n".join(
+    definitions += function(source, "fixed_nits")
+    if "\nbl_fixed_to_millinits(" in source:
+        definitions += function(source, "bl_fixed_to_millinits")
+    return definitions + source[state_start:state_end] + "\n" + "\n".join(
         function(source, name) for name in names
     )
 
@@ -93,8 +99,8 @@ def replace(source, before, after):
 
 
 def mutations(source):
-    plain = "millinits = (n16 < kBLMilliNitsMax / 1000 ? n16 : kBLMilliNitsMax / 1000) * 1000;"
-    fixed = "millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;"
+    plain = "millinits = n16 <= kBLMilliNitsMax / 1000 ? n16 * 1000 : kBLMilliNitsMax;"
+    fixed = "millinits = bl_fixed_to_millinits(n16);"
     linear = (
         "\tif (slider_moved) {\n"
         "\t\tmillinits = kBLMilliNitsMin + slider_pos * (kBLMilliNitsMax - kBLMilliNitsMin) / 65536;\n"
@@ -116,7 +122,7 @@ def mutations(source):
         "physical_priority_removed": source.replace('db_dict->getObject("NitsPhysical")', 'db_dict->getObject("TEMP")').replace(
             'db_dict->getObject("Nits")', 'db_dict->getObject("NitsPhysical")').replace(
             'db_dict->getObject("TEMP")', 'db_dict->getObject("Nits")'),
-        "plain_wrong_scale": replace(source, plain, plain[:-5] + "100;"),
+        "plain_wrong_scale": replace(source, plain, plain.replace("n16 * 1000", "n16 * 100")),
         "fixed_uses_plain": replace(source, fixed, plain),
         "plain_clamp_removed": replace(source, plain, "millinits = n16 * 1000;"),
         "fixed_clamp_removed": replace(source, fixed, "millinits = n16 * 1000 >> 16;"),
@@ -134,7 +140,7 @@ def mutations(source):
         "slider_tracking_removed": replace(source, "if (diff >= 64)", "if (false)"),
         "slider_clamp_removed": replace(source, "slider_pos = pos > 65536 ? 65536 : pos;", "slider_pos = pos;"),
         "nvram_level_trusted": replace(source,
-            "*panel_v_out = (uint32_t) (v >= kBLValueMin && v <= kBLValueMax && bl_millinits(v) == millinits ? v : bl_dbv(millinits));",
+            "*panel_v_out = (uint32_t) calibrated_v;",
             "*panel_v_out = (uint32_t) v;"),
         "nvram_nits_range_unchecked": replace(source,
             "if (millinits < kBLMilliNitsMin || millinits > kBLMilliNitsMax) {\n\t\treturn false;\n\t}", ""),

@@ -13,8 +13,9 @@ MOCK = r'''
 #define OSDeclareDefaultStructors(type) static_assert(true)
 #define OSDefineMetaClassAndStructors(type, base) static_assert(true)
 #define OSTypeAlloc(type) new type
-#define OSSafeReleaseNULL(node) do { (node)->release(); (node) = nullptr; } while (0)
+#define OSSafeReleaseNULL(node) do { if (node) (node)->release(); (node) = nullptr; } while (0)
 #define IOLog(...) ((void)0)
+#define TUNABLE(type, name, bootarg, fallback) type name = fallback
 #define LCK_GRP_DECLARE(name, desc) int name
 #define LCK_MTX_DECLARE(name, group) int name = *group
 enum { kIOServiceRequired = 1, kIOServiceSynchronous = 2 };
@@ -27,6 +28,7 @@ static constexpr uint64_t secondID = firstID + 1;
 static unsigned registrations, terminations, releases;
 static uint64_t collision;
 static bool failStart, failTermination, failFloatLuxProperty;
+static bool failProfileProperty;
 static task_t current_task() { return caller; }
 static bool IOTaskHasEntitlement(task_t task, const char *name) {
     assert(!std::strcmp(name, "com.apple.private.hid.client.event-dispatch"));
@@ -39,10 +41,22 @@ static void lck_mtx_lock(int *lock) { assert((*lock)++ == 0); }
 static void lck_mtx_unlock(int *lock) { assert((*lock)-- == 1); }
 
 struct Match { uint64_t id; void release() { delete this; } };
+struct OSData {
+    float points[4];
+    static OSData *withBytes(const void *bytes, unsigned length) {
+        assert(length == 4 * sizeof(float));
+        auto *data = new OSData;
+        std::memcpy(data->points, bytes, length);
+        return data;
+    }
+    void release() { delete this; }
+};
 struct IOService {
     uint64_t id = 0;
     unsigned properties = 0;
     bool floatLux = false;
+    unsigned profileArrays = 0;
+    bool profileEnabled = false;
     bool attached = false;
     static IOService *getResourceService() { static IOService resources; return &resources; }
     static Match *registryEntryIDMatching(uint64_t id) { return new Match{id}; }
@@ -51,14 +65,30 @@ struct IOService {
     }
     bool init() { return true; }
     bool setProperty(const char *, unsigned, unsigned) { properties++; return true; }
+    bool setProperty(const char *key, OSData *data) {
+        assert(id && !attached && std::strstr(key, "-curve-"));
+        const auto &points = data->points;
+        for (unsigned i = 1; i < 4; ++i) assert(points[i] > points[i-1]);
+        if (std::strstr(key, "-lux-")) assert(points[0] == 0.0f && points[3] == 6276.0f);
+        else assert(points[0] == 2.5f && points[3] == 560.365f);
+        if (failProfileProperty && profileArrays == 3) return false;
+        profileArrays++;
+        return true;
+    }
     bool setProperty(const char *key, void *bytes, unsigned length) {
-        assert(id && !attached && !std::strcmp(key, "supports-float-lux"));
+        assert(id && !attached);
         uint32_t supported = 0;
         assert(length == sizeof(supported));
         std::memcpy(&supported, bytes, length);
         assert(supported == 1);
-        if (failFloatLuxProperty) return false;
-        floatLux = true;
+        if (!std::strcmp(key, "support-custom-curve")) {
+            assert(profileArrays == 6);
+            profileEnabled = true;
+        } else {
+            assert(!std::strcmp(key, "supports-float-lux"));
+            if (failFloatLuxProperty) return false;
+            floatLux = true;
+        }
         return true;
     }
     bool attach(IOService *provider) { assert(provider); attached = true; return true; }
@@ -109,6 +139,7 @@ int main() {
     failStart = false;
     assert(ace6_ambient_light_bind_hid(firstID, true) == 0);
     assert(ace6_ambient_light_bind_hid(firstID, true) == 0);
+    assert(!hidNode->profileArrays && !hidNode->profileEnabled);
     assert(registrations == 2 && first.references == 1);
     ace6_ambient_light_publish(false);
     assert(!terminations && first.references == 1);
@@ -119,21 +150,32 @@ int main() {
     failTermination = true;
     assert(ace6_ambient_light_bind_hid(secondID, true) == EBUSY && first.references == 1);
     failTermination = false;
+    stockBrightnessProfile = 1;
     assert(ace6_ambient_light_bind_hid(secondID, true) == 0);
+    assert(hidNode->profileArrays == 6 && hidNode->profileEnabled);
     assert(registrations == 3 && !first.references && second.references == 1);
     second.active = false;
     ace6_ambient_light_publish(true);
     assert(!second.references && !hidNode && ambientLight);
     ace6_ambient_light_stop();
     assert(!ambientLight && !hidNode && releases == 6);
+    caller = &first;
+    first.active = true;
+    failProfileProperty = true;
+    ace6_ambient_light_publish(true);
+    assert(ace6_ambient_light_bind_hid(firstID, true) == 0);
+    assert(hidNode->floatLux && hidNode->profileArrays == 3 && !hidNode->profileEnabled);
+    ace6_ambient_light_stop();
+    assert(!first.references && !ambientLight && !hidNode);
 }
 '''
 
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
-    for name in ('IOKit/IOService.h', 'IOKit/IOBSD.h', 'kern/locks.h', 'kern/task.h', 'sys/ioccom.h'):
+    for name in ('IOKit/IOService.h', 'IOKit/IOBSD.h', 'kern/locks.h', 'kern/task.h',
+                 'libkern/c++/OSData.h', 'sys/ioccom.h', 'sys/systm.h'):
         path = tmp / name
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(MOCK if name == 'IOKit/IOService.h' else '')
     fixture = tmp / 'test.cpp'
     fixture.write_text(f'#include "{DRIVER}"\n' + CHECKS)
@@ -143,4 +185,4 @@ with TemporaryDirectory() as directory:
                         '-fsanitize=address,undefined', '-I', str(tmp), '-I', str(ROOT / 'xnu26/files/bsd'),
                         str(fixture), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
-        print(f'{compiler}: ALS float precision, identity, collisions, ownership, SSC reset and teardown passed')
+        print(f'{compiler}: ALS float precision, AA605 curve properties, ownership, SSC reset and teardown passed')
