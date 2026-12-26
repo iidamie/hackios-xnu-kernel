@@ -133,8 +133,8 @@ battery_start(void)
 	battery.sdp_gear.valid = false;
 	battery.charge_policy = mode == ACE6_BATTERY_SN28_CHARGE_POLICY || battery.sdp_qualify;
 	if (!ace6_adsp_pmic_start(battery.usb_only)) return false;
-	if (battery.sdp_qualify && !ace6_usbdischg_start())
-		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO probe unavailable\n");
+	if (battery.sdp_qualify && !ace6_usbdischg_start(battery.native_policy))
+		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO not ready\n");
 	if (battery.sdp_qualify && !ace6_usbtemp_start())
 		hakios_tl("ace6-battery: SDP connector ADC unavailable\n");
 	return true;

@@ -12,7 +12,7 @@ struct fake_sdam {
 	unsigned starts, acknowledgments;
 	uint64_t conversion_at;
 	unsigned conversion_us;
-	bool fault, ignore_ack;
+	bool fault, ignore_ack, slot_eoc_only;
 	int fail_read, fail_write;
 };
 
@@ -37,7 +37,8 @@ read_sdam(void *ctx, uint8_t reg, uint8_t *bytes, unsigned count)
 	if (reg == sdam->fail_read) return false;
 	if (sdam->conversion_at && elapsed >= sdam->conversion_at) {
 		sdam->conversion_at = 0;
-		sdam->reg[ACE6_ADC_STATUS] = sdam->fault ? ACE6_ADC_FAULT : ACE6_ADC_DONE;
+		sdam->reg[ACE6_ADC_STATUS] = sdam->fault ? ACE6_ADC_FAULT :
+		    sdam->slot_eoc_only ? 0 : ACE6_ADC_DONE;
 		sdam->reg[ACE6_ADC_EOC] |= sdam->fault ? 0 : 1;
 		sdam->reg[ACE6_ADC_ERRORS] |= sdam->fault ? 1 : 0;
 		sdam->reg[ACE6_ADC_DATA] = sdam->reg[ACE6_ADC_SID + 5];
@@ -106,6 +107,11 @@ test_adc(void)
 	assert(sdam.starts == 1 && sdam.acknowledgments == 2 && sdam.reg[ACE6_ADC_EOC] == 4);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
 	assert(ace6_adc_read_code(&io, 0x4b, &code) == ACE6_ADC_INVALID && sdam.starts == 2);
+
+	io = adc_io(&sdam);
+	sdam.slot_eoc_only = true;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+	assert(!io.pending && sdam.starts == 1 && sdam.acknowledgments == 1);
 
 	io = adc_io(&sdam);
 	sdam.reg[ACE6_ADC_HS] = 0x80;

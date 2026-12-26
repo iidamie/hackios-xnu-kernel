@@ -14,6 +14,18 @@ test_identity_and_states(void)
 	assert(ACE6_PM8550VS_J_GPIO6_PPID == 0x98d);
 	assert(ace6_pmic_gpio_identity_valid(&state));
 	assert(ace6_pmic_gpio_output_valid(&state, false));
+	state.mode = 0;
+	state.pull = 4;
+	assert(ace6_pmic_gpio_inactive(&state));
+	assert(!ace6_pmic_gpio_output_valid(&state, false));
+	state.rt_sts = 1;
+	assert(!ace6_pmic_gpio_inactive(&state));
+	state.rt_sts = 0;
+	state.source = 0x80;
+	assert(!ace6_pmic_gpio_inactive(&state));
+	state.source = 0;
+	state.mode = 2;
+	state.pull = 5;
 	state.out_ctl = 3;
 	assert(!ace6_pmic_gpio_output_valid(&state, false));
 	state.out_ctl = 1;

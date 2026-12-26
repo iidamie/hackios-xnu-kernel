@@ -50,10 +50,10 @@ static uint32_t set_value;
 static bool fresh_gauge;
 static bool monitor_active;
 static struct ace6_usbtemp_status connector;
-static bool discharge_readable, discharge_active;
+static bool discharge_readable, discharge_active, discharge_configured;
 bool ace6_usbtemp_start(void) { return true; }
 void ace6_usbtemp_stop(void) { ace6_usbtemp_invalidate(); }
-bool ace6_usbdischg_start(void) { return true; }
+bool ace6_usbdischg_start(bool configure) { discharge_configured = configure; return true; }
 void ace6_usbdischg_stop(void) {}
 bool ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state)
 {
@@ -609,6 +609,7 @@ test_sdp_poll(void)
     discharge_readable = true;
     discharge_active = false;
     assert(battery_enabled() && battery_start());
+    assert(!discharge_configured);
     poll();
     input_round(1);
     respond(ACE6_USB_PORT_LIMIT, 500000);
@@ -885,6 +886,7 @@ static void test_native_sdp(void)
     connector = (struct ace6_usbtemp_status){ .fresh = true };
     discharge_active = false;
     assert(battery_enabled() && battery_start() && battery.cv_available);
+    assert(discharge_configured);
     poll();
     input_round(1);
     respond(ACE6_USB_PORT_LIMIT, 500000);

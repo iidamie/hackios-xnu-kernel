@@ -52,6 +52,12 @@ ace6_pmic_gpio_identity_valid(const struct ace6_pmic_gpio_state *state)
 }
 
 static inline bool
+ace6_pmic_gpio_inactive(const struct ace6_pmic_gpio_state *state)
+{
+	return ace6_pmic_gpio_identity_valid(state) && state->source == 0 && (state->rt_sts & 1) == 0;
+}
+
+static inline bool
 ace6_pmic_gpio_output_valid(const struct ace6_pmic_gpio_state *state, bool high)
 {
 	return ace6_pmic_gpio_identity_valid(state) &&

@@ -116,9 +116,20 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 
 	lck_mtx_lock(&usbtemp_lock);
 	if (active && (uintptr_t)tag == generation) {
-		if (result != previous_result && result != ACE6_ADC_OK)
+		if (result != previous_result && result != ACE6_ADC_OK) {
 			hakios_tl("ace6-usbtemp: ADC5 channel=%#x result=%d pending=%d raw=%#x/%#x\n",
 			    channel, result, adc.pending, left, right);
+			if (result == ACE6_ADC_TIMEOUT) {
+				uint8_t hs_status[2], eoc, errors, request;
+				if (usbtemp_adc_read(NULL, ACE6_ADC_HS, hs_status, sizeof(hs_status)) &&
+				    usbtemp_adc_read(NULL, ACE6_ADC_EOC, &eoc, 1) &&
+				    usbtemp_adc_read(NULL, ACE6_ADC_ERRORS, &errors, 1) &&
+				    usbtemp_adc_read(NULL, ACE6_ADC_REQUEST, &request, 1)) {
+					hakios_tl("ace6-usbtemp: ADC5 timeout hs=%#x status=%#x eoc=%#x errors=%#x request=%#x\n",
+					    hs_status[0], hs_status[1], eoc, errors, request);
+				}
+			}
+		}
 		previous_result = result;
 		valid = result == ACE6_ADC_OK && now - started_at < ACE6_USBTEMP_MONITOR_MS * 1000;
 		const int16_t ntc[] = { pair[0].celsius, pair[1].celsius };

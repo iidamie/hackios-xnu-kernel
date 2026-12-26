@@ -113,7 +113,9 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 			}
 			return ACE6_ADC_CONVERSION_FAULT;
 		}
-		if ((status & ACE6_ADC_DONE) && (eoc & 1)) {
+		/* The stock polling path uses the immediate slot's latched EOC.
+		 * STATUS1.EOC is checked by its interrupt handler, not by the poll. */
+		if (eoc & 1) {
 			uint8_t data[2];
 			bool read = io->read(io->ctx, ACE6_ADC_DATA, data, sizeof(data));
 			result = ace6_adc_clear_slot(io, eoc, errors);

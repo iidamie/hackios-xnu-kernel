@@ -11,8 +11,8 @@ struct ace6_usbdischg_state {
 	struct ace6_pmic_gpio_state gpio;
 };
 
-/* Read the PM8550VS GPIO6 state without changing the pin. */
-bool ace6_usbdischg_start(void);
+/* Map PM8550VS GPIO6. The native policy also applies the stock inactive pinctrl state. */
+bool ace6_usbdischg_start(bool configure);
 void ace6_usbdischg_stop(void);
 bool ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state);
 

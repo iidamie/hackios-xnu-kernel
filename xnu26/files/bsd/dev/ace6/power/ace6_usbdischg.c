@@ -65,22 +65,44 @@ ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state)
 	return current.identity_valid;
 }
 
+static bool
+usbdischg_apply(struct ace6_usbdischg_state *state, bool high)
+{
+	if (!state->writable || !state->identity_valid) return false;
+	if (ace6_pmic_gpio_output_valid(&state->gpio, high)) return true;
+	struct ace6_pmic_gpio_write plan[6];
+	unsigned count = ace6_pmic_gpio_output_plan(high, plan);
+	for (unsigned i = 0; i < count; i++) {
+		uint8_t value = plan[i].value;
+		if (!usbdischg_transfer(true, plan[i].reg, &value, 1)) return false;
+		uint8_t readback = 0;
+		if (!usbdischg_transfer(false, plan[i].reg, &readback, 1) || readback != value) return false;
+	}
+	return ace6_usbdischg_snapshot(state) && ace6_pmic_gpio_output_valid(&state->gpio, high);
+}
+
 bool
-ace6_usbdischg_start(void)
+ace6_usbdischg_start(bool configure)
 {
 	const struct hakios_board *board = hakios_board();
 	if (!board || strcmp(board->name, "ace6") != 0) return false;
-	if (gpio_read) return ace6_usbdischg_snapshot(&current);
-	unsigned channel;
-	if (!ace6_power_spmi_map(ACE6_PM8550VS_J_GPIO6_PPID, &observer_map, &gpio_write, &channel)) {
-		hakios_tl("ace6-usbdischg: PM8550VS SID9 GPIO6 PPID %#x unavailable\n",
-		    ACE6_PM8550VS_J_GPIO6_PPID);
-		return false;
+	if (!gpio_read) {
+		unsigned channel;
+		if (!ace6_power_spmi_map(ACE6_PM8550VS_J_GPIO6_PPID, &observer_map, &gpio_write, &channel)) {
+			hakios_tl("ace6-usbdischg: PM8550VS SID9 GPIO6 PPID %#x unavailable\n",
+			    ACE6_PM8550VS_J_GPIO6_PPID);
+			return false;
+		}
+		gpio_read = observer_map + ARB_V7_OBSERVER_CHANNEL * channel;
+		current = (struct ace6_usbdischg_state){ .found = true, .writable = gpio_write != 0, .channel = channel };
 	}
-	gpio_read = observer_map + ARB_V7_OBSERVER_CHANNEL * channel;
-	current = (struct ace6_usbdischg_state){ .found = true, .writable = gpio_write != 0, .channel = channel };
 	struct ace6_usbdischg_state state = current;
 	bool ready = ace6_usbdischg_snapshot(&state);
+	if (configure) {
+		/* oplus_virtual_buck_probe selects dischg_disable after requesting
+		 * GPIO6. Preserve an already asserted discharge path. */
+		ready = ready && ace6_pmic_gpio_inactive(&state.gpio) && usbdischg_apply(&state, false);
+	}
 	hakios_tl("ace6-usbdischg: PM8550VS SID9 GPIO6 APID=%u writable=%d type=%#x subtype=%#x mode=%#x "
 	    "source=%#x enable=%#x rt=%#x vin=%#x pull=%#x out=%#x ready=%d\n", state.channel,
 	    state.writable, state.gpio.type, state.gpio.subtype, state.gpio.mode, state.gpio.source,
@@ -91,19 +113,8 @@ ace6_usbdischg_start(void)
 bool
 ace6_usbdischg_set(bool high)
 {
-	struct ace6_pmic_gpio_write plan[6];
-	struct ace6_usbdischg_state before;
-	if (!gpio_write || !ace6_usbdischg_snapshot(&before)) return false;
-	if (ace6_pmic_gpio_output_valid(&before.gpio, high)) return true;
-	unsigned count = ace6_pmic_gpio_output_plan(high, plan);
-	for (unsigned i = 0; i < count; i++) {
-		uint8_t value = plan[i].value;
-		if (!usbdischg_transfer(true, plan[i].reg, &value, 1)) return false;
-		uint8_t readback = 0;
-		if (!usbdischg_transfer(false, plan[i].reg, &readback, 1) || readback != value) return false;
-	}
-	struct ace6_usbdischg_state after;
-	return ace6_usbdischg_snapshot(&after) && ace6_pmic_gpio_output_valid(&after.gpio, high);
+	struct ace6_usbdischg_state state;
+	return gpio_write && ace6_usbdischg_snapshot(&state) && usbdischg_apply(&state, high);
 }
 
 void
