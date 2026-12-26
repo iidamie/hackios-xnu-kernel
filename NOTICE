@@ -8,6 +8,8 @@ In the repository:
 - REDMI K90 HakiOS (iola1999/hackios-xnu-kernel at 80ace494a74bba8ea6f76c5cafd75cf1da564b60).
   Ace 6 adapts its AudioReach playback, PCM protection, GLINK/GPR, IPCRTR and TFA986x sequencing
   under xnu26/files/bsd/dev/annibale/ under APSL 2.0 (LICENSE.APSL).
+- The shared-cache analysis tools in tools/dsc/ and tools/tests/test-dsc-cache.py come from
+  iola1999/hackios-xnu-kernel at e39199a5dfb9c5777d8d75b21d2375db83d5c065, APSL 2.0 (LICENSE.APSL).
 - PLQ110 board reference (SUlTlUS/hackios-oneplus-ace6-plq110 at 89072c191cee1c3472084d6248ee64d522401175).
   The Ace 6 amplifier wiring and speaker profile follow its board configuration.
   Its MIT notice is retained in devices/ace6/gpu/direct-metal/analysis-tools/PLQ110.LICENSE.

@@ -11,6 +11,7 @@ This supersedes the summary in `NOTICE`, which stays as the short, canonical lis
 | Component | Path | Origin | License | Notes |
 |---|---|---|---|---|
 | XNU modifications | `xnu/hakios.patch`, `xnu/files/`, `drivers/` | derivative of Apple XNU | APSL 2.0 (`LICENSE.APSL`) | base tag `xnu-8796.121.2`, fetched by `xnu/apply.sh` |
+| dyld shared-cache analysis | `tools/dsc/`, `tools/tests/test-dsc-cache.py` | [REDMI K90 HakiOS](https://github.com/iola1999/hackios-xnu-kernel/tree/e39199a5dfb9c5777d8d75b21d2375db83d5c065/tools/dsc) | APSL 2.0 (`LICENSE.APSL`) | host analysis tools and regression tests |
 | libdeflate | `xnu/files/bsd/miscfs/apfs/libdeflate/` | Eric Biggers | MIT | see its `COPYING` |
 | libzbitmap | `xnu/files/bsd/miscfs/apfs/libzbitmap/`, `xnu-deps/build/lzbitmap/` | Corellium LLC (port of eafer/libzbitmap) | GPL-2.0+ OR MIT | used under MIT |
 | LinuxKPI / Linux headers | `wifi/lx/include/linux/`, `wifi/lx/include/net/` | Linux / FreeBSD LinuxKPI | GPL-2.0 (Linux) / BSD-2-Clause (FreeBSD) | small compatibility headers; see each file's notice |
