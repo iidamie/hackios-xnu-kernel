@@ -92,7 +92,7 @@ dictionary_number(OSDictionary * dict, const char * key, uint32_t value)
 static OSDictionary *
 battery_data(const struct hakios_battery_state * b, bool gauge_capacities)
 {
-	OSDictionary * data = OSDictionary::withCapacity(8);
+	OSDictionary * data = OSDictionary::withCapacity(9);
 	OSDictionary * lifetime = OSDictionary::withCapacity(1);
 	if (data == NULL || lifetime == NULL || !data->setObject("LifetimeData", lifetime)) {
 		OSSafeReleaseNULL(data);
@@ -114,16 +114,24 @@ battery_data(const struct hakios_battery_state * b, bool gauge_capacities)
 		dictionary_number(data, "Ace6OplusUISOH", b->gauge_ui_soh_percent);
 	}
 	if (b->cell_qmax_mah[0] != 0 && b->cell_qmax_mah[1] != 0) {
-		/* powerd consumes BatteryData.Qmax as an array of numeric capacities. */
+		/* 23G90 powerd uses the first Qmax element. For this series pack,
+		 * use the lower cell's Qmax as in the stock energy_full property. */
 		OSArray * cells = OSArray::withCapacity(2);
+		OSArray * pack = OSArray::withCapacity(1);
 		OSNumber * first = OSNumber::withNumber(b->cell_qmax_mah[0], 32);
 		OSNumber * second = OSNumber::withNumber(b->cell_qmax_mah[1], 32);
-		if (cells != NULL && first != NULL && second != NULL &&
-		    cells->setObject(first) && cells->setObject(second)) {
-			data->setObject("Qmax", cells);
+		if (first != NULL && second != NULL) {
+			if (cells != NULL && cells->setObject(first) && cells->setObject(second)) {
+				data->setObject("Ace6CellQmax", cells);
+			}
+			OSNumber * limiting = b->cell_qmax_mah[0] <= b->cell_qmax_mah[1] ? first : second;
+			if (pack != NULL && pack->setObject(limiting)) {
+				data->setObject("Qmax", pack);
+			}
 		}
 		OSSafeReleaseNULL(second);
 		OSSafeReleaseNULL(first);
+		OSSafeReleaseNULL(pack);
 		OSSafeReleaseNULL(cells);
 	}
 	return data;

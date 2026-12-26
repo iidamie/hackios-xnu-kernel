@@ -211,7 +211,8 @@ int main()
         assert(detail.numbers.at("Ace6StateOfHealth") == 94);
         assert(detail.numbers.at("Ace6FirstUseDate") == 20240229);
         assert(detail.numbers.at("Ace6OplusUISOH") == 93);
-        assert((detail.arrays.at("Qmax") == std::vector<uint32_t>{3608, 3605}));
+        assert((detail.arrays.at("Qmax") == std::vector<uint32_t>{3605}));
+        assert((detail.arrays.at("Ace6CellQmax") == std::vector<uint32_t>{3608, 3605}));
         assert(detail.dictionaries.at("LifetimeData").numbers.empty());
         assert(dicts.at("ChargerData").numbers.empty());
         assert(service.updates == ++count);
@@ -228,12 +229,18 @@ int main()
     state.gauge_soh_percent = -1;
     state.first_use_yyyymmdd = 0;
     state.gauge_ui_soh_percent = -1;
+    state.cell_qmax_mah[0] = 3605;
+    state.cell_qmax_mah[1] = 3608;
+    service.report(&state);
+    assert((dicts.at("BatteryData").arrays.at("Qmax") == std::vector<uint32_t>{3605}));
+    assert((dicts.at("BatteryData").arrays.at("Ace6CellQmax") == std::vector<uint32_t>{3605, 3608}));
     state.cell_qmax_mah[1] = 0;
     service.report(&state);
     assert(!dicts.at("BatteryData").numbers.count("Ace6StateOfHealth"));
     assert(!dicts.at("BatteryData").numbers.count("Ace6FirstUseDate"));
     assert(!dicts.at("BatteryData").numbers.count("Ace6OplusUISOH"));
     assert(!dicts.at("BatteryData").arrays.count("Qmax"));
+    assert(!dicts.at("BatteryData").arrays.count("Ace6CellQmax"));
     assert(dicts.at("BatteryData").numbers.at("NominalChargeCapacity") == 3191);
     state.cell_voltage_uv[0] = state.cell_voltage_uv[1] = 0;
     state.full_uah = state.design_uah = 0;
