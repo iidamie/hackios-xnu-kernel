@@ -21,6 +21,7 @@ preamble = r'''
 #include "dev/ace6/adsp/ace6_adsp_pmic.h"
 #include "dev/ace6/power/Ace6SdpPolicy.h"
 #include "dev/ace6/power/Ace6SdpActuation.h"
+#include "dev/ace6/power/ace6_usbdischg.h"
 #include "dev/ace6/power/ace6_usbtemp.h"
 #define LCK_GRP_DECLARE(name, label) int name
 #define LCK_MTX_DECLARE(name, group) int name
@@ -43,6 +44,8 @@ static bool monitor_active;
 static struct ace6_usbtemp_status connector;
 bool ace6_usbtemp_start(void) { return true; }
 void ace6_usbtemp_stop(void) { ace6_usbtemp_invalidate(); }
+bool ace6_usbdischg_start(void) { return true; }
+void ace6_usbdischg_stop(void) {}
 void ace6_usbtemp_monitor(bool present)
 {
     assert(present);

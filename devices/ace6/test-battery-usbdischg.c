@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: MIT */
+#include <assert.h>
+#include <stdio.h>
+
+#include "../../xnu26/files/bsd/dev/ace6/power/Ace6PmicGpio.h"
+
+static void
+test_identity_and_states(void)
+{
+	struct ace6_pmic_gpio_state state = {
+		.type = 4, .subtype = 5, .vin = 0, .pull = 5, .out_ctl = 3, .rt_sts = 0,
+		.mode = 1, .source = 0, .enable = 0x80,
+	};
+	assert(ace6_pmic_gpio_identity_valid(&state));
+	assert(ace6_pmic_gpio_output_valid(&state, false));
+	state.source = 0x80;
+	state.rt_sts = 1;
+	assert(ace6_pmic_gpio_output_valid(&state, true));
+	state.rt_sts = 0;
+	assert(!ace6_pmic_gpio_output_valid(&state, true));
+	state.rt_sts = 1;
+	state.out_ctl = 0x13;
+	assert(!ace6_pmic_gpio_output_valid(&state, true));
+	state.out_ctl = 3;
+	state.type = 3;
+	assert(!ace6_pmic_gpio_identity_valid(&state));
+}
+
+static void
+test_order_and_readback_contract(void)
+{
+	struct ace6_pmic_gpio_write plan[6];
+	assert(ace6_pmic_gpio_output_plan(false, plan) == 6);
+	assert(plan[0].reg == 0x41 && plan[0].value == 0);
+	assert(plan[1].reg == 0x42 && plan[1].value == 5);
+	assert(plan[2].reg == 0x45 && plan[2].value == 3);
+	assert(plan[3].reg == 0x40 && plan[3].value == 1);
+	assert(plan[4].reg == 0x44 && plan[4].value == 0);
+	assert(plan[5].reg == 0x46 && plan[5].value == 0x80);
+	assert(ace6_pmic_gpio_output_plan(true, plan) == 6 && plan[4].value == 0x80);
+	puts("PM8550VS GPIO6 identity, pinctrl states, write order and readback contract passed");
+}
+
+int
+main(void)
+{
+	test_identity_and_states();
+	test_order_and_readback_contract();
+}

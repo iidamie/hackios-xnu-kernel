@@ -12,6 +12,7 @@
 #include "../adsp/ace6_adsp_pmic.h"
 #include "Ace6SdpPolicy.h"
 #include "ace6_usbtemp.h"
+#include "ace6_usbdischg.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
@@ -98,6 +99,8 @@ battery_start(void)
 	battery.sdp_gear.valid = false;
 	battery.charge_policy = mode == ACE6_BATTERY_SN28_CHARGE_POLICY || battery.sdp_qualify;
 	if (!ace6_adsp_pmic_start(battery.usb_only)) return false;
+	if (battery.sdp_qualify && !ace6_usbdischg_start())
+		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO probe unavailable\n");
 	if (battery.sdp_qualify && !ace6_usbtemp_start())
 		hakios_tl("ace6-battery: SDP connector ADC unavailable\n");
 	return true;
@@ -453,6 +456,7 @@ static void
 battery_stop(void)
 {
 	ace6_adsp_pmic_stop();
+	if (battery.sdp_qualify) ace6_usbdischg_stop();
 	if (battery.sdp_qualify) ace6_usbtemp_stop();
 	if (battery.usb_only) {
 		lck_mtx_lock(&usb_lock);
