@@ -18,7 +18,8 @@ ace6_battery_is_sn28(unsigned mode)
 }
 
 struct ace6_battery_usb {
-	int32_t online, voltage_uv, current_ua, type;
+	int32_t online;
+	int32_t voltage_uv, current_ua, type; /* -1 when the PMIC has no valid reading. */
 	int32_t status; /* Validated, opt-in PMIC charge state. Zero while unknown. */
 	uint32_t generation;
 };

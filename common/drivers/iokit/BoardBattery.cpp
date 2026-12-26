@@ -240,6 +240,19 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		flag("Ace6USBStateKnown", cell_measurements && b->external >= 0);
 		flag("Ace6ChargingStateKnown", cell_measurements && b->status != 0);
 		number("Ace6ChargingState", cell_measurements ? b->status : 0);
+		bool input_voltage = cell_measurements && external && b->usb_voltage_uv >= 0;
+		bool input_current = cell_measurements && external && b->usb_current_ua >= 0;
+		if (input_voltage) number("Ace6USBInputVoltage", b->usb_voltage_uv / 1000);
+		else forget("Ace6USBInputVoltage");
+		if (input_current) number("Ace6USBInputCurrent", b->usb_current_ua / 1000);
+		else forget("Ace6USBInputCurrent");
+		if (input_voltage && input_current) {
+			number("Ace6USBInputPower", (long long) b->usb_voltage_uv * b->usb_current_ua / 1000000000);
+		} else {
+			forget("Ace6USBInputPower");
+		}
+		if (cell_measurements && external && b->usb_type >= 0) number("Ace6USBAdapterType", b->usb_type);
+		else forget("Ace6USBAdapterType");
 	}
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);
@@ -288,28 +301,16 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 
 	if (external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);
-		/* (as the battery's voltage: below zero is none, not a number near 2^64 once cast) */
-		long long mv = b->usb_voltage_uv > 0 ? b->usb_voltage_uv / 1000 : 0;
-		long long ma = b->usb_current_ua > 0 ? b->usb_current_ua / 1000 : 0;
-		OSNumber * n;
-
 		if (adapter != NULL) {
-			if ((n = OSNumber::withNumber((unsigned long long) ((mv * ma + 500000) / 1000000), 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsWattsKey, n);
-				n->release();
+			/* For Ace 6, VBUS and IBUS measure live draw. Adapter ratings need a separate source. */
+			if (!cell_measurements) {
+				long long mv = b->usb_voltage_uv > 0 ? b->usb_voltage_uv / 1000 : 0;
+				long long ma = b->usb_current_ua > 0 ? b->usb_current_ua / 1000 : 0;
+				dictionary_number(adapter, kIOPMPSAdapterDetailsWattsKey, (mv * ma + 500000) / 1000000);
+				dictionary_number(adapter, kIOPMPSAdapterDetailsAmperageKey, ma);
+				dictionary_number(adapter, kIOPMPSAdapterDetailsVoltage, mv);
 			}
-			if ((n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, n);
-				n->release();
-			}
-			if ((n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsVoltage, n);
-				n->release();
-			}
-			if ((n = OSNumber::withNumber((unsigned long long) family_code(b->usb_type), 32)) != NULL) {
-				adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, n);
-				n->release();
-			}
+			dictionary_number(adapter, kIOPMPSAdapterDetailsFamilyKey, family_code(b->usb_type));
 			adapter->setObject("IsWireless", kOSBooleanFalse);
 			object(kIOPMPSAdapterDetailsKey, adapter);
 			adapter->release();

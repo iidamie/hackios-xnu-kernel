@@ -41,7 +41,8 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_USB_ONLINE] = { 0x32, 0 },
 	[ACE6_USB_VOLTAGE] = { 0x32, 1 },
 	[ACE6_USB_CURRENT] = { 0x32, 3 },
-	[ACE6_USB_TYPE] = { 0x32, 6 },
+	/* POWER_SUPPLY_PROP_USB_TYPE uses the stock USB_ADAP_TYPE property. */
+	[ACE6_USB_TYPE] = { 0x32, 7 },
 	/* Stock PLQ110 USB_IN_STATUS on the non-SOCCP USB GET path. */
 	[ACE6_USB_IN_STATUS] = { 0x32, 0x32 },
 	/* Stock non-SOCCP output enable property. Read-only. */

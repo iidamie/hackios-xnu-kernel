@@ -141,6 +141,17 @@ and `Ace6ChargingState` reports the Linux power-supply status (0 unknown,
 indicates a valid state. The gauge reports discharging with a confirmed
 disconnect. USB attachment in modes 2–4 keeps the charge status unknown.
 
+The PMIC supplies the adapter class through the stock `USB_ADAP_TYPE` GET.
+The power source publishes available readings as `Ace6USBAdapterType`,
+`Ace6USBInputVoltage` (mV), `Ace6USBInputCurrent` (mA) and
+`Ace6USBInputPower` (mW). Input power requires both measurements from the
+same round. Unknown readings are omitted, and disconnect clears all four
+properties. The Apple `AdapterDetails` dictionary carries the adapter
+family. Adapter ratings require a source for the negotiated limits.
+If a read-only input detail times out, the worker closes and reopens
+the PMIC channel before continuing. It retries that field after the
+per-field interval or a confirmed input change.
+
 The gauge's read-only SOH word at `0x2e` is optional. `BatteryData`
 contains the measured cycle count, learned and design capacities in mAh,
 and `Ace6StateOfHealth` when the register returns a valid percentage.
@@ -155,9 +166,10 @@ manufacture date. Raw gauge SOH and the stored OnePlus UI SOH remain
 separate readings.
 
 The same low-frequency GENI sampling reads the stock `IT_STATUS3` selector
-`0x0075`. When both words pass the OnePlus HAL range check, `BatteryData.Qmax`
-contains the two learned chemical capacities in mAh, in cell order. An
-unavailable pair is omitted. A failed refresh retains the last complete pair
-from this boot. The pack voltage, full-charge capacity and SOH use their
-existing registers. Qmax publication has passed host tests and the 23G90
-kernel build. Device validation and native health-page integration are pending.
+`0x0075`. When both words pass the OnePlus HAL range check,
+`BatteryData.Qmax` carries the lower cell Qmax as the series-pack value
+in mAh. `BatteryData.Ace6CellQmax` preserves the pair in cell order.
+A failed refresh retains the last complete pair from this boot. Both fields
+are omitted before the first complete pair. In the PLQ110 battery-27 run,
+the two cells reported 3603 and 3610 mAh, and Darwin's 3603 mAh series-pack
+Qmax matched the stock Android benchmark.

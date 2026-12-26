@@ -107,21 +107,21 @@ static void test_usb(void)
     respond(ACE6_USB_CURRENT, 500000);
     respond(ACE6_USB_TYPE, 1);
     respond(ACE6_USB_IN_STATUS, 1);
-    assert(ace6_battery_usb_snapshot().voltage_uv == 5000000 && wakeups == 2);
+    assert(ace6_battery_usb_snapshot().voltage_uv == 5000000 && wakeups == 3);
     notice = true;
     poll();
     respond(ACE6_USB_IN_STATUS, 1);
-    notice = true;
+    notice_on_reply = true;
     unsigned before = sent;
     respond(ACE6_USB_VOLTAGE, 4800000);
     assert(sent == before && !pending);
     poll();
     respond(ACE6_USB_IN_STATUS, 0);
     assert(ace6_battery_usb_snapshot().online == 0);
-    assert(ace6_battery_usb_snapshot().voltage_uv == 0 && wakeups == 3);
+    assert(ace6_battery_usb_snapshot().voltage_uv == -1 && wakeups == 4);
     respond(ACE6_USB_IN_STATUS, 0);
     battery_stop();
-    assert(ace6_battery_usb_snapshot().online == -1 && wakeups == 4);
+    assert(ace6_battery_usb_snapshot().online == -1 && wakeups == 5);
     assert(probes == 0);
     puts("Immediate confirmed state, coherent telemetry, in-flight edge and stop passed");
 }
@@ -316,11 +316,56 @@ test_policy(void)
     assert(ace6_battery_usb_snapshot().online == -1 && ace6_battery_usb_snapshot().status == 0);
     puts("Charge policy: coherent state, missing and contradictory replies, unplug, expiry and channel loss passed");
 }
+
+static void test_optional_usb_details(void)
+{
+    memset(&battery, 0, sizeof(battery));
+    assert(battery_start());
+    poll();
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(ace6_battery_usb_snapshot().voltage_uv == -1);
+    assert(pending && query == ACE6_USB_VOLTAGE);
+    reply_error = EPROTO;
+    poll();
+    respond(ACE6_USB_CURRENT, 0);
+    assert(pending && query == ACE6_USB_TYPE);
+    now += BATT_RESPONSE_MS;
+    poll();
+    assert(!pending && ace6_battery_usb_snapshot().online == 1);
+
+    advance_period();
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(pending && query == ACE6_USB_VOLTAGE);
+    reply_error = EPROTO;
+    poll();
+    respond(ACE6_USB_CURRENT, 0);
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING, 0, ACE6_BATT_STATUS_NOT_CHARGING);
+    struct ace6_battery_usb sample = ace6_battery_usb_snapshot();
+    assert(sample.online == 1 && sample.voltage_uv == -1 && sample.current_ua == 0 && sample.type == -1);
+
+    now += BATT_USB_DETAIL_RETRY_MS;
+    const int adapter_types[] = { 3, 6 };
+    for (unsigned i = 0; i < sizeof(adapter_types) / sizeof(adapter_types[0]); i++) {
+        advance_period();
+        respond(ACE6_USB_IN_STATUS, 1);
+        respond(ACE6_USB_VOLTAGE, 5000000);
+        respond(ACE6_USB_CURRENT, 500000);
+        respond(ACE6_USB_TYPE, adapter_types[i]);
+        uint32_t generation = ace6_battery_usb_generation();
+        policy_end(ACE6_BATT_STATUS_NOT_CHARGING, 0, ACE6_BATT_STATUS_NOT_CHARGING);
+        assert(ace6_battery_usb_snapshot().type == adapter_types[i]);
+        assert(ace6_battery_usb_generation() == generation + 1);
+    }
+    battery_stop();
+    puts("Optional USB details: timed-out GET isolation, absent readings, recovery and adapter changes passed");
+}
+
 int main(void)
 {
     test_usb();
     test_probe();
     test_policy();
+    test_optional_usb_details();
 }
 '''
 

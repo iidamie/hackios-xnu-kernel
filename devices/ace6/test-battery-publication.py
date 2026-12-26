@@ -204,6 +204,14 @@ int main()
         assert(ps.at("TimeRemaining") == state.minutes_to_full);
         const auto &dicts = service.published_properties.dictionaries;
         assert(dicts.at("AdapterDetails").numbers.at("Family") == (expected.external > 0 ? 0xe0004000 : 0));
+        assert(!dicts.at("AdapterDetails").numbers.count("Watts"));
+        if (expected.external > 0) {
+            assert(ps.at("Ace6USBInputVoltage") == 5000 && ps.at("Ace6USBInputCurrent") == 500);
+            assert(ps.at("Ace6USBInputPower") == 2500 && ps.at("Ace6USBAdapterType") == 1);
+        } else {
+            assert(!ps.count("Ace6USBInputVoltage") && !ps.count("Ace6USBInputCurrent"));
+            assert(!ps.count("Ace6USBInputPower") && !ps.count("Ace6USBAdapterType"));
+        }
         const auto &detail = dicts.at("BatteryData");
         assert(detail.numbers.at("CycleCount") == 374 && ps.at("CycleCount") == 374);
         assert(detail.numbers.at("NominalChargeCapacity") == 3191 && ps.at("AppleRawMaxCapacity") == 3191);
@@ -220,6 +228,14 @@ int main()
     state.external = 1;
     state.status = 4;
     service.report(&state);
+    state.usb_voltage_uv = -1;
+    state.usb_current_ua = 0;
+    state.usb_type = -1;
+    service.report(&state);
+    const auto &input = service.published_properties.numbers;
+    assert(input.at("ExternalConnected") == 1 && input.at("FullyCharged") == 1);
+    assert(input.at("Ace6USBInputCurrent") == 0 && !input.count("Ace6USBInputVoltage"));
+    assert(!input.count("Ace6USBInputPower") && !input.count("Ace6USBAdapterType"));
     state.cycles = 0;
     state.gauge_soh_percent = 0;
     service.report(&state);
@@ -251,6 +267,8 @@ int main()
     assert(ps.at("Ace6USBStateKnown") == 0);
     assert(ps.at("CurrentCapacity") == 100 && ps.at("FullyCharged") == 0);
     assert(ps.at("IsCharging") == 1);
+    assert(!ps.count("Ace6USBInputCurrent"));
+    assert(dicts.at("AdapterDetails").numbers.at("Watts") == 0);
     const auto &unavailable = dicts.at("BatteryData");
     assert(unavailable.numbers.empty() && unavailable.dictionaries.count("LifetimeData"));
     assert(dicts.at("ChargerData").numbers.empty());
