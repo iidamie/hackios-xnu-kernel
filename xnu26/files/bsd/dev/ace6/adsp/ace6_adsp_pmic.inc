@@ -130,11 +130,14 @@ ace6_adsp_pmic_reconnect(void)
 }
 
 bool
-ace6_adsp_pmic_take_usb_notice(void)
+ace6_adsp_pmic_take_usb_notice(bool *connected)
 {
 	lck_mtx_lock(&glink_rx_lock);
 	bool notice = pmic.usb_notice;
 	pmic.usb_notice = false;
+	if (connected != NULL) {
+		*connected = adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing;
+	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return notice;
 }

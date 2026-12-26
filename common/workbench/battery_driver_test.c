@@ -481,13 +481,14 @@ from_the_dual_cell_gauge(void)
 		.size = sizeof(state), .percent_hundredths = 4900, .voltage_uv = 7702000,
 		.current_ua = -139000, .temperature_hundredths = 2940, .present = 1,
 		.charge_uah = 2218000, .full_uah = 3191000, .design_uah = 3900000, .cycles = 374,
-		.external = -1, .cell_voltage_uv = { 3861000, 3856000 },
+		.external = -1, .cell_voltage_uv = { 3861000, 3856000 }, .gauge_soh_percent = 94,
 	};
 	phone("phone-cmd");
 	hakios_battery_report(&state);
 	CHECK(reported == 1 && told()->size == sizeof(state) && told()->percent_hundredths == 4900 &&
 	    told()->voltage_uv == 7702000 && told()->cell_voltage_uv[0] == 3861000 &&
-	    told()->cell_voltage_uv[1] == 3856000, "the two cells and pack arrive independently");
+	    told()->cell_voltage_uv[1] == 3856000 && told()->gauge_soh_percent == 94,
+	    "the two cells, pack and measured SOH arrive independently");
 	CHECK(told()->external == -1 && told()->status == 0 && s("battery_charging") == 0 &&
 	    s("battery_charger_present") == 0 && s("battery_from_dsp") == 0, "unknown USB and charging stay unknown");
 	state.external = 1;
@@ -500,18 +501,28 @@ from_the_dual_cell_gauge(void)
 	hakios_battery_report(&state);
 	CHECK(told()->charge_uah == 0 && s("battery_cycles") == 0, "the SN28 can report a measured zero");
 
-	/* Model an existing caller whose allocation ends before the extension. */
-	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
+	/* Model callers whose allocations end before either extension. */
+	state.size = offsetof(struct hakios_battery_state, gauge_soh_percent);
 	struct hakios_battery_state *legacy = malloc(state.size);
 	if (!legacy) abort();
 	memcpy(legacy, &state, state.size);
 	hakios_battery_report(legacy);
 	free(legacy);
-	CHECK(reported == 4 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
-	    told()->cell_voltage_uv[1] == 0 && s("battery_from_dsp") == 1, "the old ABI remains valid");
+	CHECK(reported == 4 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 3861000 &&
+	    told()->gauge_soh_percent == -1 && s("battery_from_dsp") == 0, "the previous per-cell ABI has no SOH");
+
+	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
+	legacy = malloc(state.size);
+	if (!legacy) abort();
+	memcpy(legacy, &state, state.size);
+	hakios_battery_report(legacy);
+	free(legacy);
+	CHECK(reported == 5 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
+	    told()->cell_voltage_uv[1] == 0 && told()->gauge_soh_percent == -1 && s("battery_from_dsp") == 1,
+	    "the old ABI remains valid");
 	state.size--;
 	hakios_battery_report(&state);
-	CHECK(reported == 4, "invalid caller size is rejected");
+	CHECK(reported == 5, "invalid caller size is rejected");
 }
 
 static void

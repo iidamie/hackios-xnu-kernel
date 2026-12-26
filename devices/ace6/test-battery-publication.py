@@ -35,17 +35,32 @@ struct OSNumber : OSObject {
 };
 struct OSDictionary : OSObject {
     std::map<std::string, long long> numbers;
+    std::map<std::string, OSDictionary> dictionaries;
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
     void setObject(const char *key, OSObject *object);
+    OSObject *getObject(const OSSymbol *key);
+    void removeObject(const OSSymbol *key) {
+        numbers.erase(key->name);
+        dictionaries.erase(key->name);
+    }
 };
 static OSObject true_value, false_value;
 static OSObject *kOSBooleanTrue = &true_value, *kOSBooleanFalse = &false_value;
 
 void OSDictionary::setObject(const char *key, OSObject *object)
 {
+    if (auto *dict = dynamic_cast<OSDictionary *>(object)) {
+        dictionaries.insert_or_assign(key, *dict);
+        return;
+    }
     auto *number = dynamic_cast<OSNumber *>(object);
     assert(number || object == kOSBooleanTrue || object == kOSBooleanFalse);
     numbers[key] = number ? number->value : object == kOSBooleanTrue;
+}
+
+OSObject *OSDictionary::getObject(const OSSymbol *key)
+{
+    return numbers.count(key->name) || dictionaries.count(key->name) ? kOSBooleanTrue : nullptr;
 }
 
 #define OSSafeReleaseNULL(object) do { if (object) { (object)->release(); (object) = nullptr; } } while (0)
@@ -57,29 +72,31 @@ void OSDictionary::setObject(const char *key, OSObject *object)
 
 class IOPMPowerSource {
 public:
-    OSDictionary properties;
-    OSDictionary adapter;
+    OSDictionary staged;
+    OSDictionary *properties = &staged;
     OSDictionary published_properties;
-    OSDictionary published_adapter;
+    bool settingsChangedSinceUpdate = false;
     unsigned updates = 0;
 
     void setPSProperty(const OSSymbol *key, OSObject *value) {
-        if (auto *dictionary = dynamic_cast<OSDictionary *>(value)) adapter = *dictionary;
-        else properties.setObject(key->name.c_str(), value);
+        staged.setObject(key->name.c_str(), value);
     }
-    void setBatteryInstalled(bool value) { properties.numbers["BatteryInstalled"] = value; }
-    void setExternalConnected(bool value) { properties.numbers["ExternalConnected"] = value; }
-    void setExternalChargeCapable(bool value) { properties.numbers["ExternalChargeCapable"] = value; }
-    void setIsCharging(bool value) { properties.numbers["IsCharging"] = value; }
-    void setCurrentCapacity(unsigned value) { properties.numbers["CurrentCapacity"] = value; }
+    void setBatteryInstalled(bool value) { staged.numbers["BatteryInstalled"] = value; }
+    void setExternalConnected(bool value) { staged.numbers["ExternalConnected"] = value; }
+    void setExternalChargeCapable(bool value) { staged.numbers["ExternalChargeCapable"] = value; }
+    void setIsCharging(bool value) { staged.numbers["IsCharging"] = value; }
+    void setCurrentCapacity(unsigned value) { staged.numbers["CurrentCapacity"] = value; }
     void setMaxCapacity(unsigned) {}
     void setVoltage(unsigned) {}
     void setAmperage(int) {}
-    void setCycleCount(unsigned) {}
-    void setTimeRemaining(int value) { properties.numbers["TimeRemaining"] = value; }
+    void setCycleCount(unsigned value) { staged.numbers["CycleCount"] = value; }
+    void setTimeRemaining(int value) { staged.numbers["TimeRemaining"] = value; }
+    void removeProperty(const OSSymbol *key) { published_properties.removeObject(key); }
     void updateStatus() {
-        published_properties = properties;
-        published_adapter = adapter;
+        for (const auto &number : staged.numbers)
+            published_properties.numbers.insert_or_assign(number.first, number.second);
+        for (const auto &dictionary : staged.dictionaries)
+            published_properties.dictionaries.insert_or_assign(dictionary.first, dictionary.second);
         updates++;
     }
 };
@@ -113,6 +130,10 @@ int main()
     state.usb_type = 1;
     state.usb_voltage_uv = 5000000;
     state.usb_current_ua = 500000;
+    state.full_uah = 3191000;
+    state.design_uah = 3900000;
+    state.cycles = 374;
+    state.gauge_soh_percent = 94;
     unsigned count = 0;
     for (const auto &expected : states) {
         state.external = expected.external;
@@ -132,13 +153,31 @@ int main()
         assert(ps.at("Ace6ChargingState") == expected.status);
         assert(ps.at("CurrentCapacity") == expected.capacity);
         assert(ps.at("TimeRemaining") == state.minutes_to_full);
-        assert(service.published_adapter.numbers.at("Family") == (expected.external > 0 ? 0xe0004000 : 0));
+        const auto &dicts = service.published_properties.dictionaries;
+        assert(dicts.at("AdapterDetails").numbers.at("Family") == (expected.external > 0 ? 0xe0004000 : 0));
+        const auto &detail = dicts.at("BatteryData");
+        assert(detail.numbers.at("CycleCount") == 374 && ps.at("CycleCount") == 374);
+        assert(detail.numbers.at("NominalChargeCapacity") == 3191 && ps.at("AppleRawMaxCapacity") == 3191);
+        assert(detail.numbers.at("DesignCapacity") == 3900 && ps.at("DesignCapacity") == 3900);
+        assert(detail.numbers.at("Ace6StateOfHealth") == 94);
+        assert(detail.dictionaries.empty() && !dicts.count("ChargerData"));
         assert(service.updates == ++count);
     }
     state.external = 1;
     state.status = 4;
     service.report(&state);
+    state.cycles = 0;
+    state.gauge_soh_percent = 0;
+    service.report(&state);
+    const auto &dicts = service.published_properties.dictionaries;
+    assert(dicts.at("BatteryData").numbers.at("CycleCount") == 0);
+    assert(dicts.at("BatteryData").numbers.at("Ace6StateOfHealth") == 0);
+    state.gauge_soh_percent = -1;
+    service.report(&state);
+    assert(!dicts.at("BatteryData").numbers.count("Ace6StateOfHealth"));
+    assert(dicts.at("BatteryData").numbers.at("NominalChargeCapacity") == 3191);
     state.cell_voltage_uv[0] = state.cell_voltage_uv[1] = 0;
+    state.full_uah = state.design_uah = 0;
     state.status = 1;
     service.report(&state);
     const auto &ps = service.published_properties.numbers;
@@ -146,6 +185,8 @@ int main()
     assert(ps.at("Ace6USBStateKnown") == 0);
     assert(ps.at("CurrentCapacity") == 100 && ps.at("FullyCharged") == 0);
     assert(ps.at("IsCharging") == 1);
+    assert(!dicts.count("BatteryData") && !ps.count("CycleCount") && !ps.count("NominalChargeCapacity"));
+    assert(!ps.count("DesignCapacity") && !ps.count("AppleRawMaxCapacity") && !ps.count("AppleRawCurrentCapacity"));
 }
 """
 

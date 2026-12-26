@@ -1,0 +1,330 @@
+"""Exercise production battery_poll with a deterministic PMIC and clock."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+bsd = root / "xnu26/files/bsd"
+driver = bsd / "dev/ace6/power/ace6_battery.c"
+
+preamble = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <string.h>
+#include <stdio.h>
+#include "sys/ace6_adsp.h"
+#include "sys/ace6_battery.h"
+#include "dev/ace6/adsp/ace6_adsp_pmic.h"
+#define LCK_GRP_DECLARE(name, label) int name
+#define LCK_MTX_DECLARE(name, group) int name
+#define NSEC_PER_MSEC 1000000
+#define __printflike(fmt, args)
+struct hakios_battery_state {
+    int32_t size, percent_hundredths, voltage_uv, current_ua, temperature_hundredths;
+    int32_t present, external, status, usb_type, usb_voltage_uv, usb_current_ua;
+};
+static uint64_t now = 100;
+static unsigned wakeups, sent, query, probes;
+static unsigned mode = ACE6_BATTERY_SN28_GENI;
+static int last_probe[4];
+static int reply_error = EAGAIN;
+static int32_t reply_value;
+static bool pending, notice, disconnected, notice_on_reply, peer_closed;
+static uint64_t mach_absolute_time(void) { return now; }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks * NSEC_PER_MSEC; }
+static void lck_mtx_lock(int *lock) { assert((*lock)++ == 0); }
+static void lck_mtx_unlock(int *lock) { assert(--*lock == 0); }
+static void PE_parse_boot_argn(const char *arg, uint32_t *target, unsigned size)
+{
+    assert(arg && size == sizeof(*target));
+    *target = mode;
+}
+void hakios_tl(const char *fmt, ...)
+{
+    if (!strstr(fmt, "charge probe")) return;
+    va_list args;
+    va_start(args, fmt);
+    (void)va_arg(args, unsigned long long);
+    for (unsigned i = 0; i < 4; i++) last_probe[i] = va_arg(args, int);
+    va_end(args);
+    probes++;
+}
+void ace6_sn28_usb_changed(void) { wakeups++; }
+static void hakios_battery_report(const struct hakios_battery_state *state) { (void)state; assert(false); }
+bool ace6_adsp_pmic_start(bool subscribed) { return subscribed; }
+void ace6_adsp_pmic_stop(void) {}
+void ace6_adsp_pmic_reconnect(void) { pending = false; }
+bool ace6_adsp_pmic_take_usb_notice(bool *connected)
+{
+    bool result = notice;
+    notice = false;
+    if (connected) *connected = !disconnected && !peer_closed;
+    return result;
+}
+int ace6_adsp_pmic_send(unsigned requested) { if (disconnected) return ENXIO; assert(!pending); query = requested; sent++; pending = true; return 0; }
+int ace6_adsp_pmic_result(int32_t *value)
+{
+    assert(pending);
+    if (reply_error == EAGAIN) return EAGAIN;
+    int current_error = reply_error;
+    if (!current_error) *value = reply_value;
+    if (notice_on_reply) { notice = true; notice_on_reply = false; }
+    reply_error = EAGAIN;
+    pending = false;
+    return current_error;
+}
+'''
+
+test = r'''
+static void poll(void) { ++now; assert(battery_poll() == 25); }
+static void respond(unsigned expected_query, int value)
+{
+    assert(pending && query == expected_query);
+    reply_value = value;
+    reply_error = 0;
+    poll();
+}
+static void test_usb(void)
+{
+    assert(battery_start());
+    poll();
+    respond(ACE6_USB_IN_STATUS, 0);
+    assert(ace6_battery_usb_snapshot().online == 0 && wakeups == 1);
+    respond(ACE6_USB_IN_STATUS, 0);
+    assert(wakeups == 1 && sent == 2);
+    notice = true;
+    poll();
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(ace6_battery_usb_snapshot().online == 1 && wakeups == 2);
+    assert(query == ACE6_USB_VOLTAGE && pending);
+    poll();
+    assert(ace6_battery_usb_snapshot().online == 1);
+    respond(ACE6_USB_VOLTAGE, 5000000);
+    respond(ACE6_USB_CURRENT, 500000);
+    respond(ACE6_USB_TYPE, 1);
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(ace6_battery_usb_snapshot().voltage_uv == 5000000 && wakeups == 2);
+    notice = true;
+    poll();
+    respond(ACE6_USB_IN_STATUS, 1);
+    notice = true;
+    unsigned before = sent;
+    respond(ACE6_USB_VOLTAGE, 4800000);
+    assert(sent == before && !pending);
+    poll();
+    respond(ACE6_USB_IN_STATUS, 0);
+    assert(ace6_battery_usb_snapshot().online == 0);
+    assert(ace6_battery_usb_snapshot().voltage_uv == 0 && wakeups == 3);
+    respond(ACE6_USB_IN_STATUS, 0);
+    battery_stop();
+    assert(ace6_battery_usb_snapshot().online == -1 && wakeups == 4);
+    assert(probes == 0);
+    puts("Immediate confirmed state, coherent telemetry, in-flight edge and stop passed");
+}
+static void advance_period(void)
+{
+    now += BATT_PERIOD_MS;
+    poll();
+}
+static void input_round(int external)
+{
+    respond(ACE6_USB_IN_STATUS, external);
+    assert(ace6_battery_usb_snapshot().online == external);
+    if (external) {
+        respond(ACE6_USB_VOLTAGE, 5000000);
+        respond(ACE6_USB_CURRENT, 500000);
+        respond(ACE6_USB_TYPE, 1);
+    }
+}
+static void complete_probe(int external, int status, int enabled, int soc)
+{
+    respond(ACE6_BATT_STATUS, status);
+    respond(ACE6_BATT_CHG_EN, enabled);
+    respond(ACE6_BATT_CAPACITY, soc);
+    respond(ACE6_USB_IN_STATUS, external);
+    assert(last_probe[0] == external && last_probe[1] == status);
+    assert(last_probe[2] == enabled && last_probe[3] == soc);
+}
+static void test_probe(void)
+{
+    mode = ACE6_BATTERY_SN28_CHARGE_PROBE;
+    memset(&battery, 0, sizeof(battery));
+    assert(battery_enabled() && battery_start());
+    poll();
+    input_round(1);
+    complete_probe(1, 1, 1, 6430);
+    advance_period();
+    input_round(1);
+    complete_probe(1, 3, 0, 6500);
+    advance_period();
+    input_round(1);
+    complete_probe(1, 4, 0, 10000);
+    assert(probes == 3);
+    advance_period();
+    input_round(1);
+    respond(ACE6_BATT_STATUS, 4);
+    reply_error = EPROTO;
+    poll();
+    respond(ACE6_BATT_CAPACITY, 9900);
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(probes == 4 && last_probe[2] == -1);
+    advance_period();
+    input_round(1);
+    assert(query == ACE6_BATT_STATUS);
+    now += BATT_RESPONSE_MS;
+    poll();
+    assert(!pending && probes == 4 && battery.charge_probe_timed_out[ACE6_BATT_STATUS]);
+    advance_period();
+    input_round(1);
+    respond(ACE6_BATT_CHG_EN, 0);
+    respond(ACE6_BATT_CAPACITY, 9900);
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(probes == 5 && last_probe[1] == -1);
+    advance_period();
+    input_round(1);
+    notice = true;
+    respond(ACE6_BATT_CHG_EN, 1);
+    assert(probes == 5 && !pending);
+    poll();
+    input_round(0);
+    assert(!battery.charge_probe_timed_out[ACE6_BATT_STATUS]);
+    complete_probe(0, 2, 0, 9900);
+    advance_period();
+    input_round(1);
+    respond(ACE6_BATT_STATUS, 1);
+    respond(ACE6_BATT_CHG_EN, 1);
+    respond(ACE6_BATT_CAPACITY, 9900);
+    respond(ACE6_USB_IN_STATUS, 0);
+    assert(probes == 6 && ace6_battery_usb_snapshot().online == 0);
+    battery_stop();
+    assert(ace6_battery_usb_snapshot().online == -1);
+    puts("Charge probe: four states, rejected and timed-out GETs, mixed-input rejection and recovery passed");
+}
+static void
+policy_begin(void)
+{
+    advance_period();
+    input_round(1);
+}
+
+static void
+policy_end(int status, int enabled, int expected)
+{
+    int before = ace6_battery_usb_snapshot().status;
+    respond(ACE6_BATT_STATUS, status);
+    respond(ACE6_BATT_CHG_EN, enabled);
+    assert(ace6_battery_usb_snapshot().status == before);
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(ace6_battery_usb_snapshot().status == expected);
+}
+
+static void
+test_policy(void)
+{
+    mode = ACE6_BATTERY_SN28_CHARGE_POLICY;
+    memset(&battery, 0, sizeof(battery));
+    assert(battery_enabled() && battery_start());
+    poll();
+    input_round(1);
+    assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_UNKNOWN);
+    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+
+    uint32_t generation = ace6_battery_usb_generation();
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING, 0, ACE6_BATT_STATUS_NOT_CHARGING);
+    assert(ace6_battery_usb_generation() == generation + 1);
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_FULL, 0, ACE6_BATT_STATUS_FULL);
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_DISCHARGING, 1, ACE6_BATT_STATUS_DISCHARGING);
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_CHARGING, 0, ACE6_BATT_STATUS_UNKNOWN);
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_UNKNOWN, 1, ACE6_BATT_STATUS_UNKNOWN);
+
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_FULL, 1, ACE6_BATT_STATUS_FULL);
+    policy_begin();
+    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
+    reply_error = EPROTO;
+    poll();
+    assert(ace6_battery_usb_snapshot().online == 1 && ace6_battery_usb_snapshot().status == 0);
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(ace6_battery_usb_snapshot().status == 0);
+
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_FULL, 1, ACE6_BATT_STATUS_FULL);
+    policy_begin();
+    now += BATT_RESPONSE_MS;
+    poll();
+    assert(!pending && ace6_battery_usb_snapshot().status == 0);
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+
+    policy_begin();
+    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
+    respond(ACE6_BATT_CHG_EN, 1);
+    notice_on_reply = true;
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(!pending && ace6_battery_usb_snapshot().status == 0);
+    poll();
+    input_round(0);
+    respond(ACE6_USB_IN_STATUS, 0);
+    assert(ace6_battery_usb_snapshot().online == 0 && ace6_battery_usb_snapshot().status == 0);
+
+    policy_begin();
+    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
+    respond(ACE6_BATT_CHG_EN, 0);
+    respond(ACE6_USB_IN_STATUS, 0);
+    assert(!pending && ace6_battery_usb_snapshot().online == 0 && ace6_battery_usb_snapshot().status == 0);
+
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_FULL, 0, ACE6_BATT_STATUS_FULL);
+    now += BATT_USB_FRESH_MS;
+    assert(ace6_battery_usb_snapshot().online == -1 && ace6_battery_usb_snapshot().status == 0);
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+    peer_closed = true;
+    poll();
+    assert(!pending && ace6_battery_usb_snapshot().status == 0);
+    peer_closed = false;
+    policy_begin();
+    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+    disconnected = true;
+    now += BATT_PERIOD_MS;
+    assert(battery_poll() == 0);
+    assert(ace6_battery_usb_snapshot().online == 1 && ace6_battery_usb_snapshot().status == 0);
+    disconnected = false;
+    battery_stop();
+    assert(ace6_battery_usb_snapshot().online == -1 && ace6_battery_usb_snapshot().status == 0);
+    puts("Charge policy: coherent state, missing and contradictory replies, unplug, expiry and channel loss passed");
+}
+int main(void)
+{
+    test_usb();
+    test_probe();
+    test_policy();
+}
+'''
+
+def main():
+    body = "\n".join(line for line in driver.read_text().splitlines() if not line.startswith("#include"))
+    with tempfile.TemporaryDirectory(prefix="ace6-battery-pmic-state-") as workspace:
+        source = Path(workspace) / "battery-pmic-state.c"
+        binary = source.with_suffix("")
+        source.write_text(preamble + body + test)
+        subprocess.run(
+            [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
+             "-I", str(bsd), str(source), "-o", str(binary)],
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)
+
+
+if __name__ == "__main__":
+    main()

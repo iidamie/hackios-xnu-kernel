@@ -125,12 +125,23 @@ probe. It logs the stock `BATT_STATUS`, `BATT_CHG_EN`, and `BATT_CAPACITY`
 between two confirmations of USB input presence. Those fields are for
 qualification and are not published to the system power source.
 
+`ace6_battmgr=5` enables experimental system publication of the PMIC
+`BATT_STATUS` candidate. An attached input must be confirmed before and
+after reading the status and output-enable flag. A charging report requires
+the output to be enabled. Paused, discharging and full reports use the explicit
+status. USB notifications, transport errors and expired samples invalidate
+the candidate. The usual `--battery-telemetry` profile still selects mode 3.
+
 `HakiosBattery` publishes `Voltage` for the pack and `Ace6Cell1Voltage` and
 `Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
-`CurrentCapacity` out of 100. PMIC GLINK supplies USB telemetry only in
-both SN28 modes. `Ace6USBStateKnown` indicates whether the USB snapshot is current,
+`CurrentCapacity` out of 100. `Ace6USBStateKnown` indicates whether the USB snapshot is current,
 and `Ace6ChargingState` reports the Linux power-supply status (0 unknown,
 1 charging, 2 discharging, 3 not charging, 4 full). `Ace6ChargingStateKnown`
 indicates a valid state. The gauge reports discharging with a confirmed
-disconnect. With USB present it reports unknown pending a qualified
-charge-state source.
+disconnect. USB attachment in modes 2–4 keeps the charge status unknown.
+
+The gauge's read-only SOH word at `0x2e` is optional. `BatteryData`
+contains the measured cycle count, learned and design capacities in mAh,
+and `Ace6StateOfHealth` when the register returns a valid percentage.
+An unavailable SOH leaves the other fields intact. iOS Settings and
+`batteryintelligenced` consumption remain to be verified on device.

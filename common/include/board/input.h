@@ -116,6 +116,7 @@ struct hakios_battery_state {
 	 */
 	int32_t minutes_to_empty, minutes_to_full;
 	int32_t cell_voltage_uv[2];     /* both zero when there is no per-cell measurement */
+	int32_t gauge_soh_percent;      /* raw gauge SOH, 0..100 or -1 when unavailable */
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */

@@ -105,10 +105,8 @@ test_codec(void)
 		assert(value == decoded[query]);
 		make_reply(query, (uint32_t)samples[query], 9, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
-		if (query != ACE6_BATT_CHG_EN) {
-			make_reply(query, (uint32_t)INT32_MIN, 0, frame);
-			assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
-		}
+		make_reply(query, (uint32_t)INT32_MIN, 0, frame);
+		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 	}
 	uint8_t no_input[ACE6_BATT_BYTES];
 	make_reply(ACE6_USB_IN_STATUS, 0, 0, no_input);
@@ -129,8 +127,8 @@ test_codec(void)
 	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
 	assert(present == 0);
 	make_reply(ACE6_BATT_CHG_EN, 2, 0, no_input);
-	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
-	assert(present == 1);
+	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
+	assert(present == 0);
 	assert(ace6_battery_coherent(0, 0, 2, 1));
 	assert(ace6_battery_coherent(1, 1, 1, 1));
 	assert(!ace6_battery_coherent(1, 0, 2, 1));
@@ -220,16 +218,17 @@ test_usb_notification(void)
 	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
 	ace6_battery_put(message + 12, 0x30);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 16, 0));
-	assert(!ace6_adsp_pmic_take_usb_notice());
+	bool connected = false;
+	assert(!ace6_adsp_pmic_take_usb_notice(&connected) && connected);
 	ace6_battery_put(message + 12, 0x57);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 8, 8));
 	memcpy(message, message + 8, 8);
 	blocked = true;
 	assert(!pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
-	assert(!ace6_adsp_pmic_take_usb_notice());
+	assert(!ace6_adsp_pmic_take_usb_notice(NULL));
 	blocked = false;
 	assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
-	assert(ace6_adsp_pmic_take_usb_notice() && !ace6_adsp_pmic_take_usb_notice());
+	assert(ace6_adsp_pmic_take_usb_notice(NULL) && !ace6_adsp_pmic_take_usb_notice(NULL));
 	int32_t value = -1;
 	assert(ace6_adsp_pmic_result(&value) == EAGAIN && value == -1);
 	make_reply(ACE6_USB_ONLINE, 0, 0, message);
@@ -239,7 +238,7 @@ test_usb_notification(void)
 	pmic.close_ack = true;
 	pmic.remote = 0;
 	pmic_finish_close();
-	assert(pmic.subscribe_usb && !pmic.subscribed && !ace6_adsp_pmic_take_usb_notice());
+	assert(pmic.subscribe_usb && !pmic.subscribed && !ace6_adsp_pmic_take_usb_notice(&connected) && !connected);
 }
 
 int

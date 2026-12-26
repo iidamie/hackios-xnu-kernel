@@ -44,7 +44,7 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_USB_TYPE] = { 0x32, 6 },
 	/* Stock PLQ110 USB_IN_STATUS on the non-SOCCP USB GET path. */
 	[ACE6_USB_IN_STATUS] = { 0x32, 0x32 },
-	/* Stock non-SOCCP oplus_chg_8350_output_is_suspend(). Read-only. */
+	/* Stock non-SOCCP output enable property. Read-only. */
 	[ACE6_BATT_CHG_EN] = { 0x30, 0x18 },
 };
 
@@ -110,10 +110,8 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *v
 		break;
 	case ACE6_BATT_PRESENT:
 	case ACE6_USB_ONLINE:
-		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
-		break;
 	case ACE6_BATT_CHG_EN:
-		raw = raw != 0; /* Matches the stock output-suspend read's boolean conversion. */
+		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_IN_STATUS:
 		if (raw < 0) return ACE6_BATT_REJECTED;

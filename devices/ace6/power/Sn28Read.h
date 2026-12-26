@@ -8,7 +8,7 @@ enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore
 enum {XgSda,XgScl};
 enum {XgAddress = 0x55, XgWriteAddress = XgAddress << 1, XgReadAddress = XgWriteAddress | 1,
  XgMac = 0x3e, XgDaStatus1 = 0x0071};
-enum { XgRemainingCapacity = 0x10, XgFullCapacity = 0x12, XgCycleCount = 0x2a };
+enum { XgRemainingCapacity = 0x10, XgFullCapacity = 0x12, XgCycleCount = 0x2a, XgStateOfHealth = 0x2e };
 struct xg_bus {void *ctx;int (*low)(void *,unsigned,unsigned);int (*sample)(void *,unsigned);void (*delay)(void *,unsigned);};
 struct xg_gauge_io {
  void *ctx;
@@ -17,7 +17,7 @@ struct xg_gauge_io {
  void (*delay)(void *, unsigned);
 };
 static int xg_register_allowed(unsigned r){
- return r==6||r==8||r==10||r==12||r==44||r==XgRemainingCapacity||r==XgFullCapacity||r==XgCycleCount;
+ return r==6||r==8||r==10||r==12||r==44||r==XgRemainingCapacity||r==XgFullCapacity||r==XgCycleCount||r==XgStateOfHealth;
 }
 static enum xg_result xg_clock_high(struct xg_bus *b){
  if(!b->low(b->ctx,XgScl,0))return XgIo;
@@ -173,6 +173,7 @@ struct xg_pack {
  uint16_t cell_mv[2], pack_mv, soc;
  uint16_t remaining_mah, full_mah, cycles;
  int32_t temperature_centi, current_ua;
+ int32_t soh_percent;
 };
 
 static inline enum xg_result
@@ -196,6 +197,10 @@ xg_gauge_read_pack(const struct xg_gauge_io *io, struct xg_pack *out)
  if (result) return result;
  if (pack.remaining_mah > 12000 || pack.full_mah < 10 || pack.full_mah > 12000 ||
      pack.cycles > 5000) return XgData;
+
+ // Stock SOH is an unscaled SMBus word. An unavailable SOH must not discard the pack sample.
+ uint16_t soh;
+ pack.soh_percent = xg_gauge_read_word(io, XgStateOfHealth, &soh) == XgOk && soh <= 100 ? soh : -1;
 
  pack.pack_mv = raw.voltage;
  pack.soc = raw.soc;

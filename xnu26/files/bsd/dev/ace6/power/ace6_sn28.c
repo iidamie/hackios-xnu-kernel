@@ -114,7 +114,7 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 		.temperature_hundredths = sample->temperature_centi,
 		.present = 1,
 		.external = usb.online,
-		.status = usb.online == 0 ? HAKIOS_BATTERY_DISCHARGING : HAKIOS_BATTERY_UNKNOWN,
+		.status = usb.online == 0 ? HAKIOS_BATTERY_DISCHARGING : usb.status,
 		.charge_uah = sample->remaining_mah * 1000,
 		.full_uah = sample->full_mah * 1000,
 		.design_uah = SN28_PACK_DESIGN_UAH,
@@ -123,6 +123,7 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 		.usb_voltage_uv = usb.voltage_uv,
 		.usb_current_ua = usb.current_ua,
 		.cell_voltage_uv = { sample->cell_mv[0] * 1000, sample->cell_mv[1] * 1000 },
+		.gauge_soh_percent = sample->soh_percent,
 	};
 	hakios_battery_report(&state);
 }
