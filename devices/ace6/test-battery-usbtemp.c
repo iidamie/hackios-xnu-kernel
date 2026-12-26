@@ -5,6 +5,7 @@
 
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempAdc.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempNtc.h"
+#include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempPolicy.h"
 
 struct fake_sdam {
 	uint8_t reg[256];
@@ -93,8 +94,8 @@ adc_io(struct fake_sdam *sdam)
 	    .now_us = clock_us, .wait_us = wait_us };
 }
 
-int
-main(void)
+static void
+test_adc(void)
 {
 	struct fake_sdam sdam;
 	struct ace6_adc_io io = adc_io(&sdam);
@@ -148,5 +149,135 @@ main(void)
 	assert(ace6_ntc_decode(0x70e4, &temp) && temp.mv == 950 && temp.celsius == 24);
 	assert(!ace6_ntc_decode(0, &temp) && !ace6_ntc_decode(0x8000, &temp));
 	assert(ace6_ntc_celsius(0) == 125);
+	assert(ace6_usbtemp_pair_safe(true, 26, 27));
+	assert(!ace6_usbtemp_pair_safe(false, 26, 27) && !ace6_usbtemp_pair_safe(true, 26, 100) &&
+	    !ace6_usbtemp_pair_safe(true, 26, 125) && !ace6_usbtemp_pair_safe(true, -21, 27));
+	assert(ace6_usbtemp_poll_interval(ACE6_USBTEMP_MONITOR_MS, true, 49, 49) == ACE6_USBTEMP_VBUS_MONITOR_MS);
+	assert(ace6_usbtemp_poll_interval(ACE6_USBTEMP_MONITOR_MS, true, 49, 50) == ACE6_USBTEMP_MONITOR_MS);
+	assert(ace6_usbtemp_poll_interval(ACE6_USBTEMP_MONITOR_MS, false, 0, 0) == ACE6_USBTEMP_MONITOR_MS);
 	puts("USB connector ADC: isolation, faults, late EOC, acknowledgment and 855 curve passed");
+}
+
+struct thermal_run {
+	struct ace6_usbtemp_policy policy;
+	uint64_t now_ms;
+	unsigned delay_ms;
+};
+
+static unsigned
+observe(struct thermal_run *run, int left, int right, int battery, bool pair_valid, bool battery_valid)
+{
+	const int16_t pair[2] = { left, right };
+	run->now_ms += run->delay_ms;
+	run->delay_ms = ace6_usbtemp_observe(&run->policy, run->now_ms, pair, pair_valid, battery, battery_valid);
+	return run->delay_ms;
+}
+
+static void
+test_cooldown(void)
+{
+	struct thermal_run run = { 0 };
+	assert(observe(&run, 53, 20, 4500, true, true) == 50);
+	assert(observe(&run, 54, 20, 4500, true, true) == 50);
+	assert(observe(&run, 49, 54, 4500, true, true) == 50);
+	assert(observe(&run, 54, 54, 4500, true, true) == 50);
+	assert(!run.policy.cooldown);
+	assert(observe(&run, 54, 49, 4500, true, true) == 50 && run.policy.cooldown);
+	for (unsigned i = 0; i < 3; i++) {
+		observe(&run, 48, 49, 4200, true, true);
+		assert(run.policy.cooldown);
+	}
+	observe(&run, 49, 48, 4200, true, true);
+	observe(&run, 49, 48, 4200, true, true);
+	observe(&run, 100, 48, 4200, true, true);
+	assert(run.policy.cooldown);
+	observe(&run, 48, 48, 4200, true, false);
+	assert(run.policy.cooldown);
+	observe(&run, 48, 48, 4200, true, true);
+	assert(!run.policy.cooldown);
+	for (unsigned i = 0; i < 3; i++) observe(&run, 37, 25, 2500, true, true);
+	assert(run.policy.cooldown);
+	observe(&run, 28, 29, 2500, true, true);
+	assert(!run.policy.cooldown);
+	puts("USB connector cooldown: per-side votes, neutral samples, gap and recovery hysteresis passed");
+}
+
+static void
+test_trip(void)
+{
+	struct thermal_run run = { 0 };
+	assert(observe(&run, 57, 25, 5000, true, true) == 5);
+	assert(observe(&run, 25, 57, 5000, true, true) == 5);
+	assert(observe(&run, 57, 25, 5000, true, true) == 50 && !run.policy.trip);
+	assert(observe(&run, 57, 100, 5000, true, true) == 5);
+	assert(observe(&run, 57, 100, 5000, true, true) == 5);
+	assert(observe(&run, 57, 100, 5000, true, true) == 2000);
+	assert(run.policy.trip == ACE6_USBTEMP_ABSOLUTE);
+	assert(observe(&run, 54, 100, 5000, true, true) == 2000);
+	assert(observe(&run, 54, 54, 5000, false, true) == 2000);
+	assert(observe(&run, 55, 54, 5000, true, true) == 2000);
+	ace6_usbtemp_clear_history(&run.policy);
+	assert(run.policy.trip == ACE6_USBTEMP_ABSOLUTE);
+	assert(observe(&run, 54, 54, 5000, true, true) == 0);
+	assert(run.policy.recovery == ACE6_USBTEMP_RECOVERY_COOL && run.policy.trip == ACE6_USBTEMP_ABSOLUTE);
+
+	run = (struct thermal_run){ 0 };
+	assert(observe(&run, 57, 57, 5100, true, true) == 50);
+	assert(observe(&run, 58, 57, 5100, true, true) == 5);
+	assert(observe(&run, 57, 58, 5100, true, true) == 5);
+	assert(observe(&run, 58, 57, 5100, true, true) == 5);
+	assert(observe(&run, 58, 57, 5100, true, true) == 2000);
+	assert(run.policy.trip == ACE6_USBTEMP_RELATIVE);
+	for (unsigned i = 1; i < ACE6_USBTEMP_RECOVERY_POLLS; i++) {
+		assert(observe(&run, 60, 60, 5100, true, true) == 2000);
+	}
+	assert(observe(&run, 54, 54, 5100, true, true) == 0);
+	assert(run.policy.recovery == ACE6_USBTEMP_RECOVERY_EXPIRED && run.policy.trip == ACE6_USBTEMP_RELATIVE);
+	puts("USB connector overheat: same-side confirmation, relative retry, latched recovery and timeout passed");
+}
+
+static void
+test_rise(void)
+{
+	struct thermal_run run = { 0 };
+	assert(observe(&run, 37, 27, 2500, true, true) == 50);
+	assert(observe(&run, 40, 27, 2500, true, true) == 5);
+	assert(observe(&run, 40, 27, 2500, true, true) == 5);
+	assert(observe(&run, 39, 27, 2500, true, true) == 5);
+	assert(observe(&run, 40, 27, 2500, true, true) == 2000 && run.policy.trip == ACE6_USBTEMP_RISE);
+
+	for (unsigned warm = 0; warm < 2; warm++) {
+		run = (struct thermal_run){ 0 };
+		const int base = warm ? 41 : 36;
+		const unsigned window = warm ? 30 : 10;
+		for (unsigned i = 0; i < window / 2; i++) assert(observe(&run, base, 24, 2400, true, true) == 50);
+		assert(observe(&run, base + 3, 24, 2400, true, true) == 5);
+		assert(observe(&run, base + 3, 24, 2400, true, true) == 5);
+		assert(observe(&run, base + 3, 24, 2400, true, true) == 5);
+		assert(observe(&run, base + 3, 24, 2400, true, true) == 2000);
+		assert(run.policy.trip == ACE6_USBTEMP_RISE);
+	}
+
+	run = (struct thermal_run){ 0 };
+	observe(&run, 37, 27, 2500, true, true);
+	assert(observe(&run, 40, 27, 2500, true, false) == 50 && !run.policy.history);
+	assert(observe(&run, 57, 57, 2500, true, false) == 5);
+	assert(observe(&run, 57, 57, 2500, false, true) == 50 && !run.policy.checking);
+	assert(observe(&run, 57, 57, 2500, true, true) == 5);
+	assert(observe(&run, 57, 57, 2500, true, true) == 5);
+	run.now_ms += 100;
+	assert(observe(&run, 57, 57, 2500, true, true) == 5 && !run.policy.trip);
+	assert(run.policy.remaining == 2);
+	ace6_usbtemp_clear_history(&run.policy);
+	assert(observe(&run, 50, 50, 2500, true, true) == 50 && !run.policy.trip);
+	puts("USB connector rapid rise: cool and warm windows, gauge loss, stalled sampler and invalidation passed");
+}
+
+int
+main(void)
+{
+	test_adc();
+	test_cooldown();
+	test_trip();
+	test_rise();
 }

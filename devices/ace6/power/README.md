@@ -196,10 +196,21 @@ conversions complete. Disconnect, loss of coherent attachment or failed
 sampling invalidates the pair. A late result is drained before the
 immediate slot can be used again.
 
-Charger programming still requires the connector monitor and its
-cool-down, suspend, discharge and recovery actions, a confirmed Type-C
-sink role, pack validation, and native charge inhibit, termination and
-FV reduction votes. The ADC currently uses the stock EOC status
-fallback for opt-in sampling. The permanent monitor needs SDAM interrupt
-integration and verification of the installed GPIO state. Mode 3
-remains the routine telemetry profile.
+In the `battery-33` development snapshot, the opt-in profile now runs a
+thread-call monitor at the PLQ110's normal 50 ms cadence. It applies the
+normal-boot low-current absolute and battery-relative overheat confirmation,
+fast-rise history window, and separate three-vote thermal cooldown and
+recovery state. A charger-suspend, Type-C, USB-discharge, or automatic
+recovery action has not been connected. The sampler reports `connector_safe`
+only for a recent pair of valid readings with no pending confirmation,
+cooldown, trip, or recovery state. The 100 C sentinel, out-of-table readings,
+failed conversions, stale data, and incomplete attachment checks cannot
+qualify a connector for charging. A trip remains latched across stale data,
+GLINK resets, detach, and thermal recovery observations.
+
+The active interface remains GET-only in mode 6, so this thermal state is a
+qualification and test input. It does not program the charger. Stock thermal
+recovery depends on Type-C detection and then changes discharge and suspend
+state. Those hardware actions and their positive readback are still required
+before enabling SDP charging. The ADC currently uses the stock EOC status
+fallback. Mode 3 remains the routine telemetry profile.

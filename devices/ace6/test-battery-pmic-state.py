@@ -38,18 +38,23 @@ static int reply_error = EAGAIN;
 static int32_t reply_value;
 static bool pending, notice, disconnected, notice_on_reply, peer_closed;
 static bool fresh_gauge;
-static bool fresh_usbtemp;
+static bool monitor_active;
+static struct ace6_usbtemp_status connector;
 bool ace6_usbtemp_start(void) { return true; }
 void ace6_usbtemp_stop(void) { ace6_usbtemp_invalidate(); }
-void ace6_usbtemp_request(void) { usbtemp_requests++; }
-void ace6_usbtemp_invalidate(void) { fresh_usbtemp = false; usbtemp_invalidations++; }
-bool ace6_usbtemp_snapshot(struct ace6_usbtemp_pair *pair)
+void ace6_usbtemp_monitor(bool present)
 {
-    if (fresh_usbtemp) {
-        *pair = (struct ace6_usbtemp_pair){ .left.celsius = 27, .right.celsius = 28 };
-    }
-    return fresh_usbtemp;
+    assert(present);
+    if (!monitor_active) usbtemp_requests++;
+    monitor_active = true;
 }
+void ace6_usbtemp_invalidate(void)
+{
+    monitor_active = false;
+    connector.fresh = false;
+    usbtemp_invalidations++;
+}
+struct ace6_usbtemp_status ace6_usbtemp_snapshot(void) { return connector; }
 static struct ace6_charge_gauge mock_gauge;
 bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *out, uint64_t now_ms)
 {
@@ -449,14 +454,14 @@ test_sdp_poll(void)
     respond(ACE6_USB_PORT_LIMIT, 500000);
     respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
     respond(ACE6_BATT_PRESENT, 1);
-    fresh_usbtemp = true;
+    assert(!monitor_active);
     policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     assert(battery.sdp_reported && battery.last_sdp.icl_ua == 500000 && battery.last_sdp.fcc_ua == 600000);
     assert(battery.last_sdp.base_fv_mv == 4530 && battery.last_sdp.fv_mv == 0);
     assert(battery.last_sdp.blocked == (ACE6_SDP_CONNECTOR | ACE6_SDP_SINK | ACE6_SDP_PACK | ACE6_SDP_VOTES));
     assert(battery.last_sdp_role == ACE6_USB_NOT_REVERSE && battery.sdp_gear.high);
-    assert(battery.sdp_ntc_reported && usbtemp_requests == 1);
-    assert(battery.last_sdp_ntc_c[0] == 27 && battery.last_sdp_ntc_c[1] == 28);
+    assert(!battery.last_connector.fresh && monitor_active && usbtemp_requests == 1);
+    connector = (struct ace6_usbtemp_status){ .fresh = true, .left.celsius = 27, .right.celsius = 28 };
     advance_period();
     input_round(1);
     respond(ACE6_USB_PORT_LIMIT, 500000);
@@ -466,6 +471,19 @@ test_sdp_poll(void)
     respond(ACE6_BATT_PRESENT, 1);
     policy_end(ACE6_BATT_STATUS_FULL);
     assert(battery.last_sdp_role == -1 && (battery.last_sdp.blocked & ACE6_SDP_FULL));
+    assert(usbtemp_requests == 1 && battery.last_connector.fresh);
+    assert(battery.last_connector.left.celsius == 27 && battery.last_connector.right.celsius == 28);
+    advance_period();
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+    respond(ACE6_BATT_PRESENT, 1);
+    assert(pending && query == ACE6_BATT_CHARGER_STATE);
+    reply_error = EPROTO;
+    poll();
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(usbtemp_requests == 1 && battery.last_connector.fresh);
+    assert(battery.last_sdp.blocked & ACE6_SDP_CHARGER);
     advance_period();
     respond(ACE6_USB_IN_STATUS, 1);
     respond(ACE6_USB_VOLTAGE, 4881000);
@@ -473,7 +491,14 @@ test_sdp_poll(void)
     respond(ACE6_USB_TYPE, 2);
     policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     assert(!battery.sdp_reported && !battery.sdp_gear.valid);
-    assert(!fresh_usbtemp && usbtemp_invalidations > 0 && usbtemp_requests == 2);
+    assert(!connector.fresh && !monitor_active && usbtemp_invalidations > 0 && usbtemp_requests == 1);
+    advance_period();
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_REVERSE);
+    respond(ACE6_BATT_PRESENT, 1);
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
+    assert(!monitor_active && (battery.last_sdp.blocked & ACE6_SDP_SINK));
     advance_period();
     input_round(1);
     assert(pending && query == ACE6_USB_PORT_LIMIT);
@@ -485,7 +510,7 @@ test_sdp_poll(void)
     respond(ACE6_USB_IN_STATUS, 0);
     assert(!battery.sdp_reported && ace6_battery_usb_snapshot().online == 0);
     battery_stop();
-    puts("SDP qualification: coherent sample, absent native protection, adapter change and unplug passed");
+    puts("SDP qualification: coherent monitor start, stable polling, optional query failure, reverse role and unplug passed");
 }
 
 int main(void)
