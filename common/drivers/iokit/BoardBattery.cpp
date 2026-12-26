@@ -128,6 +128,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	bool external = b->external > 0;
 	bool charging = external && b->status == 1;            /* POWER_SUPPLY_STATUS_CHARGING */
 	bool cell_measurements = b->cell_voltage_uv[0] > 0 && b->cell_voltage_uv[1] > 0;
+	bool gauge_capacities = cell_measurements && b->full_uah > 0;
 
 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	setBatteryInstalled(b->present != 0);
@@ -151,7 +152,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	setAmperage(b->current_ua / 1000);
 	number("InstantAmperage", b->current_ua / 1000);
 	number("Temperature", b->temperature_hundredths);
-	if (b->charge_uah > 0) {
+	if (gauge_capacities || b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
 	if (b->full_uah > 0) {
@@ -161,7 +162,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	if (b->design_uah > 0) {
 		number("DesignCapacity", b->design_uah / 1000);
 	}
-	if (b->cycles > 0) {
+	if (gauge_capacities || b->cycles > 0) {
 		setCycleCount((unsigned) b->cycles);
 	}
 	if (b->minutes_to_empty >= -1 && b->minutes_to_full >= -1) {

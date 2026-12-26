@@ -8,6 +8,7 @@ enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore
 enum {XgSda,XgScl};
 enum {XgAddress = 0x55, XgWriteAddress = XgAddress << 1, XgReadAddress = XgWriteAddress | 1,
  XgMac = 0x3e, XgDaStatus1 = 0x0071};
+enum { XgRemainingCapacity = 0x10, XgFullCapacity = 0x12, XgCycleCount = 0x2a };
 struct xg_bus {void *ctx;int (*low)(void *,unsigned,unsigned);int (*sample)(void *,unsigned);void (*delay)(void *,unsigned);};
 struct xg_gauge_io {
  void *ctx;
@@ -15,7 +16,9 @@ struct xg_gauge_io {
  enum xg_result (*write_mac)(void *);
  void (*delay)(void *, unsigned);
 };
-static int xg_register_allowed(unsigned r){return r==6||r==8||r==10||r==12||r==44;}
+static int xg_register_allowed(unsigned r){
+ return r==6||r==8||r==10||r==12||r==44||r==XgRemainingCapacity||r==XgFullCapacity||r==XgCycleCount;
+}
 static enum xg_result xg_clock_high(struct xg_bus *b){
  if(!b->low(b->ctx,XgScl,0))return XgIo;
  for(unsigned n=0;n<1000;n++){int v=b->sample(b->ctx,XgScl);if(v<0)return XgIo;if(v)return XgOk;b->delay(b->ctx,1);}return XgClock;
@@ -168,6 +171,7 @@ static inline int xg_raw_valid(const struct xg_raw *r){
 
 struct xg_pack {
  uint16_t cell_mv[2], pack_mv, soc;
+ uint16_t remaining_mah, full_mah, cycles;
  int32_t temperature_centi, current_ua;
 };
 
@@ -184,6 +188,15 @@ xg_gauge_read_pack(const struct xg_gauge_io *io, struct xg_pack *out)
  if (result) return result;
  if (!xg_raw_valid(&raw) || pack.cell_mv[0] < 1000 || pack.cell_mv[0] > 5000 ||
      pack.cell_mv[1] < 1000 || pack.cell_mv[1] > 5000) return XgData;
+
+ // SN28 thresholds from the OnePlus gauge HAL. Zero RM and cycle count are valid.
+ result = xg_gauge_read_word(io, XgRemainingCapacity, &pack.remaining_mah);
+ if (!result) result = xg_gauge_read_word(io, XgFullCapacity, &pack.full_mah);
+ if (!result) result = xg_gauge_read_word(io, XgCycleCount, &pack.cycles);
+ if (result) return result;
+ if (pack.remaining_mah > 12000 || pack.full_mah < 10 || pack.full_mah > 12000 ||
+     pack.cycles > 5000) return XgData;
+
  pack.pack_mv = raw.voltage;
  pack.soc = raw.soc;
  pack.temperature_centi = ((int32_t)raw.temperature - 2731) * 10;

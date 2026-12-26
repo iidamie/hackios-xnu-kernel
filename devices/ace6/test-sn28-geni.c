@@ -143,12 +143,16 @@ main(void)
 	word(0x2c, 49);
 	word(0x06, 3025);
 	word(0x0c, (uint16_t)-139);
+	word(XgRemainingCapacity, 2218);
+	word(XgFullCapacity, 3191);
+	word(XgCycleCount, 374);
 	struct xg_pack sample;
 	const struct xg_gauge_io io = { &device, xg_geni_read, xg_geni_write_mac, delay_mac };
 	assert(xg_gauge_read_pack(&io, &sample) == XgOk);
 	assert(sample.cell_mv[0] == 3861 && sample.cell_mv[1] == 3856 && sample.pack_mv == 7717);
 	assert(sample.soc == 49 && sample.temperature_centi == 2940 && sample.current_ua == -139000);
-	assert(command_delays == 1 && geni.commands == 11 && geni.stops == 6);
+	assert(sample.remaining_mah == 2218 && sample.full_mah == 3191 && sample.cycles == 374);
+	assert(command_delays == 1 && geni.commands == 17 && geni.stops == 9);
 	assert(xg_geni_end(&device));
 	restored();
 

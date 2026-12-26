@@ -75,8 +75,8 @@ static int write_reg(void *ctx,uint64_t a,uint32_t v){
 int main(void){unsigned cases=0;
 #define CHECK(c) do{assert(c);cases++;}while(0)
  struct wire w;struct xg_bus bus={&w,low,sample,delay_us};uint16_t value;
- const unsigned regs[]={6,8,10,12,44};
- for(unsigned i=0;i<5;i++){
+ const unsigned regs[]={6,8,10,12,44,XgRemainingCapacity,XgFullCapacity,XgCycleCount};
+ for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);i++){
   prepare(&w,regs[i],0xa652);value=0;CHECK(xg_read_word(&bus,regs[i],&value)==XgOk&&value==0xa652);
   CHECK(w.at==w.n&&w.edge_n==47);CHECK(byte_at(&w,0)==0xaa&&byte_at(&w,9)==regs[i]&&byte_at(&w,19)==0xab);
   CHECK(w.scl_low_us[18]>=5); // Register ACK falling edge to repeated START SCL release.
@@ -126,13 +126,29 @@ int main(void){unsigned cases=0;
   if(i==5){
    push(&w,1);send_bits(&w,0xaa);w.bits[w.n-1]=1;push(&w,1);
   } else queue_word(&w,0x0c,i==0?139:0xff75);
+  if(i<3){
+   queue_word(&w,XgRemainingCapacity,i==0?0:2218);
+   queue_word(&w,XgFullCapacity,3191);
+   queue_word(&w,XgCycleCount,i==0?0:374);
+  }
   struct xg_pack previous=pack;
   enum xg_result expected=i<3?XgOk:i==5?XgNack:XgData;
   CHECK(xg_read_pack(&bus,&pack)==expected&&w.at==w.n);
   if(!expected){
    CHECK(pack.cell_mv[0]==3861&&pack.cell_mv[1]==3856&&pack.pack_mv==7702&&pack.soc==soc_values[i]);
    CHECK(pack.temperature_centi==2940&&pack.current_ua==(i==0?139000:-139000));
+   CHECK(pack.remaining_mah==(i==0?0:2218)&&pack.full_mah==3191&&pack.cycles==(i==0?0:374));
   } else CHECK(!memcmp(&pack,&previous,sizeof(pack)));
+ }
+ const unsigned capacities[][3]={{12001,3191,374},{2218,9,374},{2218,12001,374},{2218,3191,5001}};
+ for(unsigned i=0;i<sizeof(capacities)/sizeof(capacities[0]);i++){
+  w=(struct wire){0};queue_cells(&w,0x71,3861,3856);queue_word(&w,0x08,7702);
+  queue_word(&w,0x2c,49);queue_word(&w,0x06,3025);queue_word(&w,0x0c,0xff75);
+  queue_word(&w,XgRemainingCapacity,capacities[i][0]);
+  queue_word(&w,XgFullCapacity,capacities[i][1]);
+  queue_word(&w,XgCycleCount,capacities[i][2]);
+  struct xg_pack previous=pack;
+  CHECK(xg_read_pack(&bus,&pack)==XgData&&w.at==w.n&&!memcmp(&pack,&previous,sizeof(pack)));
  }
  struct gpio_model m={.cfg={0x84,0x84},.data={3,3}};struct xg_gpio_io io={&m,read_reg,write_reg};struct xg_gpio g;
  CHECK(xg_gpio_begin(&io,&g)==XgOk&&g.owned&&!g.restored);

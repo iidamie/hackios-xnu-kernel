@@ -19,6 +19,10 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern void hakios_tl(const char *, ...) __printflike(1, 2);
 
+/* Stock PLQ110 FDT specifies 7800 mAh at single-cell voltage. The two
+ * series cells add their voltages while carrying the same charge. */
+enum { SN28_PACK_DESIGN_UAH = 3900000 };
+
 static _Atomic bool sn28_stop_requested, sn28_live;
 static _Atomic bool sn28_bus_safe = true;
 
@@ -110,6 +114,10 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 		.temperature_hundredths = sample->temperature_centi,
 		.present = 1,
 		.external = usb.online,
+		.charge_uah = sample->remaining_mah * 1000,
+		.full_uah = sample->full_mah * 1000,
+		.design_uah = SN28_PACK_DESIGN_UAH,
+		.cycles = sample->cycles,
 		.usb_type = usb.type,
 		.usb_voltage_uv = usb.voltage_uv,
 		.usb_current_ua = usb.current_ua,
@@ -153,9 +161,11 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 			good++;
 			if (good <= 4 || good % 12 == 0 || last_online != usb.online) {
 				hakios_tl("ace6-sn28: sample=%u cells_mV=%u/%u pack_mV=%u soc=%u current_uA=%d "
-				    "temp_centi=%d usb_online=%d restored=1 backend=%s\n", good, sample.cell_mv[0],
+				    "temp_centi=%d usb_online=%d restored=1 backend=%s remaining_mAh=%u full_mAh=%u cycles=%u\n",
+				    good, sample.cell_mv[0],
 				    sample.cell_mv[1], sample.pack_mv, sample.soc, sample.current_ua,
-				    sample.temperature_centi, usb.online, hardware ? "geni" : "gpio");
+				    sample.temperature_centi, usb.online, hardware ? "geni" : "gpio",
+				    sample.remaining_mah, sample.full_mah, sample.cycles);
 			}
 			last_online = usb.online;
 		} else {

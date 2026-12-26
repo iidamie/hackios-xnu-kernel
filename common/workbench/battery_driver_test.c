@@ -480,6 +480,7 @@ from_the_dual_cell_gauge(void)
 	struct hakios_battery_state state = {
 		.size = sizeof(state), .percent_hundredths = 4900, .voltage_uv = 7702000,
 		.current_ua = -139000, .temperature_hundredths = 2940, .present = 1,
+		.charge_uah = 2218000, .full_uah = 3191000, .design_uah = 3900000, .cycles = 374,
 		.external = -1, .cell_voltage_uv = { 3861000, 3856000 },
 	};
 	phone("phone-cmd");
@@ -493,6 +494,11 @@ from_the_dual_cell_gauge(void)
 	hakios_battery_report(&state);
 	CHECK(told()->external == 1 && s("battery_charger_present") == 1 && s("battery_charging") == 0,
 	    "USB presence says nothing about charging");
+	CHECK(told()->charge_uah == 2218000 && s("battery_full_uah") == 3191000 &&
+	    s("battery_design_uah") == 3900000 && s("battery_cycles") == 374, "series-pack capacities and cycle count reach consumers");
+	state.charge_uah = state.cycles = 0;
+	hakios_battery_report(&state);
+	CHECK(told()->charge_uah == 0 && s("battery_cycles") == 0, "the SN28 can report a measured zero");
 
 	/* Model an existing caller whose allocation ends before the extension. */
 	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
@@ -501,11 +507,11 @@ from_the_dual_cell_gauge(void)
 	memcpy(legacy, &state, state.size);
 	hakios_battery_report(legacy);
 	free(legacy);
-	CHECK(reported == 3 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
+	CHECK(reported == 4 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
 	    told()->cell_voltage_uv[1] == 0 && s("battery_from_dsp") == 1, "the old ABI remains valid");
 	state.size--;
 	hakios_battery_report(&state);
-	CHECK(reported == 3, "invalid caller size is rejected");
+	CHECK(reported == 4, "invalid caller size is rejected");
 }
 
 /* the arithmetic: the table, the resistance, the firmware's figure believed only when the voltage agrees */

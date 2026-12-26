@@ -246,10 +246,14 @@ battery_time_tell(struct hakios_battery_state *state)
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
 	way = state->external < 0 ? 0 : bat_time_way(state->external, state->status);
 	bat_time_look(&battery_time, way, state->current_ua, now_ns / NSEC_PER_MSEC);
+	/* The SN28 publishes remaining and full capacity together, including a measured zero. */
+	bool gauge_capacities = state->cell_voltage_uv[0] > 0 && state->cell_voltage_uv[1] > 0 && state->full_uah > 0;
+	int full_uah = state->full_uah > 0 ? state->full_uah : battery_full_uah;
+	int charge_uah = gauge_capacities ? state->charge_uah :
+	    bat_time_charge_uah(state->charge_uah, full_uah, state->percent_hundredths);
 	/* (no battery: no time. The average is the look's own way, which is this reading's unless its current cannot be) */
 	minutes = state->present && battery_time.way == way ? bat_time_minutes(&battery_time,
-	    bat_time_charge_uah(state->charge_uah, state->full_uah > 0 ? state->full_uah : battery_full_uah,
-	    state->percent_hundredths), state->full_uah > 0 ? state->full_uah : battery_full_uah) : BAT_TIME_UNKNOWN;
+	    charge_uah, full_uah) : BAT_TIME_UNKNOWN;
 	battery_average_ma = battery_time.average_ua / 1000;
 	if (minutes >= 0 && battery_time_said_way != way) {
 		/* (once each time the charge turns: what Darwin is told can be read beside it, userland's battery_test) */
@@ -438,7 +442,7 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	if (b->design_uah > 0) {
 		battery_design_uah = b->design_uah;
 	}
-	if (b->cycles > 0) {
+	if (b->cycles > 0 || (b->full_uah > 0 && b->cell_voltage_uv[0] > 0 && b->cell_voltage_uv[1] > 0)) {
 		battery_cycles = b->cycles;
 	}
 	back = battery_source == BATTERY_FROM_LOADER && battery_dsp_gave_way;
