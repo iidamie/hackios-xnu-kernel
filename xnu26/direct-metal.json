@@ -40,6 +40,7 @@
     "bsd/dev/ace6/ace6_cpufreq.c",
     "iokit/Kernel/Ace6GPU.cpp",
     "iokit/Kernel/Ace6AmbientLight.cpp",
+    "iokit/Kernel/Ace6SMC.cpp",
     "iokit/Kernel/Ace6IORegistryEntry.cpp",
     "iokit/Kernel/MiniIOSurface.cpp",
     "iokit/Kernel/MiniIOMobileFramebuffer.cpp",

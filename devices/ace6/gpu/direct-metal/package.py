@@ -303,7 +303,26 @@ def restore_resident_locationd(jobs, original, volume):
     jobs[path] = job
 
 
-def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None):
+def restore_resident_powerlog(jobs, original, volume):
+    label = 'com.apple.PerfPowerServices'
+    executable = '/usr/libexec/PerfPowerServices'
+    path = f'/System/Library/LaunchDaemons/{label}.plist'
+    job = plistlib.loads((original / path.lstrip('/')).read_bytes())
+    require(job.get('Label') == label and job.get('ProgramArguments') == [executable] and
+            job.get('UserName') == 'mobile' and volume.lookup(executable),
+            '23G90 PerfPowerServices job or executable missing')
+    service = 'com.apple.powerlog.plxpclogger.xpc'
+    require(job.get('MachServices', {}).get(service) is True, '23G90 PowerLog logger service missing')
+    require(not any(key != path and (other.get('Label') == label or service in other.get('MachServices', {}))
+                    for key, other in jobs.items()), 'duplicate PowerLog logger service')
+    # As in K90's restored job, let launchd start it when PowerLog clients connect.
+    job.pop('KeepAlive', None)
+    job.pop('RunAtLoad', None)
+    jobs[path] = job
+
+
+def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None,
+                    battery_usage=False):
     # Existing UFS installations have the original job cache. Use common's
     # bindfs layout so the board job list can be updated with the RAM payload.
     container = P['Container'](system)
@@ -323,6 +342,8 @@ def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test
                 require(jobs and all(job.get('Label') != 'com.apple.nearbyd' for job in jobs.values()),
                         'unexpected UWB job alias')
                 restore_resident_locationd(jobs, original, volume)
+                if battery_usage:
+                    restore_resident_powerlog(jobs, original, volume)
                 if wifi:
                     labels = {job.get('Label') for job in jobs.values()}
                     for label in ('com.apple.wifid', 'com.apple.wifip2pd', 'com.apple.configd'):
@@ -621,7 +642,7 @@ def stage_wifi_test(tree, credentials):
 def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
               shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
               full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
-              vpu_firmware=None, torch=False, ssc_registry=None):
+              vpu_firmware=None, torch=False, ssc_registry=None, battery_usage=False):
     tree = tmp / 'aux'
     tree.mkdir()
     P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
@@ -639,7 +660,7 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
     if ufs_root:
         build_ufs_init(tmp, tree / 'sbin/init', shader_cache, extended_cache, presentation_perf, full_perf, bool(wifi))
         stage_job_cache(base / 'system-23g90.apfs', tree, original, tap_args, wifi,
-                        bool(wifi_test), ipa)
+                        bool(wifi_test), ipa, battery_usage)
     require(not any('vulkan' in p.name.lower() or 'HakiosMetal' in p.name or p.name == 'rc.gpu'
                     for p in tree.rglob('*')), 'legacy graphics in base auxiliary image')
     keyboard = runpy.run_path(str(BOARD / 'seed-keyboard-ios26.py'))['seed_keyboard'](tree)
@@ -732,6 +753,8 @@ def main():
                          help='Enable PLQ110 SN28Z729 hardware I2C and PMIC GLINK USB telemetry')
     battery.add_argument('--battery-gpio', action='store_true',
                          help='Use the PLQ110 GPIO gauge path for comparison')
+    parser.add_argument('--battery-usage', action='store_true',
+                        help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
                         help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
@@ -791,6 +814,7 @@ def main():
     parser.add_argument('--original', type=Path, default=Path('/root/hakios26-23g90/rootfs'))
     args = parser.parse_args()
     require(not args.ufs_data or args.ufs_root, '--ufs-data requires --ufs-root')
+    require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     require(not (args.battery_telemetry or args.battery_gpio) or args.speaker_firmware,
@@ -868,6 +892,9 @@ def main():
                     'System does not match its resource audit')
     kernel = args.kernel or args.build / 'kernel/mach.development.bcm2837'
     raw = kernel.read_bytes()
+    if args.battery_usage:
+        require(b'ace6-smc: registered read-only empty key catalogue' in raw,
+                '--battery-usage requires a kernel with finite SMC enumeration')
     for marker in (b'AnnibaleMetalDevice', b'AnnibaleGPU registered with A830 BOs', b'oem stop',
                    b'ace6_direct_capture', b'ace6_sched', b'direct: cores at', b'direct: cpu %u at'):
         require(marker in raw, f'missing {marker}')
@@ -1049,7 +1076,7 @@ def main():
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
                                                 args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch,
-                                                registry)
+                                                registry, args.battery_usage)
         if AMBIENT_LIBRARY in graphics:
             require(b'TCS3720 HID registry binding' in raw, 'kernel lacks the PLQ110 environment driver')
         for ext in ('.img', '.json'):
