@@ -7,6 +7,7 @@
 #define PMIC_INTENT_BYTES ACE6_OEM_REPLY_BYTES
 #define PMIC_INITIAL_INTENTS 4u
 #define PMIC_MAX_INTENTS 8u
+#define PMIC_SET_TIMEOUT_US 2500000u /* OnePlus BC_WAIT_TIME_MS */
 
 struct pmic_fragment {
 	uint32_t used, total;
@@ -16,8 +17,8 @@ struct pmic_fragment {
 static struct {
 	struct glink_intent_pool intents;
 	struct pmic_fragment fragment[PMIC_MAX_INTENTS];
-	uint64_t intent_retry_at;
-	unsigned advertised, pending_query;
+	uint64_t intent_retry_at, set_deadline;
+	unsigned advertised, pending_id;
 	uint16_t remote;
 	bool wanted, open_sent, opened, closing, close_sent, close_ack, pending;
 	bool subscribe_usb, subscribed, usb_notice;
@@ -98,7 +99,11 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
-			pmic.reply = ace6_battery_decode(pmic.pending_query, frame->data, total, &pmic.value);
+			if (!pmic.set_deadline) {
+				pmic.reply = ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.value);
+			} else if (now_us() < pmic.set_deadline) {
+				pmic.reply = ace6_pmic_decode_control(pmic.pending_id, frame->data, total);
+			}
 		}
 		total = 0;
 	}
@@ -164,13 +169,9 @@ pmic_send_payload(const uint8_t *data, unsigned bytes)
 	return false;
 }
 
-int
-ace6_adsp_pmic_send(unsigned query)
+static int
+pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 {
-	uint8_t data[ACE6_BATT_BYTES];
-	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
-	unsigned bytes = ace6_battery_request_bytes(query);
-
 	int error = EAGAIN;
 	lck_mtx_lock(&glink_rx_lock);
 	if (!adsp_hw_up || !pmic.wanted) {
@@ -188,7 +189,8 @@ ace6_adsp_pmic_send(unsigned query)
 		}
 		if (pmic.advertised && pmic_send_payload(data, bytes)) {
 			pmic.pending = true;
-			pmic.pending_query = query;
+			pmic.pending_id = id;
+			pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
 			pmic.reply = ACE6_BATT_UNMATCHED;
 			error = 0;
 		} else if (pmic.advertised) {
@@ -204,16 +206,39 @@ ace6_adsp_pmic_send(unsigned query)
 }
 
 int
+ace6_adsp_pmic_send(unsigned query)
+{
+	uint8_t data[ACE6_BATT_BYTES];
+	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
+	return pmic_send_request(query, data, ace6_battery_request_bytes(query), false);
+}
+
+int
+ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
+{
+	uint8_t data[ACE6_BATT_BYTES];
+	if (!ace6_pmic_encode_control(control, value, data)) return EINVAL;
+	return pmic_send_request(control, data, sizeof(data), true);
+}
+
+int
 ace6_adsp_pmic_result(int32_t *value)
 {
 	int error = EAGAIN;
 	lck_mtx_lock(&glink_rx_lock);
 	if (!adsp_hw_up || !pmic.pending) {
 		error = ENOTCONN;
+	} else if ((!value) != (pmic.set_deadline != 0)) {
+		error = EINVAL;
 	} else if (pmic.reply != ACE6_BATT_UNMATCHED) {
 		error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
-		if (!error) *value = pmic.value;
+		if (!error && value) *value = pmic.value;
 		pmic.pending = false;
+	} else if (pmic.set_deadline && now_us() >= pmic.set_deadline) {
+		/* The protocol has no transaction ID. Close before reusing the
+		 * channel so a late response cannot complete the next write. */
+		pmic_begin_close();
+		error = ETIMEDOUT;
 	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;

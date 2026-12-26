@@ -309,6 +309,90 @@ test_usb_notification(void)
 	assert(pmic.subscribe_usb && !pmic.subscribed && !ace6_adsp_pmic_take_usb_notice(&connected) && !connected);
 }
 
+static void
+make_set_reply(uint8_t frame[ACE6_BATT_BYTES], uint32_t opcode, uint32_t property, uint32_t result)
+{
+	ace6_battery_put(frame, 32778);
+	ace6_battery_put(frame + 4, 1);
+	ace6_battery_put(frame + 8, opcode);
+	ace6_battery_put(frame + 12, property);
+	ace6_battery_put(frame + 16, 0); /* ACK has no authoritative readback. */
+	ace6_battery_put(frame + 20, result);
+}
+
+static void
+test_set_requests(void)
+{
+	const struct { enum ace6_pmic_control control; uint32_t opcode, property, value; } requests[] = {
+		{ ACE6_PMIC_SET_ICL_UA, 0x33, 5, 0 },
+		{ ACE6_PMIC_SET_ICL_UA, 0x33, 5, UINT32_MAX },
+		{ ACE6_PMIC_SET_ICL_UA, 0x33, 5, 500000 },
+		{ ACE6_PMIC_SET_CHARGE_ENABLED, 0x31, 0x18, 0 },
+		{ ACE6_PMIC_SET_CHARGE_ENABLED, 0x31, 0x18, 1 },
+		{ ACE6_PMIC_SET_FCC_UA, 0x31, 10, 600000 },
+		{ ACE6_PMIC_SET_FV_MV, 0x31, 8, 4490 },
+	};
+	memset(&pmic, 0, sizeof(pmic));
+	assert(ace6_adsp_pmic_start(true));
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_CONTROL_COUNT, 0) == EINVAL);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 2) == EINVAL);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == EAGAIN);
+	pmic.opened = pmic.subscribed = true;
+	pmic.remote = 17;
+	pmic.intents.head = &peer;
+
+	uint8_t *frame = incoming + 16;
+	for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+		available = true;
+		assert(!ace6_adsp_pmic_set(requests[i].control, requests[i].value));
+		assert(ace6_battery_word(outgoing + 8) == ACE6_BATT_BYTES);
+		assert(ace6_battery_word(outgoing + 16) == 32778 && ace6_battery_word(outgoing + 20) == 1);
+		assert(ace6_battery_word(outgoing + 24) == requests[i].opcode);
+		assert(ace6_battery_word(outgoing + 28) == 0);
+		assert(ace6_battery_word(outgoing + 32) == requests[i].property);
+		assert(ace6_battery_word(outgoing + 36) == requests[i].value);
+		assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == EAGAIN);
+		assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_ICL_UA, 0) == EAGAIN);
+
+		int32_t value = -1;
+		assert(ace6_adsp_pmic_result(&value) == EINVAL && value == -1);
+		make_set_reply(frame, requests[i].opcode - 1, requests[i].property, 0);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+		make_set_reply(frame, requests[i].opcode, requests[i].property + 1, 0);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+		make_set_reply(frame, requests[i].opcode, requests[i].property, 0);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES - 1, 0));
+		assert(ace6_adsp_pmic_result(NULL) == EAGAIN);
+
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, 16, 8));
+		memmove(frame, frame + 16, 8);
+		assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
+		assert(!ace6_adsp_pmic_result(NULL));
+	}
+
+	available = true;
+	assert(!ace6_adsp_pmic_set(ACE6_PMIC_SET_FCC_UA, 0));
+	make_set_reply(frame, 0x31, 10, 9);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(ace6_adsp_pmic_result(NULL) == EPROTO);
+
+	available = true;
+	assert(!ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0));
+	clock_us += PMIC_SET_TIMEOUT_US;
+	make_set_reply(frame, 0x31, 0x18, 0);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(ace6_adsp_pmic_result(NULL) == ETIMEDOUT);
+	assert(pmic.closing && pmic.close_sent && !pmic.pending);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == EAGAIN);
+	assert(ace6_adsp_pmic_result(NULL) == ENOTCONN);
+	pmic.close_ack = true;
+	pmic.remote = 0;
+	pmic_finish_close();
+	assert(!pmic.set_deadline && !pmic.pending && pmic.wanted);
+	ace6_adsp_pmic_stop();
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == ENXIO);
+}
+
 int
 main(void)
 {
@@ -316,6 +400,7 @@ main(void)
 	test_charger_codec();
 	test_channel();
 	test_usb_notification();
-	puts("PLQ110 PMIC GET codec, USB notifications, GLINK intents, fragmented replies, and channel close passed");
+	test_set_requests();
+	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;
 }

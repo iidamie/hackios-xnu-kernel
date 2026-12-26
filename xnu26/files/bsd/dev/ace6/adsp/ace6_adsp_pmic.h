@@ -2,11 +2,15 @@
 #ifndef ACE6_ADSP_PMIC_H
 #define ACE6_ADSP_PMIC_H
 
-#include "../power/Ace6BatteryRead.h"
+#include "Ace6PmicControl.h"
 
 bool ace6_adsp_pmic_start(bool subscribe_usb);
 void ace6_adsp_pmic_stop(void);
 int ace6_adsp_pmic_send(unsigned query);
+/* For the battery worker's future charge policy. The caller supplies a
+ * policy-derived value. ETIMEDOUT means the write may have taken effect. */
+int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value);
+/* Pass a result pointer for GET or NULL for a SET acknowledgement. */
 int ace6_adsp_pmic_result(int32_t *value);
 bool ace6_adsp_pmic_take_usb_notice(bool *connected);
 void ace6_adsp_pmic_reconnect(void);
