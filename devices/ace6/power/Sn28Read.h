@@ -2,6 +2,7 @@
 // Fixed-address gauge telemetry. The only extended command is DA_STATUS1.
 #ifndef ACE6_SN28_READ_H
 #define ACE6_SN28_READ_H
+#include <stdbool.h>
 #include <stdint.h>
 enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore,XgData,XgRegister,XgEcho};
 enum {XgSda,XgScl};
@@ -12,8 +13,11 @@ static enum xg_result xg_clock_high(struct xg_bus *b){
  if(!b->low(b->ctx,XgScl,0))return XgIo;
  for(unsigned n=0;n<1000;n++){int v=b->sample(b->ctx,XgScl);if(v<0)return XgIo;if(v)return XgOk;b->delay(b->ctx,1);}return XgClock;
 }
-static enum xg_result xg_start(struct xg_bus *b){
- if(!b->low(b->ctx,XgSda,0))return XgIo;enum xg_result r=xg_clock_high(b);if(r)return r;
+static enum xg_result xg_start(struct xg_bus *b, bool repeated){
+ if(!b->low(b->ctx,XgSda,0))return XgIo;
+ // After the register ACK, keep SCL low for Standard-mode tLOW before releasing it.
+ if(repeated)b->delay(b->ctx,5);
+ enum xg_result r=xg_clock_high(b);if(r)return r;
  int v=b->sample(b->ctx,XgSda);if(v<0)return XgIo;if(!v)return XgBusy;
  b->delay(b->ctx,5);if(!b->low(b->ctx,XgSda,1))return XgIo;b->delay(b->ctx,5);
  return b->low(b->ctx,XgScl,1)?XgOk:XgIo;
@@ -61,10 +65,10 @@ xg_finish(struct xg_bus *bus, enum xg_result result)
 static inline enum xg_result
 xg_read_bytes(struct xg_bus *bus, unsigned reg, uint8_t *data, unsigned count)
 {
- enum xg_result result = xg_start(bus);
+ enum xg_result result = xg_start(bus, false);
  if (result) return result;
  if (!(result = xg_send(bus, XgWriteAddress)) && !(result = xg_send(bus, reg)) &&
-     !(result = xg_start(bus)) && !(result = xg_send(bus, XgReadAddress))) {
+     !(result = xg_start(bus, true)) && !(result = xg_send(bus, XgReadAddress))) {
   for (unsigned index = 0; index < count && !result; index++) {
    result = xg_receive(bus, index == count - 1, &data[index]);
   }
@@ -96,7 +100,7 @@ xg_read_cells(struct xg_bus *bus, uint16_t cells[2])
  // OnePlus's extended command uses Write Word, STOP, 1 ms, then a six-byte read.
  for (unsigned attempt = 0; attempt < 4; attempt++) {
   if (attempt) bus->delay(bus->ctx, 2000);
-  enum xg_result result = xg_start(bus);
+  enum xg_result result = xg_start(bus, false);
   if (result) return result;
   if (!(result = xg_send(bus, XgWriteAddress)) && !(result = xg_send(bus, XgMac)) &&
       !(result = xg_send(bus, XgDaStatus1 & 0xff))) {

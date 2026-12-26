@@ -6,12 +6,15 @@
 #include "power/Sn28Gpio.h"
 struct wire {
  unsigned low[2], bits[512], n, at, edges[512], edge_n, calls, delays, stretch, stuck;
+ unsigned scl_fell_at, scl_low_us[512];
  unsigned gaps[8], gap_edges[8], gap_count;
 };
 static int low(void *ctx,unsigned pin,unsigned down){
  struct wire *w=ctx;assert(pin<2&&down<2);w->calls++;
+ if(pin==XgScl&&!w->low[pin]&&down) w->scl_fell_at=w->delays;
  if(pin==XgScl&&w->low[pin]&&!down){
   assert(w->edge_n < sizeof(w->edges) / sizeof(w->edges[0]));
+  w->scl_low_us[w->edge_n]=w->delays-w->scl_fell_at;
   w->edges[w->edge_n++]=!w->low[XgSda];
  }
  w->low[pin]=down;return 1;
@@ -76,12 +79,16 @@ int main(void){unsigned cases=0;
  for(unsigned i=0;i<5;i++){
   prepare(&w,regs[i],0xa652);value=0;CHECK(xg_read_word(&bus,regs[i],&value)==XgOk&&value==0xa652);
   CHECK(w.at==w.n&&w.edge_n==47);CHECK(byte_at(&w,0)==0xaa&&byte_at(&w,9)==regs[i]&&byte_at(&w,19)==0xab);
+  CHECK(w.scl_low_us[18]>=5); // Register ACK falling edge to repeated START SCL release.
   CHECK(w.edges[36]==0&&w.edges[45]==1);CHECK(!w.low[0]&&!w.low[1]);
  }
  for(unsigned reg=0;reg<256;reg++)if(!xg_register_allowed(reg)){
   memset(&w,0,sizeof(w));value=0xbeef;CHECK(xg_read_word(&bus,reg,&value)==XgRegister&&value==0xbeef&&w.calls==0);
  }
  prepare(&w,6,3100);w.bits[0]=0;value=0xbeef;CHECK(xg_read_word(&bus,6,&value)==XgBusy&&value==0xbeef);
+ prepare(&w,6,3100);w.bits[9]=0;w.n=10;
+ CHECK(xg_read_word(&bus,6,&value)==XgBusy&&value==0xbeef&&w.edge_n==19&&w.at==w.n);
+ CHECK(!w.low[XgSda]&&!w.low[XgScl]); // Do not issue a STOP on an occupied bus.
  prepare(&w,6,3100);w.bits[1]=0;value=0xbeef;CHECK(xg_read_word(&bus,6,&value)==XgArbitration&&value==0xbeef&&w.edge_n==1);
  prepare(&w,6,3100);w.bits[5]=1;w.bits[6]=1;w.n=7;value=0xbeef;CHECK(xg_read_word(&bus,6,&value)==XgNack&&value==0xbeef);
  prepare(&w,6,3100);w.stretch=3;CHECK(xg_read_word(&bus,6,&value)==XgOk&&value==3100);
@@ -95,6 +102,7 @@ int main(void){unsigned cases=0;
  CHECK(w.at==w.n&&w.edge_n==120&&w.gap_count==1&&w.gaps[0]==1000&&w.gap_edges[0]==37);
  CHECK(byte_at(&w,0)==0xaa&&byte_at(&w,9)==0x3e&&byte_at(&w,18)==0x71&&byte_at(&w,27)==0);
  CHECK(byte_at(&w,37)==0xaa&&byte_at(&w,46)==0x3e&&byte_at(&w,56)==0xab);
+ CHECK(w.scl_low_us[55]>=5); // DA_STATUS1 readback also uses a repeated START.
  for(unsigned i=0;i<6;i++) CHECK(w.edges[73+i*9]==(i==5));
  CHECK(!w.low[0]&&!w.low[1]);
  w=(struct wire){0};queue_cells(&w,0x72,1111,2222);queue_cells(&w,0x71,3742,3799);
