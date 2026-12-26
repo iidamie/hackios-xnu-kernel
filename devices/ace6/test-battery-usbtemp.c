@@ -256,6 +256,12 @@ test_rise(void)
 	}
 
 	run = (struct thermal_run){ 0 };
+	for (unsigned i = 0; i < 11; i++) assert(observe(&run, 36, 24, 2400, true, true) == 50);
+	assert(run.policy.history == 11);
+	assert(observe(&run, 39, 24, 2400, true, true) == 50);
+	assert(!run.policy.trip && run.policy.baseline[0] == 39 && run.policy.history == 1);
+
+	run = (struct thermal_run){ 0 };
 	observe(&run, 37, 27, 2500, true, true);
 	assert(observe(&run, 40, 27, 2500, true, false) == 50 && !run.policy.history);
 	assert(observe(&run, 57, 57, 2500, true, false) == 5);
@@ -267,7 +273,7 @@ test_rise(void)
 	assert(run.policy.remaining == 2);
 	ace6_usbtemp_clear_history(&run.policy);
 	assert(observe(&run, 50, 50, 2500, true, true) == 50 && !run.policy.trip);
-	puts("USB connector rapid rise: cool and warm windows, gauge loss, stalled sampler and invalidation passed");
+	puts("USB connector rapid rise: cool and warm windows, baseline rollover, gauge loss, stalled sampler and invalidation passed");
 }
 
 int

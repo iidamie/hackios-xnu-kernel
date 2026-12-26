@@ -173,14 +173,15 @@ ace6_usbtemp_observe(struct ace6_usbtemp_policy *policy, uint64_t now_ms, const 
 		policy->history = 0;
 		return ACE6_USBTEMP_MONITOR_MS;
 	}
-	if (!policy->history) {
+	const unsigned window = ntc[0] < 40 && ntc[1] < 40 ? 10 : 30;
+	if (!policy->history || policy->history > window) {
 		policy->baseline[0] = ntc[0];
 		policy->baseline[1] = ntc[1];
 	}
 	/* Keep a sensor fault out of the rise baseline. The other channel
 	 * can still detect a real rise using its own valid history. */
-	const unsigned window = ntc[0] < 40 && ntc[1] < 40 ? 10 : 30;
-	policy->history = policy->history > window ? 0 : policy->history + 1;
+	if (policy->history > window) policy->history = 0;
+	policy->history++;
 	const int left = ace6_usbtemp_ntc_valid(policy->baseline[0]) ? policy->baseline[0] + 3 : 100;
 	const int right = ace6_usbtemp_ntc_valid(policy->baseline[1]) ? policy->baseline[1] + 3 : 100;
 	return ace6_usbtemp_begin_check(policy, ntc, ACE6_USBTEMP_RISE, left, right) ?
