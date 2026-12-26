@@ -128,14 +128,15 @@ sn28_sample_gpio(struct sn28_gpio *gpio, struct xg_pack *sample)
 
 static enum xg_result
 sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_details *details,
-    uint16_t qmax_mah[2], bool announce, bool *verified)
+    uint16_t qmax_mah[2], bool first_sample, bool log_setup_error, bool *verified)
 {
 	const struct xg_gauge_io io = { geni, xg_geni_read, xg_geni_select_mac, sn28_delay };
 	sn28_bus_safe = false;
 	const char *error = xg_geni_begin(geni);
-	if (announce) {
-		if (error) hakios_tl("ace6-sn28: GENI setup: %s\n", error);
-		else hakios_tl("ace6-sn28: GENI hub S1 controller ready 100000 Hz revision=%#x\n",
+	if (error) {
+		if (log_setup_error) hakios_tl("ace6-sn28: GENI setup: %s\n", error);
+	} else if (first_sample) {
+		hakios_tl("ace6-sn28: GENI hub S1 controller ready 100000 Hz revision=%#x\n",
 		    hakios_geni_se_rd(&geni->i2c.se, GENI_SE_FW_REVISION_RO));
 	}
 	enum xg_result result = error ? XgConfig : xg_gauge_read_pack(&io, sample);
@@ -145,10 +146,18 @@ sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_det
 		xg_gauge_read_qmax(&io, qmax_mah);
 	}
 	if (!result && verified) *verified = sn28_verify_pack(geni);
-	bool idle = error || (hakios_geni_se_rd(&geni->i2c.se, SN28_IO_STATUS) & 3) == 3;
-	if (!xg_geni_end(geni) || !idle) return XgRestore;
+	bool idle = error || xg_geni_wait_complete(geni);
+	if (!idle) {
+		hakios_tl("ace6-sn28: GENI idle timeout status=%#x io=%#x\n",
+		    hakios_geni_se_rd(&geni->i2c.se, GENI_SE_STATUS),
+		    hakios_geni_se_rd(&geni->i2c.se, SN28_IO_STATUS));
+	}
+	if (!xg_geni_end(geni)) {
+		hakios_tl("ace6-sn28: GENI resource restoration failed\n");
+		return XgRestore;
+	}
 	sn28_bus_safe = true;
-	return result;
+	return idle ? result : XgClock;
 }
 
 static void
@@ -193,6 +202,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	bool native_policy = mode == ACE6_BATTERY_SN28_SDP_POLICY;
 	bool qualify = native_policy || mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
 	struct xg_eco_details details = { .ui_soh_percent = -1 };
+	struct xg_pack last_sample;
 	uint16_t qmax_mah[2] = { 0 };
 	uint64_t details_at = 0, details_period, auth_retry_at = 0;
 	bool pack_verified = false;
@@ -207,6 +217,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	};
 	vm_size_t bytes = round_page(xg_pin(XgScl) + 8) - gpio.physical;
 	unsigned good = 0, failures = 0;
+	uint32_t published_usb_generation = 0;
 	int32_t last_online = -2;
 	gpio.mapping = ml_io_map_unmappable(gpio.physical, bytes, VM_WIMG_IO);
 	if (!gpio.mapping) hakios_tl("ace6-sn28: cannot map gauge GPIO\n");
@@ -219,13 +230,13 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		if (!mapped) hakios_tl("ace6-sn28: cannot map GENI or GCC\n");
 	}
 	while (mapped && !sn28_stop_requested) {
-		uint32_t usb_generation = ace6_battery_usb_generation();
 		struct xg_pack sample;
 		uint64_t now = mach_absolute_time();
 		bool read_details = (mode == ACE6_BATTERY_SN28_CHARGE_POLICY || qualify) && now >= details_at;
 		bool authenticate = native_policy && !pack_verified && now >= auth_retry_at;
 		enum xg_result result = hardware ?
-		    sn28_sample_geni(&geni, &sample, read_details ? &details : NULL, qmax_mah, !good && failures < 4,
+		    sn28_sample_geni(&geni, &sample, read_details ? &details : NULL, qmax_mah,
+		        !good && failures < 4, failures < 4 || failures % 12 == 11,
 		        authenticate ? &pack_verified : NULL) :
 		    sn28_sample_gpio(&gpio, &sample);
 		if (result) pack_verified = false;
@@ -234,11 +245,10 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 			hakios_tl("ace6-sn28: AP pack authentication verified=%u\n", (unsigned)pack_verified);
 		}
 		if (qualify) sn28_record_charge_sample(result ? NULL : &sample, now, pack_verified);
+		const struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
 		if (!result) {
 			if (read_details) details_at = now + details_period;
-			struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
-			usb_generation = usb.generation;
-			sn28_publish(&sample, usb, &details, qmax_mah);
+			last_sample = sample;
 			good++;
 			if (good <= 4 || good % 12 == 0 || last_online != usb.online) {
 				hakios_tl("ace6-sn28: sample=%u cells_mV=%u/%u pack_mV=%u soc=%u current_uA=%d "
@@ -248,7 +258,6 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 				    sample.temperature_centi, usb.online, hardware ? "geni" : "gpio",
 				    sample.remaining_mah, sample.full_mah, sample.cycles);
 			}
-			last_online = usb.online;
 		} else {
 			failures++;
 			if (failures <= 4 || failures % 12 == 0 || result == XgRestore) {
@@ -262,9 +271,17 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 				break;
 			}
 		}
+		/* PMIC changes can arrive independently of a successful gauge read.
+		 * Keep the last measured capacity for IOKit. Only a fresh gauge read
+		 * above can qualify the sample for the charging policy. */
+		if (good && (!result || usb.generation != published_usb_generation || usb.online != last_online)) {
+			sn28_publish(&last_sample, usb, &details, qmax_mah);
+			published_usb_generation = usb.generation;
+			last_online = usb.online;
+		}
 		assert_wait_timeout((event_t)&sn28_stop_requested, THREAD_UNINT, 5, NSEC_PER_SEC);
 		/* Check after arming the wait so an update concurrent with publication cannot be lost. */
-		if (!sn28_stop_requested && usb_generation == ace6_battery_usb_generation()) thread_block(THREAD_CONTINUE_NULL);
+		if (!sn28_stop_requested && usb.generation == ace6_battery_usb_generation()) thread_block(THREAD_CONTINUE_NULL);
 		else clear_wait(current_thread(), THREAD_AWAKENED);
 	}
 	if (qualify) sn28_record_charge_sample(NULL, 0, false);

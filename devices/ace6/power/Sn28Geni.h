@@ -21,6 +21,7 @@
 #define SN28_CLOCK_VOTES   ((1u << 7) | (1u << 8) | (1u << 11))
 #define SN28_PIN_CFG_MASK  0x3ffu
 #define SN28_PIN_I2C       ((1u << 2) | 3u) /* mux 1, 2 mA, pull up, hardware owns OE */
+enum { SN28_GENI_IDLE_WAIT_US = 5000, SN28_GENI_IDLE_POLL_US = 10 };
 
 struct xg_geni {
 	struct hakios_cc gcc;
@@ -51,11 +52,25 @@ xg_geni_icc(struct xg_geni *geni, bool acquire)
 	return result == ACE6_RPMH_BCM_COMPLETED;
 }
 
+/* CMD_DONE reports the transfer result before the hub necessarily releases
+ * its sequencer. Wait for the sequencer to finish before restoring the engine,
+ * matching the completion ordering used by the stock GENI driver. The line
+ * sample belongs to the restored pin state and is not a precondition here. */
+static inline bool
+xg_geni_wait_complete(struct xg_geni *geni)
+{
+	const struct hakios_geni_se *se = &geni->i2c.se;
+	for (unsigned waited = 0;; waited += SN28_GENI_IDLE_POLL_US) {
+		if (!(hakios_geni_se_rd(se, GENI_SE_STATUS) & SN28_SE_ACTIVE)) return true;
+		if (waited == SN28_GENI_IDLE_WAIT_US) return false;
+		spin_us(SN28_GENI_IDLE_POLL_US);
+	}
+}
+
 static inline const char *
 xg_geni_begin(struct xg_geni *geni)
 {
 	const struct hakios_cc *gcc = &geni->gcc;
-	const struct hakios_geni_se *se = &geni->i2c.se;
 	struct hakios_cc_rcg current;
 	if (!xg_geni_icc(geni, true)) return "I2C hub interconnect vote failed";
 	geni->votes_before = rd(gcc->base + SN28_GCC_VOTE);
@@ -91,9 +106,10 @@ xg_geni_begin(struct xg_geni *geni)
 		if (cfg != geni->pin_cfg[pin]) wr(geni->pins[pin], cfg);
 		if (rd(geni->pins[pin]) != cfg) return "gauge mux readback failed";
 	}
-	/* The original driver allows 10 us for GENI outputs to settle on resume. */
+	/* Allow the GENI outputs to settle as on stock resume. The controller
+	 * reports protocol and arbitration errors during the transfer. A sampled
+	 * pin level alone does not establish that setup failed. */
 	spin_us(10);
-	if ((hakios_geni_se_rd(se, SN28_IO_STATUS) & 3) != 3) return "gauge bus is held low";
 	return NULL;
 }
 

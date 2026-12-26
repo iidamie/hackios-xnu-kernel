@@ -157,6 +157,15 @@ main(void)
 	assert(sample.remaining_mah == 2218 && sample.full_mah == 3191 && sample.cycles == 374);
 	assert(sample.soh_percent == 94);
 	assert(command_delays == 1 && geni.commands == 19 && geni.stops == 10);
+	assert(xg_geni_wait_complete(&device));
+	assert(xg_geni_end(&device));
+	restored();
+	/* The status left by the first sample must not veto the next transfer. */
+	*geni_reg(SN28_IO_STATUS) = 2;
+	assert(xg_geni_begin(&device) == NULL);
+	uint16_t capacity = 0;
+	assert(xg_gauge_read_word(&io, XgFullCapacity, &capacity) == XgOk && capacity == 3191);
+	assert(xg_geni_wait_complete(&device));
 	assert(xg_geni_end(&device));
 	restored();
 
@@ -231,15 +240,10 @@ main(void)
 	restored();
 
 	device = setup();
-	*geni_reg(SN28_IO_STATUS) = 1;
-	assert(xg_geni_begin(&device) && geni.commands == 0);
-	assert(xg_geni_end(&device));
-	restored();
-
-	device = setup();
 	assert(xg_geni_begin(&device) == NULL);
 	geni.dev.holds = geni.deaf = true;
 	assert(xg_gauge_read_pack(&io, &sample) == XgIo);
+	assert(!xg_geni_wait_complete(&device));
 	assert(geni.cancels == 1 && geni.aborts == 1 && !xg_geni_end(&device));
 	assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
 	puts("SN28 GENI register timing, full sample and resource lifecycle PASS");
