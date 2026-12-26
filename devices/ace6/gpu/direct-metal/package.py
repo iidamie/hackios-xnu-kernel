@@ -304,21 +304,31 @@ def restore_resident_locationd(jobs, original, volume):
 
 
 def restore_resident_powerlog(jobs, original, volume):
-    label = 'com.apple.PerfPowerServices'
-    executable = '/usr/libexec/PerfPowerServices'
-    path = f'/System/Library/LaunchDaemons/{label}.plist'
-    job = plistlib.loads((original / path.lstrip('/')).read_bytes())
-    require(job.get('Label') == label and job.get('ProgramArguments') == [executable] and
-            job.get('UserName') == 'mobile' and volume.lookup(executable),
-            '23G90 PerfPowerServices job or executable missing')
-    service = 'com.apple.powerlog.plxpclogger.xpc'
-    require(job.get('MachServices', {}).get(service) is True, '23G90 PowerLog logger service missing')
-    require(not any(key != path and (other.get('Label') == label or service in other.get('MachServices', {}))
-                    for key, other in jobs.items()), 'duplicate PowerLog logger service')
-    # As in K90's restored job, let launchd start it when PowerLog clients connect.
-    job.pop('KeepAlive', None)
-    job.pop('RunAtLoad', None)
-    jobs[path] = job
+    services = {
+        'PerfPowerServices': {'com.apple.powerlog-GRRRR-Lite', 'com.apple.powerlog.plxpclogger.xpc',
+                              'com.apple.powerlog_mover'},
+        'PerfPowerServicesExtended': {'com.apple.powerlog-GRRRR-FULL', 'com.apple.powerlogd.XPCService.xpc'},
+    }
+    restored = {}
+    for name, endpoints in services.items():
+        label = f'com.apple.{name}'
+        path = f'/System/Library/LaunchDaemons/{label}.plist'
+        executable = f'/usr/libexec/{name}'
+        job = plistlib.loads((original / path.lstrip('/')).read_bytes())
+        require(job.get('Label') == label and job.get('ProgramArguments') == [executable] and
+                volume.lookup(executable), f'23G90 {name} job or executable missing')
+        require(all(job.get('MachServices', {}).get(endpoint) is True for endpoint in endpoints),
+                f'23G90 {name} Mach services missing')
+        for other_path, other in {**jobs, **restored}.items():
+            if other_path == path:
+                require(other.get('Label') == label, f'unexpected launchd job at {path}')
+            else:
+                require(other.get('Label') != label and
+                        not (job['MachServices'].keys() & other.get('MachServices', {}).keys()),
+                        f'conflicting launchd service for {label} at {other_path}')
+        # Lite records usage from startup. Extended follows the stock PathState handoff.
+        restored[path] = job
+    jobs.update(restored)
 
 
 def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None,
