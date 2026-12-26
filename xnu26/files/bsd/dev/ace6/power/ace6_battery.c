@@ -13,7 +13,10 @@
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
-enum { BATT_RESPONSE_MS = 1000, BATT_PERIOD_MS = 2000, BATT_INITIAL_MS = 15000, BATT_USB_FRESH_MS = 10000 };
+enum {
+	BATT_RESPONSE_MS = 1000, BATT_PERIOD_MS = 2000, BATT_INITIAL_MS = 15000,
+	BATT_USB_FRESH_MS = 10000, BATT_USB_DETAIL_RETRY_MS = 10000,
+};
 static const unsigned battery_round[] = {
 	ACE6_USB_ONLINE, ACE6_BATT_PRESENT, ACE6_BATT_CAPACITY, ACE6_BATT_VOLTAGE, ACE6_BATT_CURRENT,
 	ACE6_BATT_TEMP, ACE6_USB_VOLTAGE, ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_BATT_STATUS, ACE6_USB_ONLINE,
@@ -27,11 +30,13 @@ static const unsigned charge_probe_round[] = {
 };
 static const unsigned charge_policy_round[] = {
 	ACE6_USB_IN_STATUS, ACE6_USB_VOLTAGE, ACE6_USB_CURRENT, ACE6_USB_TYPE,
-	ACE6_BATT_STATUS, ACE6_BATT_CHG_EN, ACE6_BATT_STATUS, ACE6_USB_IN_STATUS,
+	ACE6_BATT_CHARGER_STATE, ACE6_USB_IN_STATUS,
 };
 static LCK_GRP_DECLARE(usb_lock_group, "ace6-battery-usb");
 static LCK_MTX_DECLARE(usb_lock, &usb_lock_group);
-static struct ace6_battery_usb usb_sample = { .online = -1 };
+static struct ace6_battery_usb usb_sample = {
+	.online = -1, .voltage_uv = -1, .current_ua = -1, .type = -1,
+};
 static uint64_t usb_updated_ms;
 static uint32_t usb_generation;
 
@@ -39,7 +44,8 @@ static uint32_t usb_generation;
 static struct {
 	int32_t value[ACE6_BATT_QUERY_COUNT];
 	bool charge_probe_timed_out[ACE6_BATT_QUERY_COUNT];
-	int32_t first_online, first_charge_status, last_external, last_status;
+	uint64_t usb_detail_retry_ms[ACE6_BATT_QUERY_COUNT];
+	int32_t first_online, last_external, last_status;
 	unsigned step;
 	uint64_t due_ms, deadline_ms, initial_ms;
 	bool waiting, confirmed, initial_warned, usb_only, usb_dirty, charge_probe, charge_policy;
@@ -88,7 +94,9 @@ ace6_battery_usb_generation(void)
 struct ace6_battery_usb
 ace6_battery_usb_snapshot(void)
 {
-	struct ace6_battery_usb sample = { .online = -1 };
+	struct ace6_battery_usb sample = {
+		.online = -1, .voltage_uv = -1, .current_ua = -1, .type = -1,
+	};
 	lck_mtx_lock(&usb_lock);
 	if (usb_sample.online >= 0 && battery_now_ms() - usb_updated_ms < BATT_USB_FRESH_MS) {
 		sample = usb_sample;
@@ -112,44 +120,36 @@ battery_invalidate_charge_status(void)
 	if (changed) ace6_sn28_usb_changed();
 }
 
-/* This is a candidate firmware state, not Android's COMM_ITEM_BATT_STATUS.
- * The original output setter encodes disabled/paused as 0 and enabled as 1.
- * An enabled output neither establishes charging nor rules out FULL. */
-static int32_t
-battery_charge_status(void)
-{
-	int32_t status = battery.value[ACE6_BATT_STATUS];
-	int32_t enabled = battery.value[ACE6_BATT_CHG_EN];
-	if (status != battery.first_charge_status ||
-	    status < ACE6_BATT_STATUS_CHARGING || status > ACE6_BATT_STATUS_FULL ||
-	    enabled < 0 || (status == ACE6_BATT_STATUS_CHARGING && !enabled)) {
-		return ACE6_BATT_STATUS_UNKNOWN;
-	}
-	return status;
-}
-
 static void
 battery_publish_usb(uint64_t now, int32_t present, bool with_telemetry)
 {
-	struct ace6_battery_usb sample = { .online = present };
+	struct ace6_battery_usb sample = {
+		.online = present, .voltage_uv = -1, .current_ua = -1, .type = -1,
+	};
 	if (with_telemetry && present) {
 		sample.voltage_uv = battery.value[ACE6_USB_VOLTAGE];
 		sample.current_ua = battery.value[ACE6_USB_CURRENT];
 		sample.type = battery.value[ACE6_USB_TYPE];
-		if (battery.charge_policy) sample.status = battery_charge_status();
+		int32_t charger_state = battery.value[ACE6_BATT_CHARGER_STATE];
+		if (battery.charge_policy && charger_state >= 0) sample.status = charger_state;
 	}
 	lck_mtx_lock(&usb_lock);
 	bool input_changed = present != usb_sample.online;
 	bool changed = input_changed || now - usb_updated_ms >= BATT_USB_FRESH_MS ||
-	    (with_telemetry && sample.status != usb_sample.status);
+	    (with_telemetry && (sample.status != usb_sample.status || sample.type != usb_sample.type ||
+	    (sample.voltage_uv < 0) != (usb_sample.voltage_uv < 0) ||
+	    (sample.current_ua < 0) != (usb_sample.current_ua < 0)));
 	if (changed || with_telemetry) {
 		usb_sample = sample;
 		usb_updated_ms = now;
 	}
 	if (changed) __atomic_add_fetch(&usb_generation, 1, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&usb_lock);
-	if (battery.charge_probe && input_changed) {
-		memset(battery.charge_probe_timed_out, 0, sizeof(battery.charge_probe_timed_out));
+	if (input_changed) {
+		memset(battery.usb_detail_retry_ms, 0, sizeof(battery.usb_detail_retry_ms));
+		if (battery.charge_probe) {
+			memset(battery.charge_probe_timed_out, 0, sizeof(battery.charge_probe_timed_out));
+		}
 	}
 	if (changed) ace6_sn28_usb_changed();
 	if (input_changed) hakios_tl("ace6-battery: PMIC USB input present=%d\n", present);
@@ -189,7 +189,8 @@ battery_publish(void)
 static bool
 battery_usb_detail(unsigned query)
 {
-	return query == ACE6_USB_VOLTAGE || query == ACE6_USB_CURRENT || query == ACE6_USB_TYPE;
+	return query == ACE6_USB_VOLTAGE || query == ACE6_USB_CURRENT || query == ACE6_USB_TYPE ||
+	    query == ACE6_BATT_CHARGER_STATE;
 }
 
 static bool
@@ -199,22 +200,16 @@ battery_probe_query(unsigned query)
 	    (query == ACE6_BATT_STATUS || query == ACE6_BATT_CHG_EN || query == ACE6_BATT_CAPACITY);
 }
 
-static bool
-battery_policy_query(unsigned query)
-{
-	return battery.charge_policy && (query == ACE6_BATT_STATUS || query == ACE6_BATT_CHG_EN);
-}
-
 static void
 battery_restart(uint64_t deadline_ms)
 {
 	battery.step = 0;
 	battery.due_ms = deadline_ms;
-	battery.value[ACE6_USB_VOLTAGE] = 0;
-	battery.value[ACE6_USB_CURRENT] = 0;
-	battery.value[ACE6_USB_TYPE] = 0;
-	if (battery.charge_probe || battery.charge_policy) {
-		battery.first_charge_status = -1;
+	battery.value[ACE6_USB_VOLTAGE] = battery.usb_only ? -1 : 0;
+	battery.value[ACE6_USB_CURRENT] = battery.usb_only ? -1 : 0;
+	battery.value[ACE6_USB_TYPE] = battery.usb_only ? -1 : 0;
+	battery.value[ACE6_BATT_CHARGER_STATE] = -1;
+	if (battery.charge_probe) {
 		battery.value[ACE6_BATT_STATUS] = -1;
 		battery.value[ACE6_BATT_CHG_EN] = -1;
 		battery.value[ACE6_BATT_CAPACITY] = -1;
@@ -269,12 +264,16 @@ battery_poll(void)
 			battery_invalidate_charge_status();
 			/* Continue with the other probes after reopening. Retry this one after a physical input change. */
 			if (battery_probe_query(query)) battery.charge_probe_timed_out[query] = true;
+			/* An unanswered optional input measurement must not starve later GETs. */
+			if (battery.usb_only && battery_usb_detail(query)) {
+				battery.usb_detail_retry_ms[query] = now + BATT_USB_DETAIL_RETRY_MS;
+			}
 			battery.waiting = false;
 			battery_restart(now + BATT_PERIOD_MS);
 			return 25;
 		}
 		battery.waiting = false;
-		if (battery.charge_policy && !battery_check_notice()) {
+		if (!battery_check_notice()) {
 			battery_restart(now + BATT_PERIOD_MS);
 			return 25;
 		}
@@ -284,19 +283,14 @@ battery_poll(void)
 			return 25;
 		}
 		if (error && (error != EPROTO ||
-		    (!battery_usb_detail(query) && !battery_probe_query(query) && !battery_policy_query(query)))) {
+		    (!battery_usb_detail(query) && !battery_probe_query(query)))) {
 			battery_invalidate_charge_status();
 			battery_restart(now + BATT_PERIOD_MS);
 			return 25;
 		}
-		if (error && battery_policy_query(query)) battery_invalidate_charge_status();
-		if (battery.charge_policy && query == ACE6_BATT_STATUS) {
-			/* The output-enable flag must belong to a stable status on both sides of its GET. */
-			if (round[battery.step + 1] == ACE6_BATT_CHG_EN) battery.first_charge_status = error ? -1 : value;
-			else if (value != battery.first_charge_status) battery_invalidate_charge_status();
-		}
+		if (error && query == ACE6_BATT_CHARGER_STATE) battery_invalidate_charge_status();
 		if (!error) battery.value[query] = value;
-		else if (!battery_usb_detail(query)) battery.value[query] = -1;
+		else if (battery.usb_only || !battery_usb_detail(query)) battery.value[query] = -1;
 		if (query == ACE6_USB_IN_STATUS) {
 			/* The input result is independent of charger classification and VBUS telemetry. */
 			bool coherent = battery.step + 1 == count && battery.first_online == value;
@@ -324,9 +318,9 @@ battery_poll(void)
 			return 25;
 		}
 		/* When unplugged there is no USB adapter to describe. */
-		while ((!battery.first_online &&
-		    (battery_usb_detail(round[battery.step]) || battery_policy_query(round[battery.step]))) ||
-		    battery.charge_probe_timed_out[round[battery.step]]) battery.step++;
+		while ((!battery.first_online && battery_usb_detail(round[battery.step])) ||
+		    battery.charge_probe_timed_out[round[battery.step]] ||
+		    now < battery.usb_detail_retry_ms[round[battery.step]]) battery.step++;
 		query = round[battery.step];
 	}
 	int error = ace6_adsp_pmic_send(query);
@@ -350,7 +344,9 @@ battery_stop(void)
 	if (battery.usb_only) {
 		lck_mtx_lock(&usb_lock);
 		bool changed = usb_sample.online >= 0;
-		usb_sample = (struct ace6_battery_usb){ .online = -1 };
+		usb_sample = (struct ace6_battery_usb){
+			.online = -1, .voltage_uv = -1, .current_ua = -1, .type = -1,
+		};
 		if (changed) __atomic_add_fetch(&usb_generation, 1, __ATOMIC_RELEASE);
 		lck_mtx_unlock(&usb_lock);
 		if (changed) ace6_sn28_usb_changed();

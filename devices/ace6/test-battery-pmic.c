@@ -22,11 +22,12 @@ static uint64_t clock_us;
 static uint64_t now_us(void) { return clock_us; }
 static void lck_mtx_lock(int *lock) { assert(!(*lock)++); }
 static void lck_mtx_unlock(int *lock) { assert(--(*lock) == 0); }
-static void
+static bool
 smem_peek(uint32_t offset, void *data, uint32_t bytes)
 {
 	assert(offset + bytes <= sizeof(incoming));
 	memcpy(data, incoming + offset, bytes);
+	return true;
 }
 
 static bool
@@ -65,7 +66,7 @@ glink_complete_their_intent(struct glink_intent_pool *pool, uint32_t id, bool re
 static bool
 glink_try_take_their_intent(struct glink_intent_pool *pool, uint32_t size, uint32_t *id)
 {
-	assert(size == ACE6_BATT_BYTES || size == ACE6_PMIC_SUBSCRIBE_BYTES);
+	assert(size == ACE6_BATT_BYTES || size == ACE6_PMIC_SUBSCRIBE_BYTES || size == ACE6_OEM_REQ_BYTES);
 	if (!pool->head || !available) return false;
 	available = false;
 	*id = peer.id;
@@ -86,10 +87,10 @@ make_reply(unsigned query, uint32_t value, uint32_t result, uint8_t *frame)
 static void
 test_codec(void)
 {
-	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 6, 0x32, 0x18 };
+	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 7, 0x32, 0x18 };
 	const int32_t samples[] = { 1, 1, 4750, 3880000, -212000, -125, 1, 5000000, 500000, 1, 0x101, 1 };
 	const int32_t decoded[] = { 1, 1, 4750, 3880000, 212000, -125, 1, 5000000, 500000, 1, 1, 1 };
-	for (unsigned query = 0; query < ACE6_BATT_QUERY_COUNT; query++) {
+	for (unsigned query = 0; query < ACE6_BATT_CHARGER_STATE; query++) {
 		uint8_t frame[ACE6_BATT_BYTES];
 		assert(ace6_battery_encode(query, frame, sizeof(frame)));
 		assert(ace6_battery_word(frame) == 32778 && ace6_battery_word(frame + 4) == 1);
@@ -109,8 +110,12 @@ test_codec(void)
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 	}
 	uint8_t no_input[ACE6_BATT_BYTES];
-	make_reply(ACE6_USB_IN_STATUS, 0, 0, no_input);
 	int32_t present = 1;
+	make_reply(ACE6_USB_TYPE, 3, 0, no_input);
+	ace6_battery_put(no_input + 12, 6);
+	assert(ace6_battery_decode(ACE6_USB_TYPE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
+	assert(present == 1);
+	make_reply(ACE6_USB_IN_STATUS, 0, 0, no_input);
 	assert(ace6_battery_decode(ACE6_USB_ONLINE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
 	assert(ace6_battery_decode(ACE6_USB_IN_STATUS, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
 	assert(present == 0);
@@ -133,6 +138,48 @@ test_codec(void)
 	assert(ace6_battery_coherent(1, 1, 1, 1));
 	assert(!ace6_battery_coherent(1, 0, 2, 1));
 	assert(!ace6_battery_coherent(0, 0, 1, 1));
+}
+
+static void
+make_charger_reply(uint8_t frame[ACE6_OEM_REPLY_BYTES], uint32_t phase, uint32_t modes)
+{
+	memset(frame, 0, ACE6_OEM_REPLY_BYTES);
+	ace6_battery_put(frame, ACE6_BATT_OWNER);
+	ace6_battery_put(frame + 4, ACE6_BATT_REQ_RESP);
+	ace6_battery_put(frame + 8, ACE6_OEM_READ_BUFFER);
+	ace6_battery_put(frame + (3 + 15) * 4, 0x2606);
+	ace6_battery_put(frame + (3 + 16) * 4, phase);
+	ace6_battery_put(frame + (3 + 25) * 4, 0x260b);
+	ace6_battery_put(frame + (3 + 26) * 4, modes);
+	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, ACE6_OEM_DATA_BYTES);
+}
+
+static void
+test_charger_codec(void)
+{
+	uint8_t request[ACE6_OEM_REQ_BYTES];
+	assert(!ace6_battery_encode(ACE6_BATT_CHARGER_STATE, request, sizeof(request) - 1));
+	assert(ace6_battery_encode(ACE6_BATT_CHARGER_STATE, request, sizeof(request)));
+	assert(ace6_battery_word(request) == 32778 && ace6_battery_word(request + 4) == 1);
+	assert(ace6_battery_word(request + 8) == 0x10000 && ace6_battery_word(request + 12) == 512);
+	const int32_t expected[] = { 3, 1, 1, 1, 1, 4, 3, 3 };
+	uint8_t frame[ACE6_OEM_REPLY_BYTES];
+	int32_t value = -1;
+	for (unsigned phase = 0; phase < 8; phase++) {
+		make_charger_reply(frame, 0x80 | phase, 0xb2);
+		assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+		assert(value == expected[phase]);
+	}
+	make_charger_reply(frame, 0x83, 0xb0);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(value == ACE6_BATT_STATUS_NOT_CHARGING);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame) - 1, &value) == ACE6_BATT_REJECTED);
+	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, 26 * 4);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
+	make_charger_reply(frame, 0x83, 0xb2);
+	ace6_battery_put(frame + (3 + 25) * 4, 0x260a);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
+	assert(ace6_battery_decode(ACE6_BATT_STATUS, frame, sizeof(frame), &value) == ACE6_BATT_UNMATCHED);
 }
 
 static void
@@ -173,6 +220,27 @@ test_channel(void)
 	blocked = false;
 	assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 12, 0));
 	assert(!ace6_adsp_pmic_result(&value) && value == 4750);
+
+	uint8_t reply[ACE6_OEM_REPLY_BYTES];
+	make_charger_reply(reply, 0x83, 0xb2);
+	available = true;
+	assert(!ace6_adsp_pmic_send(ACE6_BATT_CHARGER_STATE));
+	assert(ace6_battery_word(outgoing + 8) == 16 && ace6_battery_word(outgoing + 24) == 0x10000);
+	for (unsigned offset = 0; offset < sizeof(reply); offset += 16) {
+		/* Start payload at ring byte 56, crossing the boundary in every fragment. */
+		memcpy(incoming + 56, reply + offset, 8);
+		memcpy(incoming, reply + offset + 8, 8);
+		unsigned remaining = sizeof(reply) - offset - 16;
+		unsigned command = offset ? GLINK_TX_DATA_CONT : GLINK_TX_DATA;
+		if (!remaining) {
+			blocked = true;
+			assert(!pmic_receive(command, 1, 40, 16, remaining));
+			assert(ace6_adsp_pmic_result(&value) == EAGAIN);
+			blocked = false;
+		}
+		assert(pmic_receive(command, 1, 40, 16, remaining));
+	}
+	assert(!ace6_adsp_pmic_result(&value) && value == ACE6_BATT_STATUS_CHARGING);
 	available = true;
 	assert(!ace6_adsp_pmic_send(ACE6_BATT_STATUS));
 	ace6_adsp_pmic_reconnect();
@@ -245,6 +313,7 @@ int
 main(void)
 {
 	test_codec();
+	test_charger_codec();
 	test_channel();
 	test_usb_notification();
 	puts("PLQ110 PMIC GET codec, USB notifications, GLINK intents, fragmented replies, and channel close passed");

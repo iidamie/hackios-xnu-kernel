@@ -125,13 +125,15 @@ probe. It logs the stock `BATT_STATUS`, `BATT_CHG_EN`, and `BATT_CAPACITY`
 between two confirmations of USB input presence. Those fields are for
 qualification and are not published to the system power source.
 
-`ace6_battmgr=5` enables experimental system publication of the PMIC
-`BATT_STATUS` candidate. An attached input must be confirmed around the
-round, and the status must match on either side of the output-enable GET.
-A charging report requires the output to be enabled. Paused, discharging
-and full reports use the explicit status. USB notifications, transport
-errors, inconsistent replies and expired samples invalidate the candidate.
-The usual `--battery-telemetry` profile still selects mode 3.
+`ace6_battmgr=5` enables experimental publication of the charger hardware
+state. The stock `OEM_OPCODE_READ_BUFFER` reply supplies the CHGR phase and
+enabled charging modes from one snapshot. Trickle, precharge, constant
+current and taper report charging when a charge mode is enabled. Inhibit,
+pause and disable report not charging. Termination reports full only when
+the gauge also reports 100%. An attached input must be confirmed around
+the round. USB notifications, transport errors, malformed replies and
+expired samples invalidate the charge state. The usual
+`--battery-telemetry` profile still selects mode 3.
 
 `HakiosBattery` publishes `Voltage` for the pack and `Ace6Cell1Voltage` and
 `Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
@@ -140,6 +142,17 @@ and `Ace6ChargingState` reports the Linux power-supply status (0 unknown,
 1 charging, 2 discharging, 3 not charging, 4 full). `Ace6ChargingStateKnown`
 indicates a valid state. The gauge reports discharging with a confirmed
 disconnect. USB attachment in modes 2–4 keeps the charge status unknown.
+
+The PMIC supplies the adapter class through the stock `USB_ADAP_TYPE` GET.
+The power source publishes available readings as `Ace6USBAdapterType`,
+`Ace6USBInputVoltage` (mV), `Ace6USBInputCurrent` (mA) and
+`Ace6USBInputPower` (mW). Input power requires both measurements from the
+same round. Unknown readings are omitted, and disconnect clears all four
+properties. The Apple `AdapterDetails` dictionary carries the adapter
+family. Adapter ratings require a source for the negotiated limits.
+If a read-only input detail times out, the worker closes and reopens
+the PMIC channel before continuing. It retries that field after the
+per-field interval or a confirmed input change.
 
 The gauge's read-only SOH word at `0x2e` is optional. `BatteryData`
 contains the measured cycle count, learned and design capacities in mAh,
@@ -155,9 +168,10 @@ manufacture date. Raw gauge SOH and the stored OnePlus UI SOH remain
 separate readings.
 
 The same low-frequency GENI sampling reads the stock `IT_STATUS3` selector
-`0x0075`. When both words pass the OnePlus HAL range check, `BatteryData.Qmax`
-contains the two learned chemical capacities in mAh, in cell order. An
-unavailable pair is omitted. A failed refresh retains the last complete pair
-from this boot. The pack voltage, full-charge capacity and SOH use their
-existing registers. Qmax publication has passed host tests and the 23G90
-kernel build. Device validation and native health-page integration are pending.
+`0x0075`. When both words pass the OnePlus HAL range check,
+`BatteryData.Qmax` carries the lower cell Qmax as the series-pack value
+in mAh. `BatteryData.Ace6CellQmax` preserves the pair in cell order.
+A failed refresh retains the last complete pair from this boot. Both fields
+are omitted before the first complete pair. In the PLQ110 battery-27 run,
+the two cells reported 3603 and 3610 mAh, and Darwin's 3603 mAh series-pack
+Qmax matched the stock Android benchmark.

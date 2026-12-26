@@ -114,6 +114,11 @@ static void
 sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb,
     const struct xg_eco_details *details, const uint16_t qmax_mah[2])
 {
+	int32_t status = usb.online == 0 ? HAKIOS_BATTERY_DISCHARGING : usb.status;
+	/* Hardware termination below displayed full is a stop, not a full pack. */
+	if (status == HAKIOS_BATTERY_FULL && sample->soc < 100) {
+		status = HAKIOS_BATTERY_NOT_CHARGING;
+	}
 	struct hakios_battery_state state = {
 		.size = sizeof(state),
 		.percent_hundredths = sample->soc * 100,
@@ -122,7 +127,7 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb,
 		.temperature_hundredths = sample->temperature_centi,
 		.present = 1,
 		.external = usb.online,
-		.status = usb.online == 0 ? HAKIOS_BATTERY_DISCHARGING : usb.status,
+		.status = status,
 		.charge_uah = sample->remaining_mah * 1000,
 		.full_uah = sample->full_mah * 1000,
 		.design_uah = SN28_PACK_DESIGN_UAH,
