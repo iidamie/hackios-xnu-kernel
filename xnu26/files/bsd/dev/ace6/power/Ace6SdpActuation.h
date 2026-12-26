@@ -42,7 +42,8 @@ static inline unsigned
 ace6_sdp_overheat_plan(const struct ace6_sdp_action_guard *guard,
     struct ace6_sdp_action plan[3])
 {
-	if (!guard || !guard->attached || !guard->sdp || !guard->typec_detected || guard->discharge_active)
+	if (!guard || !guard->attached || !guard->sdp || !guard->sink || !guard->typec_detected ||
+	    guard->discharge_active)
 		return 0;
 	plan[0] = (struct ace6_sdp_action){ ACE6_SDP_ACTION_TYPEC_MODE, 3, 15 };
 	plan[1] = (struct ace6_sdp_action){ ACE6_SDP_ACTION_INPUT_LIMIT, 0, 20 };
