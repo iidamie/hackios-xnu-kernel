@@ -15,6 +15,8 @@ enum ace6_sdp_block {
 	ACE6_SDP_VOTES = 1u << 7,
 	ACE6_SDP_CHARGER = 1u << 8,
 	ACE6_SDP_DISCHARGE = 1u << 9,
+	ACE6_SDP_USER_SUSPEND = 1u << 10,
+	ACE6_SDP_USER_DISABLE = 1u << 11,
 };
 
 enum { ACE6_USB_TYPE_SDP = 1 };
@@ -24,11 +26,15 @@ struct ace6_sdp_input {
 	int32_t vbus_uv, port_limit_ua;
 	int32_t temperature_centi, cell_max_mv, soc;
 	int32_t power_role, charger_status;
+	unsigned temp_region;
+	bool temp_region_valid;
 	/* Positive results from native providers, all belonging to this attachment. */
 	bool gauge_fresh, connector_safe, sink_confirmed, pack_verified, votes_allow;
 	bool discharge_safe;
+	bool user_input_suspend, user_output_disable;
 	bool high_fcc_gear;
 	int32_t fv_decrease_mv; /* Effective native FV reduction, or -1 when unknown. */
+	int32_t fv_over_decrease_mv; /* Latched stock over-FV reduction, or zero. */
 };
 
 struct ace6_sdp_limits {
@@ -53,6 +59,88 @@ struct ace6_sdp_gear {
 	bool valid, high;
 	unsigned region;
 };
+
+/* OnePlus stores these thresholds in 0.1 C units. HakiOS gauge samples are
+ * hundredths of a degree, so the table is converted once at the boundary. */
+enum { ACE6_SDP_TEMP_REGIONS = 9, ACE6_SDP_TEMP_HYST_CENTI = 200 };
+struct ace6_sdp_temp_state {
+	bool valid;
+	unsigned region;
+	int32_t threshold_centi[ACE6_SDP_TEMP_REGIONS - 1];
+};
+
+static inline unsigned ace6_sdp_temp_region(int32_t temperature_centi);
+
+static inline void
+ace6_sdp_temp_state_init(struct ace6_sdp_temp_state *state)
+{
+	if (!state) return;
+	for (unsigned i = 0; i < ACE6_SDP_TEMP_REGIONS - 1; i++)
+		state->threshold_centi[i] = 10 * ace6_sdp_temp_upper_deci[i];
+	state->valid = false;
+	state->region = 0;
+}
+
+/* Mirrors oplus_comm_temp_thr_update(). A downward transition raises the
+ * crossed boundary, while an upward transition lowers it. The adjusted
+ * boundary remains in the table until the reverse transition, including when
+ * one sample crosses more than one region. */
+static inline unsigned
+ace6_sdp_update_temp_region(struct ace6_sdp_temp_state *state, int32_t temperature_centi)
+{
+	if (!state) return ace6_sdp_temp_region(temperature_centi);
+	if (!state->valid) {
+		ace6_sdp_temp_state_init(state);
+		state->region = ace6_sdp_temp_region(temperature_centi);
+		state->valid = true;
+		return state->region;
+	}
+	unsigned candidate = 0;
+	while (candidate < ACE6_SDP_TEMP_REGIONS - 1 &&
+	    temperature_centi >= state->threshold_centi[candidate]) candidate++;
+	if (candidate == state->region) return state->region;
+	if (state->region > candidate && candidate < ACE6_SDP_TEMP_REGIONS - 1)
+		state->threshold_centi[candidate] = 10 * ace6_sdp_temp_upper_deci[candidate] +
+		    ACE6_SDP_TEMP_HYST_CENTI;
+	else if (state->region < candidate && state->region < ACE6_SDP_TEMP_REGIONS - 1)
+		state->threshold_centi[state->region] = 10 * ace6_sdp_temp_upper_deci[state->region] -
+		    ACE6_SDP_TEMP_HYST_CENTI;
+	state->region = candidate;
+	state->valid = true;
+	return state->region;
+}
+
+struct ace6_sdp_fv_state {
+	unsigned over_count;
+	bool over;
+};
+
+/* The stock comm worker requires three consecutive over-FV samples and then
+ * latches OVER_FV_VOTER until full or a new attachment. */
+static inline bool
+ace6_sdp_update_fv_over(struct ace6_sdp_fv_state *state, bool eligible,
+    unsigned region, int32_t cell_max_mv)
+{
+	static const uint16_t stock_over_mv[] = { 4538, 4538, 4538, 4538, 4538, 4538, 4518, 4138, 4138 };
+	if (!state) return false;
+	if (!eligible || region >= sizeof(stock_over_mv) / sizeof(stock_over_mv[0]) || cell_max_mv <= 0) {
+		state->over_count = 0;
+		return state->over;
+	}
+	if (cell_max_mv > stock_over_mv[region]) {
+		if (state->over_count < 3) state->over_count++;
+		if (state->over_count >= 3) state->over = true;
+	} else {
+		state->over_count = 0;
+	}
+	return state->over;
+}
+
+static inline void
+ace6_sdp_reset_fv_over(struct ace6_sdp_fv_state *state)
+{
+	if (state) *state = (struct ace6_sdp_fv_state){ 0 };
+}
 
 static inline unsigned
 ace6_sdp_temp_region(int32_t temperature_centi)
@@ -93,6 +181,8 @@ ace6_sdp_limits(const struct ace6_sdp_input *input)
 	}
 	if (!input->connector_safe) out.blocked |= ACE6_SDP_CONNECTOR;
 	if (!input->discharge_safe) out.blocked |= ACE6_SDP_DISCHARGE;
+	if (input->user_input_suspend) out.blocked |= ACE6_SDP_USER_SUSPEND;
+	if (input->user_output_disable) out.blocked |= ACE6_SDP_USER_DISABLE;
 	if (!input->sink_confirmed || input->power_role != ACE6_USB_NOT_REVERSE) out.blocked |= ACE6_SDP_SINK;
 	if (!input->pack_verified) out.blocked |= ACE6_SDP_PACK;
 	if (!input->votes_allow) out.blocked |= ACE6_SDP_VOTES;
@@ -112,12 +202,19 @@ ace6_sdp_limits(const struct ace6_sdp_input *input)
 		return out;
 	}
 
-	unsigned region = ace6_sdp_temp_region(input->temperature_centi);
+	unsigned region = input->temp_region_valid ? input->temp_region :
+	    ace6_sdp_temp_region(input->temperature_centi);
+	if (region >= sizeof(ace6_sdp_fcc_ma[0]) / sizeof(ace6_sdp_fcc_ma[0][0])) {
+		out.blocked |= ACE6_SDP_TEMPERATURE;
+		return out;
+	}
 	out.fcc_ua = 1000u * ace6_sdp_fcc_ma[input->high_fcc_gear][region];
 	out.base_fv_mv = ace6_sdp_base_fv_mv[region];
 	if (!out.fcc_ua) out.blocked |= ACE6_SDP_TEMPERATURE;
-	if (input->fv_decrease_mv >= 0 && (uint32_t)input->fv_decrease_mv < out.base_fv_mv) {
-		out.fv_mv = out.base_fv_mv - (uint32_t)input->fv_decrease_mv;
+	if (input->fv_decrease_mv >= 0 && input->fv_over_decrease_mv >= 0 &&
+	    (uint32_t)input->fv_decrease_mv + (uint32_t)input->fv_over_decrease_mv < out.base_fv_mv) {
+		out.fv_mv = out.base_fv_mv - (uint32_t)input->fv_decrease_mv -
+		    (uint32_t)input->fv_over_decrease_mv;
 	} else {
 		out.blocked |= ACE6_SDP_VOTES;
 	}
@@ -133,6 +230,7 @@ struct ace6_sdp_write {
 };
 
 enum { ACE6_SDP_START_WRITES = 5 };
+enum { ACE6_SDP_STOP_WRITES = 2 };
 
 /* The caller must keep the protection verdict current and confirm each
  * operation before proceeding. Clamp the input and program FCC/FV with
@@ -150,6 +248,16 @@ ace6_sdp_start_plan(const struct ace6_sdp_input *input,
 	plan[3] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FCC_UA, limits.fcc_ua };
 	plan[4] = (struct ace6_sdp_write){ ACE6_PMIC_SET_CHARGE_ENABLED, 1 };
 	return true;
+}
+
+static inline unsigned
+ace6_sdp_stop_plan(struct ace6_sdp_write plan[ACE6_SDP_STOP_WRITES])
+{
+	if (!plan) return 0;
+	/* Match the wired provider's output-disable then input-suspend order. */
+	plan[0] = (struct ace6_sdp_write){ ACE6_PMIC_SET_CHARGE_ENABLED, 0 };
+	plan[1] = (struct ace6_sdp_write){ ACE6_PMIC_SET_ICL_UA, 0 };
+	return ACE6_SDP_STOP_WRITES;
 }
 
 #endif

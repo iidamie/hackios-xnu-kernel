@@ -75,6 +75,14 @@ static struct {
 	uint64_t due_ms, deadline_ms, initial_ms;
 	bool waiting, confirmed, initial_warned, usb_only, usb_dirty, charge_probe, charge_policy, sdp_qualify;
 	struct ace6_charge_cv cv_record;
+	struct ace6_sdp_temp_state temp_state;
+	struct ace6_sdp_fv_state fv_state;
+	struct ace6_sdp_write set_plan[ACE6_SDP_START_WRITES];
+	unsigned set_count, set_step;
+	enum ace6_pmic_control set_control;
+	uint32_t set_value;
+	uint64_t set_deadline_ms;
+	bool setting, set_waiting, policy_stopped, policy_enabled_once;
 	bool sdp_reported, native_policy, cv_available;
 } battery;
 
@@ -110,6 +118,12 @@ battery_start(void)
 	battery.charge_probe = mode == ACE6_BATTERY_SN28_CHARGE_PROBE;
 	battery.native_policy = mode == ACE6_BATTERY_SN28_SDP_POLICY;
 	battery.sdp_qualify = battery.native_policy || mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
+	ace6_sdp_temp_state_init(&battery.temp_state);
+	ace6_sdp_reset_fv_over(&battery.fv_state);
+	battery.setting = false;
+	battery.set_waiting = false;
+	battery.policy_stopped = false;
+	battery.policy_enabled_once = false;
 	if (battery.native_policy) {
 		uint8_t raw[ACE6_CHARGE_CV_RECORD_SIZE];
 		battery.cv_available = ace6_ufs_charge_cv_record(raw) &&
@@ -246,6 +260,89 @@ battery_usb_detail(unsigned query)
 	    query == ACE6_BATT_CHARGER_STATE || battery_sdp_query(query);
 }
 
+static void battery_restart(uint64_t deadline_ms);
+
+static void
+battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
+    const struct ace6_sdp_limits *limits)
+{
+	if (!battery.native_policy || battery.setting || !input || !limits) return;
+	const bool user_stop = (limits->blocked & (ACE6_SDP_USER_SUSPEND | ACE6_SDP_USER_DISABLE)) != 0;
+	if (limits->blocked) {
+		if (user_stop || battery.policy_stopped) return;
+		battery.set_count = ace6_sdp_stop_plan(battery.set_plan);
+		battery.set_step = 0;
+		battery.policy_stopped = true;
+		battery.setting = battery.set_count != 0;
+		battery.set_waiting = false;
+		return;
+	}
+	if (!ace6_sdp_start_plan(input, battery.set_plan)) return;
+	if (battery.policy_enabled_once && !battery.policy_stopped &&
+	    battery.last_readback.output_enabled == 1 &&
+	    battery.last_readback.icl_ua == (int32_t)limits->icl_ua &&
+	    battery.last_readback.fcc_ua == (int32_t)limits->fcc_ua) return;
+	battery.set_count = ACE6_SDP_START_WRITES;
+	battery.set_step = 0;
+	battery.policy_stopped = false;
+	battery.setting = true;
+	battery.set_waiting = false;
+}
+
+static unsigned
+battery_poll_sdp_set(uint64_t now)
+{
+	if (!battery.setting) return 0;
+	if (battery.set_waiting) {
+		int error = ace6_adsp_pmic_result(NULL);
+		if (error == EAGAIN) {
+			if (now < battery.set_deadline_ms) return 25;
+			hakios_tl("ace6-battery: SDP SET control=%u timed out; reopening the channel\n",
+			    battery.set_control);
+			ace6_adsp_pmic_reconnect();
+			battery.setting = false;
+			battery.set_waiting = false;
+			battery.policy_stopped = false;
+			battery_restart(now + BATT_PERIOD_MS);
+			return 25;
+		}
+		battery.set_waiting = false;
+		if (error) {
+			hakios_tl("ace6-battery: SDP SET control=%u value=%u rejected=%d\n",
+			    battery.set_control, battery.set_value, error);
+			ace6_adsp_pmic_reconnect();
+			battery.setting = false;
+			battery.policy_stopped = false;
+			battery_restart(now + BATT_PERIOD_MS);
+			return 25;
+		}
+		battery.set_step++;
+		if (battery.set_step == battery.set_count) {
+			battery.setting = false;
+			if (!battery.policy_stopped) battery.policy_enabled_once = true;
+			battery_restart(now);
+			return 25;
+		}
+	}
+	if (!battery.set_waiting && battery.set_step < battery.set_count) {
+		const struct ace6_sdp_write *write = &battery.set_plan[battery.set_step];
+		int error = ace6_adsp_pmic_set(write->control, write->value);
+		if (error == EAGAIN) return 25;
+		if (error) {
+			hakios_tl("ace6-battery: SDP SET control=%u value=%u start=%d\n",
+			    write->control, write->value, error);
+			battery.setting = false;
+			battery_restart(now + BATT_PERIOD_MS);
+			return 25;
+		}
+		battery.set_control = write->control;
+		battery.set_value = write->value;
+		battery.set_deadline_ms = now + 3000;
+		battery.set_waiting = true;
+	}
+	return 25;
+}
+
 static bool
 battery_skip_query(unsigned query, uint64_t now)
 {
@@ -260,6 +357,11 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	if (present != 1 || battery.value[ACE6_USB_TYPE] != ACE6_USB_TYPE_SDP) {
 		battery.sdp_reported = false;
 		battery.sdp_gear.valid = false;
+		battery.policy_stopped = false;
+		battery.policy_enabled_once = false;
+		battery.setting = false;
+		battery.set_waiting = false;
+		ace6_sdp_reset_fv_over(&battery.fv_state);
 		ace6_usbtemp_invalidate();
 		return;
 	}
@@ -267,8 +369,10 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	const bool battery_present = battery.value[ACE6_BATT_PRESENT] == 1;
 	bool fresh = ace6_sn28_charge_snapshot(&gauge, now) && battery_present;
 	if (!fresh) battery.sdp_gear.valid = false;
-	/* The preview uses SN28 temperature. Native shell temperature and
-	 * temperature-region hysteresis still need their own providers. */
+	/* SN28 is the native battery temperature provider. Keep the region latch
+	 * separate from the FCC voltage gear, as the OnePlus comm worker does. */
+	unsigned temp_region = fresh ? ace6_sdp_update_temp_region(&battery.temp_state,
+	    gauge.temperature_centi) : 0;
 	bool high_fcc_gear = fresh &&
 	    ace6_sdp_update_gear(&battery.sdp_gear, gauge.temperature_centi, gauge.cell_max_mv);
 	struct ace6_usbdischg_state discharge;
@@ -283,11 +387,17 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.temperature_centi = gauge.temperature_centi,
 		.cell_max_mv = gauge.cell_max_mv,
 		.soc = gauge.soc,
+		.temp_region = temp_region,
+		.temp_region_valid = fresh,
 		.power_role = battery.value[ACE6_USB_POWER_ROLE],
 		.charger_status = battery.value[ACE6_BATT_CHARGER_STATE],
 		.gauge_fresh = fresh,
 		.sink_confirmed = battery.typec == ACE6_TYPEC_SINK && battery.value[ACE6_USB_CID] == 1,
 		.discharge_safe = discharge_safe,
+		.user_input_suspend = battery.policy_enabled_once &&
+		    battery.value[ACE6_USB_INPUT_LIMIT] == 0 && !battery.policy_stopped,
+		.user_output_disable = battery.policy_enabled_once &&
+		    battery.value[ACE6_BATT_CHG_EN] == 0 && !battery.policy_stopped,
 		.high_fcc_gear = high_fcc_gear,
 		/* The PLQ110 virtual gauge selects the SN28 AP authentication.
 		 * ADSP verdicts are evidence only. The AP's FV vote is also separate. */
@@ -302,35 +412,41 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	if (battery.native_policy) {
 		input.pack_verified = fresh && gauge.pack_verified;
 		/* The Android live delta has no HakiOS provider yet. Compute the
-		 * stock baseline for comparison. Do not authorize from that preview. */
+		 * stock baseline for comparison. */
 		if (fresh && battery.cv_available &&
 		    ace6_charge_cv_effective(battery.cv_record, gauge.cycles, 0, &cv)) {
 			input.fv_decrease_mv = (int32_t)cv.fv_mv;
 		}
 	}
+	const bool fv_eligible = fresh && battery.value[ACE6_BATT_CHARGER_STATE] == ACE6_BATT_STATUS_CHARGING &&
+	    !input.user_input_suspend && !input.user_output_disable;
+	if (battery.value[ACE6_BATT_CHARGER_STATE] == ACE6_BATT_STATUS_FULL)
+		ace6_sdp_reset_fv_over(&battery.fv_state);
+	const bool fv_over = ace6_sdp_update_fv_over(&battery.fv_state, fv_eligible,
+	    temp_region, fresh ? gauge.cell_max_mv : -1);
+	input.fv_over_decrease_mv = fv_over ? 10 : 0;
+	/* Calculate limits before collecting votes. The final pass below includes
+	 * the resulting candidate and stop votes, so no vote can authorize itself. */
+	input.votes_allow = true;
 	struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
 	struct ace6_charge_votes votes = { 0 };
 	if (battery.native_policy) {
-		if (battery.value[ACE6_USB_INPUT_LIMIT] != -1)
-			ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_SUSPEND,
-			    battery.value[ACE6_USB_INPUT_LIMIT] == 0);
+		ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_SUSPEND,
+		    input.user_input_suspend);
+		ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE,
+		    input.user_output_disable || (limits.blocked & (ACE6_SDP_FULL |
+		    ACE6_SDP_TEMPERATURE | ACE6_SDP_PACK | ACE6_SDP_GAUGE)) != 0);
 		if (!(limits.blocked & ACE6_SDP_INPUT))
 			ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, limits.icl_ua);
 		if (fresh) {
 			ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_FCC, limits.fcc_ua);
-			if (limits.blocked & (ACE6_SDP_FULL | ACE6_SDP_TEMPERATURE | ACE6_SDP_PACK))
-				ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
 		}
-		/* The baseline is one FV candidate. Without the live delta and
-		 * over-FV state, the effective FV vote remains unavailable. */
-		votes.fv_mv = limits.fv_mv;
-		/* Only a known active disable vote may be published now. A clear
-		 * output vote requires the full native policy and cannot be inferred
-		 * from the firmware's output enable bit. */
+		if (limits.fv_mv) ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_FV, limits.fv_mv);
 		if (limits.blocked & (ACE6_SDP_CONNECTOR | ACE6_SDP_DISCHARGE | ACE6_SDP_SINK))
 			ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
 		input.votes_allow = ace6_charge_votes_allow(&votes);
 		limits = ace6_sdp_limits(&input);
+		battery_schedule_sdp_plan(&input, &limits);
 	}
 	const struct battery_sdp_readback readback = {
 		.icl_ua = battery.value[ACE6_USB_INPUT_LIMIT],
@@ -435,6 +551,7 @@ static unsigned
 battery_poll(void)
 {
 	uint64_t now = battery_now_ms();
+	if (battery.setting) return battery_poll_sdp_set(now);
 	battery_check_notice();
 	if (!battery.confirmed && !battery.initial_warned && now >= battery.initial_ms) {
 		hakios_tl("ace6-battery: no complete PMIC sample within %u ms (step %u)\n",
@@ -529,7 +646,7 @@ battery_poll(void)
 					    (unsigned long long)now, value, battery.value[ACE6_BATT_STATUS],
 					    battery.value[ACE6_BATT_CHG_EN], battery.value[ACE6_BATT_CAPACITY]);
 				}
-				battery_restart(now + BATT_PERIOD_MS);
+				battery_restart(battery.setting ? now : now + BATT_PERIOD_MS);
 			} else {
 				if (battery.sdp_qualify) battery_invalidate_charge_status(true);
 				battery_restart(now + 50);

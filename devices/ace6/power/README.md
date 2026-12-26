@@ -229,5 +229,23 @@ input ICL `0`, a 20 ms settle, and discharge enable. Recovery requires a new
 attachment generation, a separate cool and valid readback result, pack and
 policy checks, and an active discharge readback. It orders discharge release,
 DRP, and a bounded ICL. It never uses `UINT32_MAX` as a recovery shortcut.
-The plan is not connected to the runtime battery worker until Type-C,
-discharge GPIO, input suspend, and output state readback are available.
+### Native SDP policy and protected runtime writes
+
+The `battery-38` development snapshot connects the guarded plan to
+`ace6_battmgr=7` after the complete attachment, gauge, SN28 authentication,
+connector and charger-state snapshot is coherent. Each PMIC SET is sent and
+acknowledged independently. Output disable is applied before ICL zero, and
+normal start pauses output, applies ICL, FV, FCC, then enables output.
+
+The user input-suspend and output-disable bits are accepted only from the
+corresponding PMIC readbacks after this policy has enabled the attachment.
+They are never inferred from battery current or from a stale output state.
+The native temperature thresholds use the stock table with one-region
+hysteresis. A charging sample above the stock over-FV threshold must occur
+three consecutive times before the 10 mV `OVER_FV_VOTER` reduction is added.
+Full, detach, stale gauge, failed readback and failed SET paths clear or block
+the relevant state and reopen the GLINK channel before retrying.
+
+Host tests cover the temperature latch, over-FV counter, user-stop blocks,
+composed FV and ordered runtime SET plan. The current snapshot still requires
+one normal SDP charge-demand device run before it can be considered accepted.

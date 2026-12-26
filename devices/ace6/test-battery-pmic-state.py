@@ -44,7 +44,9 @@ static int last_probe[4];
 static int reply_error = EAGAIN;
 static int32_t reply_value;
 static enum ace6_typec_attachment reply_typec;
-static bool pending, notice, disconnected, notice_on_reply, peer_closed;
+static bool pending, set_pending, notice, disconnected, notice_on_reply, peer_closed;
+static enum ace6_pmic_control set_control;
+static uint32_t set_value;
 static bool fresh_gauge;
 static bool monitor_active;
 static struct ace6_usbtemp_status connector;
@@ -126,16 +128,27 @@ bool ace6_adsp_pmic_take_usb_notice(bool *connected)
     return result;
 }
 int ace6_adsp_pmic_send(unsigned requested) { if (disconnected) return ENXIO; assert(!pending); query = requested; sent++; pending = true; return 0; }
+int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
+{
+    if (disconnected) return ENXIO;
+    assert(!pending && !set_pending);
+    set_control = control;
+    set_value = value;
+    set_pending = true;
+    sent++;
+    return 0;
+}
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
 {
-    assert(pending);
+    assert(pending || set_pending);
     if (reply_error == EAGAIN) return EAGAIN;
     int current_error = reply_error;
-    if (!current_error) *sample = (struct ace6_pmic_sample){ .value = reply_value, .typec = reply_typec };
+    if (!current_error && pending) *sample = (struct ace6_pmic_sample){ .value = reply_value, .typec = reply_typec };
     reply_typec = ACE6_TYPEC_UNKNOWN;
     if (notice_on_reply) { notice = true; notice_on_reply = false; }
     reply_error = EAGAIN;
     pending = false;
+    set_pending = false;
     return current_error;
 }
 '''
@@ -482,6 +495,54 @@ test_sdp_plan(void)
 }
 
 static void
+test_native_protection_state(void)
+{
+    struct ace6_sdp_temp_state temp = { 0 };
+    assert(ace6_sdp_update_temp_region(&temp, 2500) == 5);
+    assert(ace6_sdp_update_temp_region(&temp, 3499) == 5);
+    assert(ace6_sdp_update_temp_region(&temp, 3510) == 6);
+    assert(ace6_sdp_update_temp_region(&temp, 3290) == 5);
+    assert(ace6_sdp_update_temp_region(&temp, 3200) == 5);
+    assert(ace6_sdp_update_temp_region(&temp, 3600) == 5);
+    assert(ace6_sdp_update_temp_region(&temp, 3700) == 6);
+    assert(ace6_sdp_update_temp_region(&temp, 3490) == 6);
+    assert(ace6_sdp_update_temp_region(&temp, 3290) == 5);
+    assert(ace6_sdp_update_temp_region(&temp, 1000) == 3);
+    assert(ace6_sdp_update_temp_region(&temp, 1300) == 3);
+    assert(ace6_sdp_update_temp_region(&temp, 1400) == 4);
+
+    struct ace6_sdp_fv_state fv = { 0 };
+    assert(!ace6_sdp_update_fv_over(&fv, true, 5, 4540));
+    assert(!ace6_sdp_update_fv_over(&fv, true, 5, 4540));
+    assert(ace6_sdp_update_fv_over(&fv, true, 5, 4540));
+    assert(fv.over_count == 3);
+    ace6_sdp_reset_fv_over(&fv);
+    assert(!fv.over && fv.over_count == 0);
+
+    struct ace6_sdp_input in = {
+        .first_present = 1, .last_present = 1, .usb_type = ACE6_USB_TYPE_SDP,
+        .vbus_uv = 5000000, .port_limit_ua = 500000, .temperature_centi = 2500,
+        .temp_region = 5, .temp_region_valid = true, .cell_max_mv = 4340, .soc = 80,
+        .power_role = ACE6_USB_NOT_REVERSE, .charger_status = ACE6_BATT_STATUS_CHARGING,
+        .gauge_fresh = true, .connector_safe = true, .sink_confirmed = true,
+        .pack_verified = true, .votes_allow = true, .discharge_safe = true,
+        .fv_decrease_mv = 20, .fv_over_decrease_mv = 10,
+    };
+    assert(ace6_sdp_limits(&in).fv_mv == 4500);
+    in.user_input_suspend = true;
+    assert(ace6_sdp_limits(&in).blocked & ACE6_SDP_USER_SUSPEND);
+    in.user_input_suspend = false;
+    in.user_output_disable = true;
+    assert(ace6_sdp_limits(&in).blocked & ACE6_SDP_USER_DISABLE);
+
+    struct ace6_sdp_write plan[ACE6_SDP_STOP_WRITES];
+    assert(ace6_sdp_stop_plan(plan) == 2);
+    assert(plan[0].control == ACE6_PMIC_SET_CHARGE_ENABLED && plan[0].value == 0);
+    assert(plan[1].control == ACE6_PMIC_SET_ICL_UA && plan[1].value == 0);
+    puts("Native SDP protection: temperature hysteresis, three-sample over-FV latch, user stops and FV composition passed");
+}
+
+static void
 test_sdp_actions(void)
 {
     struct ace6_sdp_action plan[3];
@@ -515,6 +576,19 @@ static void sdp_readbacks(int icl, int output, int fcc, int fv)
     respond(ACE6_BATT_CHG_EN, output);
     respond(ACE6_BATT_FCC, fcc);
     respond(ACE6_BATT_FV_RAW, fv);
+}
+
+static void complete_sdp_sets(void)
+{
+    unsigned count = 0;
+    while (battery.setting && count++ < ACE6_SDP_START_WRITES + ACE6_SDP_STOP_WRITES + 2) {
+        poll();
+        if (set_pending) {
+            reply_error = 0;
+            poll();
+        }
+    }
+    assert(!battery.setting && !set_pending);
 }
 
 static void sdp_pack_telemetry(int firmware_auth, int firmware_hmac)
@@ -819,9 +893,11 @@ static void test_native_sdp(void)
     sdp_readbacks(500000, 0, 600000, 8900000);
     reply_typec = ACE6_TYPEC_SINK;
     policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
-    assert(battery.last_sdp.fv_mv == 4510 && battery.last_sdp.blocked == ACE6_SDP_VOTES);
-    assert((battery.last_votes.available & ACE6_CHARGE_VOTE_DISABLE) == 0);
-    assert((battery.last_votes.available & ACE6_CHARGE_VOTE_FV) == 0);
+    assert(battery.last_sdp.fv_mv == 4510 && battery.last_sdp.blocked == 0);
+    assert(battery.last_votes.available == (ACE6_CHARGE_VOTE_SUSPEND | ACE6_CHARGE_VOTE_DISABLE |
+        ACE6_CHARGE_VOTE_ICL | ACE6_CHARGE_VOTE_FCC | ACE6_CHARGE_VOTE_FV));
+    complete_sdp_sets();
+    assert((battery.last_votes.available & ACE6_CHARGE_VOTE_FV) != 0);
     assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_NOT_CHARGING);
     advance_period();
     mock_gauge.pack_verified = false;
@@ -845,6 +921,7 @@ int main(void)
     test_policy();
     test_optional_usb_details();
     test_sdp_plan();
+    test_native_protection_state();
     test_sdp_actions();
     test_sdp_poll();
     test_auth_slot();
