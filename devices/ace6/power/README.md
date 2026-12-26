@@ -175,3 +175,22 @@ A failed refresh retains the last complete pair from this boot. Both fields
 are omitted before the first complete pair. In the PLQ110 battery-27 run,
 the two cells reported 3603 and 3610 mAh, and Darwin's 3603 mAh series-pack
 Qmax matched the stock Android benchmark.
+
+### SDP policy qualification
+
+`--battery-sdp-qualify` selects `ace6_battmgr=6`. It preserves mode 5
+telemetry and reads USB port capability, the PMIC power-role property
+and battery presence for a coherent SDP snapshot. An SN28 sample is
+eligible for comparison after the gauge transaction and resource release
+succeed. The driver logs the calculated ICL, FCC, base FV, raw role and
+reasons that block programming. The voltage gear uses the PLQ110
+threshold and region-specific hysteresis. The preview uses SN28
+temperature for region selection. Loss of the gauge sample or an
+incoherent attachment invalidates the comparison.
+
+This profile issues GETs only. The independent left and right PLQ110
+connector thermistors and their protection actions, a confirmed Type-C
+sink role, pack validation, and native charge inhibit, termination and
+FV reduction votes must be available before applying a charge plan.
+A non-reverse power-role reply alone is insufficient to establish sink
+operation. Mode 3 remains the routine telemetry profile.

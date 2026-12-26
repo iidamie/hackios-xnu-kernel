@@ -111,6 +111,19 @@ test_codec(void)
 	}
 	uint8_t no_input[ACE6_BATT_BYTES];
 	int32_t present = 1;
+	assert(ace6_battery_encode(ACE6_USB_PORT_LIMIT, no_input, sizeof(no_input)));
+	assert(ace6_battery_word(no_input + 8) == 0x32 && ace6_battery_word(no_input + 16) == 4);
+	make_reply(ACE6_USB_PORT_LIMIT, 500000, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_PORT_LIMIT, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present == 500000);
+	assert(ace6_battery_encode(ACE6_USB_POWER_ROLE, no_input, sizeof(no_input)));
+	assert(ace6_battery_word(no_input + 8) == 0x32 && ace6_battery_word(no_input + 16) == 0x47);
+	make_reply(ACE6_USB_POWER_ROLE, ACE6_USB_REVERSE, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_POWER_ROLE, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present == ACE6_USB_REVERSE);
+	make_reply(ACE6_USB_POWER_ROLE, 2, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_POWER_ROLE, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
+	present = 1;
 	make_reply(ACE6_USB_TYPE, 3, 0, no_input);
 	ace6_battery_put(no_input + 12, 6);
 	assert(ace6_battery_decode(ACE6_USB_TYPE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);

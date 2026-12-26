@@ -1,0 +1,152 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ACE6_SDP_POLICY_H
+#define ACE6_SDP_POLICY_H
+
+#include "../adsp/Ace6PmicControl.h"
+
+enum ace6_sdp_block {
+	ACE6_SDP_INPUT = 1u << 0,
+	ACE6_SDP_GAUGE = 1u << 1,
+	ACE6_SDP_TEMPERATURE = 1u << 2,
+	ACE6_SDP_FULL = 1u << 3,
+	ACE6_SDP_CONNECTOR = 1u << 4,
+	ACE6_SDP_SINK = 1u << 5,
+	ACE6_SDP_PACK = 1u << 6,
+	ACE6_SDP_VOTES = 1u << 7,
+	ACE6_SDP_CHARGER = 1u << 8,
+};
+
+enum { ACE6_USB_TYPE_SDP = 1 };
+
+struct ace6_sdp_input {
+	int32_t first_present, last_present, usb_type;
+	int32_t vbus_uv, port_limit_ua;
+	int32_t temperature_centi, cell_max_mv, soc;
+	int32_t power_role, charger_status;
+	/* Positive results from native providers, all belonging to this attachment. */
+	bool gauge_fresh, connector_safe, sink_confirmed, pack_verified, votes_allow;
+	bool high_fcc_gear;
+	int32_t fv_decrease_mv; /* Effective native FV reduction, or -1 when unknown. */
+};
+
+struct ace6_sdp_limits {
+	uint32_t icl_ua, fcc_ua, base_fv_mv, fv_mv, blocked;
+};
+
+/* PLQ110 wired/comm device tree, charging spec version 2. These are the
+ * nine DT columns before the Android driver expands the common enum. */
+static const int16_t ace6_sdp_temp_upper_deci[] = { -100, 0, 50, 120, 160, 350, 450, 530 };
+static const uint16_t ace6_sdp_fcc_ma[][9] = {
+	{ 0, 600, 600, 600, 600, 600, 600, 600, 0 },
+	{ 0, 380, 600, 600, 600, 600, 600, 600, 0 },
+};
+static const uint16_t ace6_sdp_base_fv_mv[] = {
+	4530, 4530, 4530, 4530, 4530, 4530, 4510, 4130, 4130,
+};
+static const uint16_t ace6_sdp_gear_shake_mv[] = {
+	400, 400, 400, 300, 300, 180, 180, 180, 180,
+};
+
+struct ace6_sdp_gear {
+	bool valid, high;
+	unsigned region;
+};
+
+static inline unsigned
+ace6_sdp_temp_region(int32_t temperature_centi)
+{
+	unsigned region = 0;
+	while (region < sizeof(ace6_sdp_temp_upper_deci) / sizeof(ace6_sdp_temp_upper_deci[0]) &&
+	    temperature_centi >= 10 * ace6_sdp_temp_upper_deci[region]) region++;
+	return region;
+}
+
+/* PLQ110 raises the FCC gear at 3980 mV. Within the same temperature
+ * region, retain the high gear until the measured voltage drops below
+ * the region's lower threshold. */
+static inline bool
+ace6_sdp_update_gear(struct ace6_sdp_gear *gear, int32_t temperature_centi, int32_t cell_max_mv)
+{
+	unsigned region = ace6_sdp_temp_region(temperature_centi);
+	int boundary_mv = 3980;
+	if (gear->valid && gear->high && gear->region == region)
+		boundary_mv -= ace6_sdp_gear_shake_mv[region];
+	*gear = (struct ace6_sdp_gear){ .valid = true, .high = cell_max_mv >= boundary_mv, .region = region };
+	return gear->high;
+}
+
+static inline struct ace6_sdp_limits
+ace6_sdp_limits(const struct ace6_sdp_input *input)
+{
+	/* PLQ110 wired input budget and undervoltage threshold. Limit the
+	 * candidate to a non-PD 5 V connection (Type-C R2.0 Figure 4-38). */
+	enum { SDP_POWER_MW = 2500, SDP_NOMINAL_MV = 5000, SDP_MIN_UV = 4300000, SDP_MAX_UV = 5500000 };
+	struct ace6_sdp_limits out = { 0 };
+	if (input->first_present != 1 || input->last_present != 1 || input->usb_type != ACE6_USB_TYPE_SDP ||
+	    input->port_limit_ua <= 0 || input->vbus_uv < SDP_MIN_UV || input->vbus_uv > SDP_MAX_UV) {
+		out.blocked |= ACE6_SDP_INPUT;
+	} else {
+		const uint32_t spec_ua = SDP_POWER_MW * 1000000u / SDP_NOMINAL_MV;
+		out.icl_ua = (uint32_t)input->port_limit_ua < spec_ua ? (uint32_t)input->port_limit_ua : spec_ua;
+	}
+	if (!input->connector_safe) out.blocked |= ACE6_SDP_CONNECTOR;
+	if (!input->sink_confirmed || input->power_role != ACE6_USB_NOT_REVERSE) out.blocked |= ACE6_SDP_SINK;
+	if (!input->pack_verified) out.blocked |= ACE6_SDP_PACK;
+	if (!input->votes_allow) out.blocked |= ACE6_SDP_VOTES;
+	switch (input->charger_status) {
+	case ACE6_BATT_STATUS_FULL:
+		out.blocked |= ACE6_SDP_FULL;
+		break;
+	case ACE6_BATT_STATUS_CHARGING:
+	case ACE6_BATT_STATUS_NOT_CHARGING:
+		break;
+	default:
+		out.blocked |= ACE6_SDP_CHARGER;
+		break;
+	}
+	if (!input->gauge_fresh || input->soc < 0 || input->soc > 100 || input->cell_max_mv <= 0) {
+		out.blocked |= ACE6_SDP_GAUGE;
+		return out;
+	}
+
+	unsigned region = ace6_sdp_temp_region(input->temperature_centi);
+	out.fcc_ua = 1000u * ace6_sdp_fcc_ma[input->high_fcc_gear][region];
+	out.base_fv_mv = ace6_sdp_base_fv_mv[region];
+	if (!out.fcc_ua) out.blocked |= ACE6_SDP_TEMPERATURE;
+	if (input->fv_decrease_mv >= 0 && (uint32_t)input->fv_decrease_mv < out.base_fv_mv) {
+		out.fv_mv = out.base_fv_mv - (uint32_t)input->fv_decrease_mv;
+	} else {
+		out.blocked |= ACE6_SDP_VOTES;
+	}
+	if (input->soc == 100 || (out.fv_mv && (uint32_t)input->cell_max_mv >= out.fv_mv)) {
+		out.blocked |= ACE6_SDP_FULL;
+	}
+	return out;
+}
+
+struct ace6_sdp_write {
+	enum ace6_pmic_control control;
+	uint32_t value;
+};
+
+enum { ACE6_SDP_START_WRITES = 5 };
+
+/* The caller must keep the protection verdict current and confirm each
+ * operation before proceeding. Clamp the input and program FCC/FV with
+ * the output disabled. Do not replace a native input-suspend vote with
+ * the HAL's unrestricted boot-time sentinel. */
+static inline bool
+ace6_sdp_start_plan(const struct ace6_sdp_input *input,
+    struct ace6_sdp_write plan[ACE6_SDP_START_WRITES])
+{
+	struct ace6_sdp_limits limits = ace6_sdp_limits(input);
+	if (limits.blocked) return false;
+	plan[0] = (struct ace6_sdp_write){ ACE6_PMIC_SET_CHARGE_ENABLED, 0 };
+	plan[1] = (struct ace6_sdp_write){ ACE6_PMIC_SET_ICL_UA, limits.icl_ua };
+	plan[2] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FV_MV, limits.fv_mv };
+	plan[3] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FCC_UA, limits.fcc_ua };
+	plan[4] = (struct ace6_sdp_write){ ACE6_PMIC_SET_CHARGE_ENABLED, 1 };
+	return true;
+}
+
+#endif

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* PLQ110 fuel gauge. The worker owns gauge transactions independently of ADSP and USB. */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/thread_act.h>
@@ -26,6 +27,40 @@ enum { SN28_PACK_DESIGN_UAH = 3900000 };
 
 static _Atomic bool sn28_stop_requested, sn28_live;
 static _Atomic bool sn28_bus_safe = true;
+static LCK_GRP_DECLARE(sn28_sample_group, "ace6-sn28-sample");
+static LCK_MTX_DECLARE(sn28_sample_lock, &sn28_sample_group);
+static struct ace6_charge_gauge sn28_charge_sample;
+static uint64_t sn28_charge_ms;
+static bool sn28_charge_valid;
+
+bool
+ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms)
+{
+	lck_mtx_lock(&sn28_sample_lock);
+	bool fresh = sn28_charge_valid && now_ms >= sn28_charge_ms && now_ms - sn28_charge_ms < 6000;
+	if (fresh) *sample = sn28_charge_sample;
+	lck_mtx_unlock(&sn28_sample_lock);
+	return fresh;
+}
+
+static void
+sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at)
+{
+	lck_mtx_lock(&sn28_sample_lock);
+	sn28_charge_valid = sample != NULL;
+	if (sample) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(sampled_at, &ns);
+		sn28_charge_ms = ns / NSEC_PER_MSEC;
+		sn28_charge_sample = (struct ace6_charge_gauge){
+			.temperature_centi = sample->temperature_centi,
+			.cell_max_mv = sample->cell_mv[0] > sample->cell_mv[1] ?
+			    sample->cell_mv[0] : sample->cell_mv[1],
+			.soc = sample->soc,
+		};
+	}
+	lck_mtx_unlock(&sn28_sample_lock);
+}
 
 struct sn28_gpio {
 	vm_offset_t mapping;
@@ -149,6 +184,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 {
 	unsigned mode = ace6_battery_mode();
 	bool hardware = mode != ACE6_BATTERY_SN28_GPIO;
+	bool qualify = mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
 	struct xg_eco_details details = { .ui_soh_percent = -1 };
 	uint16_t qmax_mah[2] = { 0 };
 	uint64_t details_at = 0, details_period;
@@ -178,10 +214,11 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		uint32_t usb_generation = ace6_battery_usb_generation();
 		struct xg_pack sample;
 		uint64_t now = mach_absolute_time();
-		bool read_details = mode == ACE6_BATTERY_SN28_CHARGE_POLICY && now >= details_at;
+		bool read_details = (mode == ACE6_BATTERY_SN28_CHARGE_POLICY || qualify) && now >= details_at;
 		enum xg_result result = hardware ?
 		    sn28_sample_geni(&geni, &sample, read_details ? &details : NULL, qmax_mah, !good && failures < 4) :
 		    sn28_sample_gpio(&gpio, &sample);
+		if (qualify) sn28_record_charge_sample(result ? NULL : &sample, now);
 		if (!result) {
 			if (read_details) details_at = now + details_period;
 			struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
@@ -215,6 +252,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		if (!sn28_stop_requested && usb_generation == ace6_battery_usb_generation()) thread_block(THREAD_CONTINUE_NULL);
 		else clear_wait(current_thread(), THREAD_AWAKENED);
 	}
+	if (qualify) sn28_record_charge_sample(NULL, 0);
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
 	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, round_page(SN28_GCC_BYTES));
 	if (gpio.mapping) ml_io_unmap(gpio.mapping, bytes);

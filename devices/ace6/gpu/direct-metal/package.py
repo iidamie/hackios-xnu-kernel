@@ -779,6 +779,8 @@ def main():
                          help='Enable PLQ110 SN28Z729 hardware I2C and PMIC GLINK USB telemetry')
     battery.add_argument('--battery-gpio', action='store_true',
                          help='Use the PLQ110 GPIO gauge path for comparison')
+    battery.add_argument('--battery-sdp-qualify', action='store_true',
+                         help='Compare the PLQ110 SDP charge policy without programming the charger')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
@@ -843,7 +845,8 @@ def main():
     require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
-    require(not (args.battery_telemetry or args.battery_gpio) or args.speaker_firmware,
+    battery_geni = args.battery_telemetry or args.battery_sdp_qualify
+    require(not (battery_geni or args.battery_gpio) or args.speaker_firmware,
             'PLQ110 battery telemetry requires the local ADSP firmware')
     require(not args.wifi_firmware or args.ufs_data, '--wifi-firmware requires the UFS Data volume')
     require(not args.wifi_test or args.wifi_firmware, '--wifi-test requires --wifi-firmware')
@@ -1056,11 +1059,15 @@ def main():
     if args.speaker_firmware:
         require(b'ace6-speaker: ADSP and GPR ready' in raw, 'kernel lacks the PLQ110 AudioReach speaker path')
         cmd += ' speaker=1'
-    if args.battery_telemetry or args.battery_gpio:
+    if battery_geni or args.battery_gpio:
         require(b'ace6-sn28: sample=' in raw and b'PMIC_RTR_ADSP_APPS' in raw, 'kernel lacks PLQ110 telemetry')
-        if args.battery_telemetry:
+        if battery_geni:
             require(b'ace6-sn28: GENI hub S1 controller ready' in raw, 'kernel lacks the PLQ110 GENI path')
-        cmd += ' ace6_battmgr=2' if args.battery_gpio else ' ace6_battmgr=3'
+        mode = 2 if args.battery_gpio else 3
+        if args.battery_sdp_qualify:
+            require(b'ace6-battery: SDP qualification' in raw, 'kernel lacks PLQ110 SDP qualification')
+            mode = 6
+        cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
     has_torch = b'ace6-torch: /dev/hakios-torch ready' in raw

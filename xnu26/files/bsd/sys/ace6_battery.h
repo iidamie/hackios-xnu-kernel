@@ -8,13 +8,15 @@
 enum {
 	ACE6_BATTERY_PMIC = 1, ACE6_BATTERY_SN28_GPIO = 2, ACE6_BATTERY_SN28_GENI = 3,
 	ACE6_BATTERY_SN28_CHARGE_PROBE = 4, ACE6_BATTERY_SN28_CHARGE_POLICY = 5,
+	ACE6_BATTERY_SN28_SDP_QUALIFY = 6,
 };
 
 static inline bool
 ace6_battery_is_sn28(unsigned mode)
 {
 	return mode == ACE6_BATTERY_SN28_GPIO || mode == ACE6_BATTERY_SN28_GENI ||
-	    mode == ACE6_BATTERY_SN28_CHARGE_PROBE || mode == ACE6_BATTERY_SN28_CHARGE_POLICY;
+	    mode == ACE6_BATTERY_SN28_CHARGE_PROBE || mode == ACE6_BATTERY_SN28_CHARGE_POLICY ||
+	    mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
 }
 
 struct ace6_battery_usb {
@@ -24,7 +26,12 @@ struct ace6_battery_usb {
 	uint32_t generation;
 };
 
+struct ace6_charge_gauge {
+	int32_t temperature_centi, cell_max_mv, soc;
+};
+
 unsigned ace6_battery_mode(void);
+bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms);
 struct ace6_battery_usb ace6_battery_usb_snapshot(void);
 uint32_t ace6_battery_usb_generation(void);
 void ace6_sn28_usb_changed(void);
