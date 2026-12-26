@@ -280,12 +280,20 @@ static LCK_GRP_DECLARE(battery_lock_group, "hakios-battery");
 static LCK_MTX_DECLARE(battery_report_lock, &battery_lock_group);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
+/* Validate status against the source's battery and input presence before publication or time estimation. */
+static void
+battery_normalize_power_source(struct hakios_battery_state *state)
+{
+	if (!state->present || state->external < 0 ||
+	    state->status < HAKIOS_BATTERY_UNKNOWN || state->status > HAKIOS_BATTERY_FULL ||
+	    (!state->external && (state->status == HAKIOS_BATTERY_CHARGING || state->status == HAKIOS_BATTERY_FULL))) {
+		state->status = HAKIOS_BATTERY_UNKNOWN;
+	}
+}
+
 /*
- * The firmware's reading as iOS's power source wants it (iokit/Kernel/BoardBattery.cpp): the charge judged by
- * hakios_battery_core.h, the current the other way round (iOS's is more than 0 while the battery takes charge), and
- * charging only while charge goes in -- on a computer's port the phone can draw more than the port gives, and is
- * then on a charger and not charging, as iOS says of a battery on hold. Not while the audio DSP's battery manager
- * reports (hakios_battery_report): it knows better.
+ * The loader's estimate as iOS's power source wants it: the charge judged by battery_core.h and the current
+ * the other way round (positive while the battery takes charge). Used while a native battery driver is silent.
  */
 static void
 battery_tell_ios(const struct loader_battery *sample)
@@ -313,8 +321,9 @@ battery_tell_ios(const struct loader_battery *sample)
 	state.temperature_hundredths = battery_plausible_c(sample->temperature_c) * 100;
 	state.present = (sample->flags & LOADER_BATTERY_PRESENT) != 0;
 	state.external = external;
-	/* (POWER_SUPPLY_STATUS_*: charging 1, discharging 2, not charging 3, full 4) */
-	state.status = !external ? 2 : gaining ? 1 : battery_shown_tenths >= 1000 ? 4 : 3;
+	state.status = !external ? HAKIOS_BATTERY_DISCHARGING : gaining ? HAKIOS_BATTERY_CHARGING :
+	    battery_shown_tenths >= 1000 ? HAKIOS_BATTERY_FULL : HAKIOS_BATTERY_NOT_CHARGING;
+	battery_normalize_power_source(&state);
 	lck_mtx_lock(&battery_report_lock);
 	if (battery_source == BATTERY_FROM_LOADER) {
 		battery_time_tell(&state);
@@ -415,6 +424,8 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	}
 	memcpy(&told, b, b->size);
 	told.size = sizeof(told);
+	const int charger_action = told.status;
+	battery_normalize_power_source(&told);
 	b = &told;
 	int percent = (b->percent_hundredths + 50) / 100;
 	const int hundredths = b->temperature_hundredths;
@@ -433,9 +444,9 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	    battery_plausible_c((hundredths + (hundredths < 0 ? -50 : 50)) / 100) : -273;
 	battery_present = b->present != 0;
 	battery_charger_present = b->external > 0;
-	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+	battery_charging = b->status == HAKIOS_BATTERY_CHARGING;
 	battery_soc_estimated = 0;
-	battery_charger_action = b->status;
+	battery_charger_action = charger_action;
 	if (b->full_uah > 0) {
 		battery_full_uah = b->full_uah;
 	}

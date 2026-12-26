@@ -514,6 +514,46 @@ from_the_dual_cell_gauge(void)
 	CHECK(reported == 4, "invalid caller size is rejected");
 }
 
+static void
+charge_status_publication(void)
+{
+	const struct {
+		int present, external, status, published;
+	} cases[] = {
+		{ 1, 1, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_CHARGING },
+		{ 1, 1, HAKIOS_BATTERY_NOT_CHARGING, HAKIOS_BATTERY_NOT_CHARGING },
+		{ 1, 1, HAKIOS_BATTERY_FULL, HAKIOS_BATTERY_FULL },
+		{ 1, 1, HAKIOS_BATTERY_DISCHARGING, HAKIOS_BATTERY_DISCHARGING },
+		{ 1, 0, HAKIOS_BATTERY_DISCHARGING, HAKIOS_BATTERY_DISCHARGING },
+		{ 1, 0, HAKIOS_BATTERY_FULL, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 0, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, -1, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 1, HAKIOS_BATTERY_UNKNOWN, HAKIOS_BATTERY_UNKNOWN },
+		{ 0, 1, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 1, -1, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 1, HAKIOS_BATTERY_FULL + 1, HAKIOS_BATTERY_UNKNOWN },
+	};
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = 10000, .charge_uah = 3000000,
+		.full_uah = 3191000, .cell_voltage_uv = { 4300000, 4303000 },
+	};
+	phone("phone-cmd");
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		state.present = cases[i].present;
+		state.external = cases[i].external;
+		state.status = cases[i].status;
+		hakios_battery_report(&state);
+		CHECK(told()->status == cases[i].published && told()->external == state.external,
+		    "charge state case %u reaches Darwin with independent supply", i);
+		CHECK(s("battery_charging") == (cases[i].published == HAKIOS_BATTERY_CHARGING) &&
+		    s("battery_charger_present") == (cases[i].external > 0),
+		    "charge state case %u keeps sysctls and Darwin consistent", i);
+		if (cases[i].published != HAKIOS_BATTERY_CHARGING) {
+			CHECK(told()->minutes_to_full == BAT_TIME_UNKNOWN, "case %u clears charge time", i);
+		}
+	}
+}
+
 /* the arithmetic: the table, the resistance, the firmware's figure believed only when the voltage agrees */
 static void
 the_arithmetic(void)
@@ -1178,6 +1218,7 @@ main(int argc, char **argv)
 		{ "another_version", another_version }, { "no_address", no_address }, { "off_by_default", off_by_default },
 		{ "board_without_it", board_without_it }, { "from_the_dsp", from_the_dsp }, { "asked_for_none", asked_for_none },
 		{ "from_the_dual_cell_gauge", from_the_dual_cell_gauge },
+		{ "charge_status_publication", charge_status_publication },
 		{ "the_arithmetic", the_arithmetic }, { "a_stale_figure_is_not_shown", a_stale_figure_is_not_shown },
 		{ "on_a_port_that_gives_too_little", on_a_port_that_gives_too_little },
 		{ "shown_a_little_at_a_time", shown_a_little_at_a_time }, { "the_dsp_knows_better", the_dsp_knows_better }, { "at_the_edges", at_the_edges },

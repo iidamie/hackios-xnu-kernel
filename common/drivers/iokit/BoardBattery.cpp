@@ -135,13 +135,14 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	setExternalConnected(external);
 	setExternalChargeCapable(external);
 	setIsCharging(charging);
-	flag("FullyCharged", external && (b->status == 4 || (!cell_measurements && percent == 100)));
+	flag("FullyCharged", external && b->status == 4);       /* POWER_SUPPLY_STATUS_FULL */
 	flag("AppleRawExternalConnected", external);
 	if (cell_measurements || reportedCells) {
 		number("Ace6Cell1Voltage", b->cell_voltage_uv[0] / 1000);
 		number("Ace6Cell2Voltage", b->cell_voltage_uv[1] / 1000);
 		flag("Ace6USBStateKnown", cell_measurements && b->external >= 0);
 		flag("Ace6ChargingStateKnown", cell_measurements && b->status != 0);
+		number("Ace6ChargingState", cell_measurements ? b->status : 0);
 	}
 	reportedCells = cell_measurements;
 	setCurrentCapacity((unsigned) percent);

@@ -92,6 +92,11 @@ void hakios_spmi_unlock(void);
  * passes it on to iokit/Kernel/BoardBattery.cpp, the power source that Darwin reads. The structure
  * is repeated there (this header is not seen from iokit/), and `size` tells whether the two agree.
  */
+enum {
+	HAKIOS_BATTERY_UNKNOWN = 0, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_DISCHARGING,
+	HAKIOS_BATTERY_NOT_CHARGING, HAKIOS_BATTERY_FULL,
+};
+
 struct hakios_battery_state {
 	uint32_t size;                  /* sizeof(struct hakios_battery_state) */
 	int32_t percent_hundredths;     /* the charge, 0..10000 */
@@ -100,7 +105,7 @@ struct hakios_battery_state {
 	int32_t temperature_hundredths; /* of a degree Celsius */
 	int32_t present;                /* 1 if there is a battery */
 	int32_t external;               /* -1 unknown, 0 disconnected, 1 USB supply present */
-	int32_t status;                 /* Linux's POWER_SUPPLY_STATUS_*: 0 unknown, 1 charging, 2 discharging, 3 not charging, 4 full */
+	int32_t status;                 /* HAKIOS_BATTERY_*, with Linux POWER_SUPPLY_STATUS_* values */
 	int32_t charge_uah, full_uah, design_uah, cycles;      /* 0 when not known (yet) */
 	int32_t usb_type;               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 a computer's port, 2 a charger, ... */
 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */

@@ -129,4 +129,8 @@ qualification and are not published to the system power source.
 `Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
 `CurrentCapacity` out of 100. PMIC GLINK supplies USB telemetry only in
 both SN28 modes. `Ace6USBStateKnown` indicates whether the USB snapshot is current,
-and `Ace6ChargingStateKnown` is false pending a verified charge-state source.
+and `Ace6ChargingState` reports the Linux power-supply status (0 unknown,
+1 charging, 2 discharging, 3 not charging, 4 full). `Ace6ChargingStateKnown`
+indicates a valid state. The gauge reports discharging with a confirmed
+disconnect. With USB present it reports unknown pending a qualified
+charge-state source.
