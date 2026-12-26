@@ -11,7 +11,7 @@ int ace6_adsp_pmic_send(unsigned query);
  * policy-derived value. ETIMEDOUT means the write may have taken effect. */
 int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value);
 /* Pass a result pointer for GET or NULL for a SET acknowledgement. */
-int ace6_adsp_pmic_result(int32_t *value);
+int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample);
 bool ace6_adsp_pmic_take_usb_notice(bool *connected);
 void ace6_adsp_pmic_reconnect(void);
 

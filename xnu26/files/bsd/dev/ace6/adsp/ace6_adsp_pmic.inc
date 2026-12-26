@@ -23,7 +23,7 @@ static struct {
 	bool wanted, open_sent, opened, closing, close_sent, close_ack, pending;
 	bool subscribe_usb, subscribed, usb_notice;
 	enum ace6_battery_reply reply;
-	int32_t value;
+	struct ace6_pmic_sample sample;
 } pmic;
 
 static bool
@@ -100,7 +100,7 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
 			if (!pmic.set_deadline) {
-				pmic.reply = ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.value);
+				pmic.reply = ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.sample);
 			} else if (now_us() < pmic.set_deadline) {
 				pmic.reply = ace6_pmic_decode_control(pmic.pending_id, frame->data, total);
 			}
@@ -222,17 +222,17 @@ ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 }
 
 int
-ace6_adsp_pmic_result(int32_t *value)
+ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
 {
 	int error = EAGAIN;
 	lck_mtx_lock(&glink_rx_lock);
 	if (!adsp_hw_up || !pmic.pending) {
 		error = ENOTCONN;
-	} else if ((!value) != (pmic.set_deadline != 0)) {
+	} else if ((!sample) != (pmic.set_deadline != 0)) {
 		error = EINVAL;
 	} else if (pmic.reply != ACE6_BATT_UNMATCHED) {
 		error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
-		if (!error && value) *value = pmic.value;
+		if (!error && sample) *sample = pmic.sample;
 		pmic.pending = false;
 	} else if (pmic.set_deadline && now_us() >= pmic.set_deadline) {
 		/* The protocol has no transaction ID. Close before reusing the

@@ -15,7 +15,9 @@ enum ace6_battery_query {
 	ACE6_BATT_STATUS, ACE6_BATT_PRESENT, ACE6_BATT_CAPACITY, ACE6_BATT_VOLTAGE,
 	ACE6_BATT_CURRENT, ACE6_BATT_TEMP, ACE6_USB_ONLINE, ACE6_USB_VOLTAGE,
 	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_CHG_EN,
-	ACE6_BATT_CHARGER_STATE, ACE6_USB_PORT_LIMIT, ACE6_USB_POWER_ROLE, ACE6_BATT_QUERY_COUNT,
+	ACE6_BATT_CHARGER_STATE, ACE6_USB_PORT_LIMIT, ACE6_USB_POWER_ROLE,
+	ACE6_USB_INPUT_LIMIT, ACE6_BATT_FCC, ACE6_BATT_FV_RAW, ACE6_USB_CID,
+	ACE6_BATT_FW_AUTH, ACE6_BATT_FW_HMAC, ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
@@ -29,6 +31,19 @@ enum ace6_battery_status {
 
 /* PLQ110 HAL starts reverse charging when USB_GET_POWER_ROLE reports 1. */
 enum { ACE6_USB_NOT_REVERSE = 0, ACE6_USB_REVERSE = 1 };
+
+/* Distinct from an absent sample (-1). The native ICL release value
+ * removes the AP limit and is not a current measurement. */
+enum { ACE6_USB_ICL_RELEASED = -2 };
+
+enum ace6_typec_attachment {
+	ACE6_TYPEC_UNKNOWN, ACE6_TYPEC_DETACHED, ACE6_TYPEC_SOURCE, ACE6_TYPEC_SINK, ACE6_TYPEC_FAULT,
+};
+
+struct ace6_pmic_sample {
+	int32_t value;
+	enum ace6_typec_attachment typec;
+};
 
 enum { ACE6_BATT_BYTES = 24, ACE6_BATT_OWNER = 32778, ACE6_BATT_REQ_RESP = 1 };
 enum {
@@ -58,6 +73,15 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	/* USB_CURRENT_MAX is the port capability, separate from active ICL. */
 	[ACE6_USB_PORT_LIMIT] = { 0x32, 4 },
 	[ACE6_USB_POWER_ROLE] = { 0x32, 0x47 },
+	[ACE6_USB_INPUT_LIMIT] = { 0x32, 5 },
+	[ACE6_BATT_FCC] = { 0x30, 10 },
+	/* Keep BATT_VOLT_MAX in its GET representation. The PLQ110 SET
+	 * uses per-cell mV, whereas the observed GET returned 8900000. */
+	[ACE6_BATT_FV_RAW] = { 0x30, 8 },
+	[ACE6_USB_CID] = { 0x32, 0x15 },
+	/* These are firmware verdicts, not the AP-side SN28 authentication. */
+	[ACE6_BATT_FW_AUTH] = { 0x30, 0x1e },
+	[ACE6_BATT_FW_HMAC] = { 0x30, 0x28 },
 };
 
 static inline uint32_t
@@ -118,10 +142,35 @@ ace6_battery_encode(unsigned query, uint8_t *out, size_t size)
 	return true;
 }
 
-/* The PLQ110 stock HAL's register dump stores address/value word pairs.
- * Use the actual CHGR phase and mode bits from one firmware snapshot. */
+/* The PLQ110 OEM dump carries the Type-C state machine and misc status
+ * alongside CHGR. Use the electrical role and CC attach state, not the
+ * configured port mode or the vendor reverse-charge property. */
+static inline enum ace6_typec_attachment
+ace6_battery_decode_typec(const uint8_t *registers, uint32_t bytes)
+{
+	enum {
+		TYPEC_STATE_REG = 0x2b09, TYPEC_MISC_REG = 0x2b0b,
+		TYPEC_STATE_WORD = 99, TYPEC_MISC_WORD = 103,
+		ATTACH_STATE = 0x20, WATER = 0x80, SOURCE = 0x40,
+		VBUS_ERROR = 0x10, CC_DEBOUNCED = 0x08, CC_ATTACHED = 0x01,
+	};
+	if (bytes < (TYPEC_MISC_WORD + 2) * 4 ||
+	    ace6_battery_word(registers + TYPEC_STATE_WORD * 4) != TYPEC_STATE_REG ||
+	    ace6_battery_word(registers + TYPEC_MISC_WORD * 4) != TYPEC_MISC_REG) return ACE6_TYPEC_UNKNOWN;
+
+	uint32_t state = ace6_battery_word(registers + (TYPEC_STATE_WORD + 1) * 4);
+	uint32_t misc = ace6_battery_word(registers + (TYPEC_MISC_WORD + 1) * 4);
+	if (state > UINT8_MAX || misc > UINT8_MAX) return ACE6_TYPEC_UNKNOWN;
+	if (misc & (WATER | VBUS_ERROR)) return ACE6_TYPEC_FAULT;
+	if (!(state & ATTACH_STATE) && !(misc & CC_ATTACHED)) return ACE6_TYPEC_DETACHED;
+	if (!(state & ATTACH_STATE) || (misc & (CC_DEBOUNCED | CC_ATTACHED)) != (CC_DEBOUNCED | CC_ATTACHED))
+		return ACE6_TYPEC_UNKNOWN;
+	return misc & SOURCE ? ACE6_TYPEC_SOURCE : ACE6_TYPEC_SINK;
+}
+
+/* The PLQ110 stock HAL's register dump stores address/value word pairs. */
 static inline enum ace6_battery_reply
-ace6_battery_decode_charger(const uint8_t *data, size_t size, int32_t *value)
+ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_sample *sample)
 {
 	enum {
 		CHGR_STATUS_1 = 0x2606, CHGR_STATUS_5 = 0x260b,
@@ -142,24 +191,25 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, int32_t *value)
 	if (status > UINT8_MAX || modes > UINT8_MAX) return ACE6_BATT_REJECTED;
 
 	uint32_t phase = status & CHGR_PHASE_MASK;
-	*value = ACE6_BATT_STATUS_NOT_CHARGING;
+	sample->typec = ace6_battery_decode_typec(registers, bytes);
+	sample->value = ACE6_BATT_STATUS_NOT_CHARGING;
 	if (phase >= CHGR_TRICKLE && phase <= CHGR_TAPER && (modes & CHGR_CHARGE_MODES)) {
-		*value = ACE6_BATT_STATUS_CHARGING;
+		sample->value = ACE6_BATT_STATUS_CHARGING;
 	} else if (phase == CHGR_TERMINATE) {
 		/* The gauge publisher also requires a full SOC. */
-		*value = ACE6_BATT_STATUS_FULL;
+		sample->value = ACE6_BATT_STATUS_FULL;
 	}
 	return ACE6_BATT_VALUE;
 }
 
 static inline enum ace6_battery_reply
-ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *value)
+ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace6_pmic_sample *sample)
 {
-	if (query >= ACE6_BATT_QUERY_COUNT || !data || !value || size < 12 ||
+	if (query >= ACE6_BATT_QUERY_COUNT || !data || !sample || size < 12 ||
 	    ace6_battery_word(data) != ACE6_BATT_OWNER || ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
 	    ace6_battery_word(data + 8) != (query == ACE6_BATT_CHARGER_STATE ?
 	    ACE6_OEM_READ_BUFFER : ace6_battery_properties[query].opcode)) return ACE6_BATT_UNMATCHED;
-	if (query == ACE6_BATT_CHARGER_STATE) return ace6_battery_decode_charger(data, size, value);
+	if (query == ACE6_BATT_CHARGER_STATE) return ace6_battery_decode_charger(data, size, sample);
 	if (size != ACE6_BATT_BYTES ||
 	    ace6_battery_word(data + 12) != ace6_battery_properties[query].property) return ACE6_BATT_UNMATCHED;
 	if (ace6_battery_word(data + 20)) return ACE6_BATT_REJECTED;
@@ -171,6 +221,9 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *v
 	case ACE6_BATT_PRESENT:
 	case ACE6_USB_ONLINE:
 	case ACE6_BATT_CHG_EN:
+	case ACE6_USB_CID:
+	case ACE6_BATT_FW_AUTH:
+	case ACE6_BATT_FW_HMAC:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_POWER_ROLE:
@@ -184,6 +237,7 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *v
 		if (raw < 0 || raw > 10000) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_BATT_VOLTAGE:
+	case ACE6_BATT_FV_RAW:
 		if (raw < 0 || raw > 10000000) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_BATT_CURRENT:
@@ -198,14 +252,19 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *v
 		break;
 	case ACE6_USB_CURRENT:
 	case ACE6_USB_PORT_LIMIT:
+	case ACE6_BATT_FCC:
 		if (raw < 0 || raw > 20000000) return ACE6_BATT_REJECTED;
+		break;
+	case ACE6_USB_INPUT_LIMIT:
+		if (raw == -1) raw = ACE6_USB_ICL_RELEASED;
+		else if (raw < 0 || raw > 20000000) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_TYPE:
 		/* Preserve known USB classes. Darwin treats other positive values as USB unknown. */
 		if (raw < 0 || raw > 255) return ACE6_BATT_REJECTED;
 		break;
 	}
-	*value = raw;
+	*sample = (struct ace6_pmic_sample){ .value = raw };
 	return ACE6_BATT_VALUE;
 }
 

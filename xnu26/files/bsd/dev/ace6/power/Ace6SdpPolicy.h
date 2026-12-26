@@ -14,6 +14,7 @@ enum ace6_sdp_block {
 	ACE6_SDP_PACK = 1u << 6,
 	ACE6_SDP_VOTES = 1u << 7,
 	ACE6_SDP_CHARGER = 1u << 8,
+	ACE6_SDP_DISCHARGE = 1u << 9,
 };
 
 enum { ACE6_USB_TYPE_SDP = 1 };
@@ -25,6 +26,7 @@ struct ace6_sdp_input {
 	int32_t power_role, charger_status;
 	/* Positive results from native providers, all belonging to this attachment. */
 	bool gauge_fresh, connector_safe, sink_confirmed, pack_verified, votes_allow;
+	bool discharge_safe;
 	bool high_fcc_gear;
 	int32_t fv_decrease_mv; /* Effective native FV reduction, or -1 when unknown. */
 };
@@ -90,6 +92,7 @@ ace6_sdp_limits(const struct ace6_sdp_input *input)
 		out.icl_ua = (uint32_t)input->port_limit_ua < spec_ua ? (uint32_t)input->port_limit_ua : spec_ua;
 	}
 	if (!input->connector_safe) out.blocked |= ACE6_SDP_CONNECTOR;
+	if (!input->discharge_safe) out.blocked |= ACE6_SDP_DISCHARGE;
 	if (!input->sink_confirmed || input->power_role != ACE6_USB_NOT_REVERSE) out.blocked |= ACE6_SDP_SINK;
 	if (!input->pack_verified) out.blocked |= ACE6_SDP_PACK;
 	if (!input->votes_allow) out.blocked |= ACE6_SDP_VOTES;
