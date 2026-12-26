@@ -11,6 +11,8 @@
 #include <sys/board/input.h>
 #include "../adsp/ace6_adsp_pmic.h"
 #include "Ace6SdpPolicy.h"
+#include "Ace6ChargeCv.h"
+#include "Ace6ChargeVotes.h"
 #include "ace6_usbtemp.h"
 #include "ace6_usbdischg.h"
 
@@ -66,12 +68,14 @@ static struct {
 	enum ace6_typec_attachment typec;
 	struct ace6_usbtemp_status last_connector;
 	struct ace6_sdp_limits last_sdp;
+	struct ace6_charge_votes last_votes;
 	struct battery_sdp_readback last_readback;
 	struct ace6_sdp_gear sdp_gear;
 	unsigned step;
 	uint64_t due_ms, deadline_ms, initial_ms;
 	bool waiting, confirmed, initial_warned, usb_only, usb_dirty, charge_probe, charge_policy, sdp_qualify;
-	bool sdp_reported;
+	struct ace6_charge_cv cv_record;
+	bool sdp_reported, native_policy, cv_available;
 } battery;
 
 static uint64_t
@@ -104,7 +108,13 @@ battery_start(void)
 	unsigned mode = ace6_battery_mode();
 	battery.usb_only = ace6_battery_is_sn28(mode);
 	battery.charge_probe = mode == ACE6_BATTERY_SN28_CHARGE_PROBE;
-	battery.sdp_qualify = mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
+	battery.native_policy = mode == ACE6_BATTERY_SN28_SDP_POLICY;
+	battery.sdp_qualify = battery.native_policy || mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
+	if (battery.native_policy) {
+		uint8_t raw[ACE6_CHARGE_CV_RECORD_SIZE];
+		battery.cv_available = ace6_ufs_charge_cv_record(raw) &&
+		    ace6_charge_cv_decode(raw, sizeof(raw), &battery.cv_record);
+	}
 	battery.sdp_reported = false;
 	battery.sdp_gear.valid = false;
 	battery.charge_policy = mode == ACE6_BATTERY_SN28_CHARGE_POLICY || battery.sdp_qualify;
@@ -288,7 +298,40 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	const struct ace6_usbtemp_status connector = ace6_usbtemp_snapshot();
 	input.connector_safe = connector.fresh && !connector.checking && !connector.trip && !connector.cooldown &&
 	    connector.recovery == ACE6_USBTEMP_RECOVERY_IDLE && battery.typec != ACE6_TYPEC_FAULT;
+	struct ace6_charge_cv cv = { 0 };
+	if (battery.native_policy) {
+		input.pack_verified = fresh && gauge.pack_verified;
+		/* The Android live delta has no HakiOS provider yet. Compute the
+		 * stock baseline for comparison. Do not authorize from that preview. */
+		if (fresh && battery.cv_available &&
+		    ace6_charge_cv_effective(battery.cv_record, gauge.cycles, 0, &cv)) {
+			input.fv_decrease_mv = (int32_t)cv.fv_mv;
+		}
+	}
 	struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
+	struct ace6_charge_votes votes = { 0 };
+	if (battery.native_policy) {
+		if (battery.value[ACE6_USB_INPUT_LIMIT] != -1)
+			ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_SUSPEND,
+			    battery.value[ACE6_USB_INPUT_LIMIT] == 0);
+		if (!(limits.blocked & ACE6_SDP_INPUT))
+			ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, limits.icl_ua);
+		if (fresh) {
+			ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_FCC, limits.fcc_ua);
+			if (limits.blocked & (ACE6_SDP_FULL | ACE6_SDP_TEMPERATURE | ACE6_SDP_PACK))
+				ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
+		}
+		/* The baseline is one FV candidate. Without the live delta and
+		 * over-FV state, the effective FV vote remains unavailable. */
+		votes.fv_mv = limits.fv_mv;
+		/* Only a known active disable vote may be published now. A clear
+		 * output vote requires the full native policy and cannot be inferred
+		 * from the firmware's output enable bit. */
+		if (limits.blocked & (ACE6_SDP_CONNECTOR | ACE6_SDP_DISCHARGE | ACE6_SDP_SINK))
+			ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
+		input.votes_allow = ace6_charge_votes_allow(&votes);
+		limits = ace6_sdp_limits(&input);
+	}
 	const struct battery_sdp_readback readback = {
 		.icl_ua = battery.value[ACE6_USB_INPUT_LIMIT],
 		.output_enabled = battery.value[ACE6_BATT_CHG_EN],
@@ -318,12 +361,19 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	    connector.recovery == previous->recovery && connector.checking == previous->checking &&
 	    input.power_role == battery.last_sdp_role &&
 	    limits.icl_ua == battery.last_sdp.icl_ua &&
-	    limits.fcc_ua == battery.last_sdp.fcc_ua && limits.base_fv_mv == battery.last_sdp.base_fv_mv &&
-	    limits.blocked == battery.last_sdp.blocked) return;
+	    limits.fcc_ua == battery.last_sdp.fcc_ua && limits.base_fv_mv == battery.last_sdp.base_fv_mv && limits.fv_mv == battery.last_sdp.fv_mv &&
+	    limits.blocked == battery.last_sdp.blocked &&
+	    votes.available == battery.last_votes.available && votes.stop == battery.last_votes.stop) return;
 	battery.sdp_reported = true;
 	battery.last_connector = connector;
 	battery.last_sdp_role = input.power_role;
 	battery.last_sdp = limits;
+	battery.last_votes = votes;
+	if (battery.native_policy) {
+		hakios_tl("ace6-battery: SDP AP auth=%u CV record=%u baseline FV=%u mV VCT=%u mV votes=%#x stop=%#x\n",
+		    (unsigned)input.pack_verified, (unsigned)battery.cv_available, limits.fv_mv, cv.vct_mv,
+		    votes.available, votes.stop);
+	}
 	hakios_tl("ace6-battery: SDP qualification icl_uA=%u fcc_uA=%u base_fv_mV=%u role=%d ntc=%d blocked=%#x\n",
 	    limits.icl_ua, limits.fcc_ua, limits.base_fv_mv, input.power_role, connector.fresh, limits.blocked);
 	hakios_tl("ace6-battery: SDP thermal cooldown=%d checking=%d trip=%d recovery=%d\n",

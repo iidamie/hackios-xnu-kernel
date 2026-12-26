@@ -6,6 +6,7 @@
 #include <kern/thread.h>
 #include <mach/thread_act.h>
 #include <mach/mach_time.h>
+#include <libkern/libkern.h>
 #include <sys/ace6_battery.h>
 #include <sys/board/input.h>
 #include <vm/memory_types.h>
@@ -44,7 +45,7 @@ ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms)
 }
 
 static void
-sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at)
+sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at, bool verified)
 {
 	lck_mtx_lock(&sn28_sample_lock);
 	sn28_charge_valid = sample != NULL;
@@ -57,6 +58,8 @@ sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at)
 			.cell_max_mv = sample->cell_mv[0] > sample->cell_mv[1] ?
 			    sample->cell_mv[0] : sample->cell_mv[1],
 			.soc = sample->soc,
+			.cycles = sample->cycles,
+			.pack_verified = verified,
 		};
 	}
 	lck_mtx_unlock(&sn28_sample_lock);
@@ -121,9 +124,11 @@ sn28_sample_gpio(struct sn28_gpio *gpio, struct xg_pack *sample)
 	return result;
 }
 
+#include "Ace6Sn28Auth.inc"
+
 static enum xg_result
 sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_details *details,
-    uint16_t qmax_mah[2], bool announce)
+    uint16_t qmax_mah[2], bool announce, bool *verified)
 {
 	const struct xg_gauge_io io = { geni, xg_geni_read, xg_geni_select_mac, sn28_delay };
 	sn28_bus_safe = false;
@@ -139,6 +144,7 @@ sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_det
 		/* Preserve the last complete pair on a failed optional read. */
 		xg_gauge_read_qmax(&io, qmax_mah);
 	}
+	if (!result && verified) *verified = sn28_verify_pack(geni);
 	bool idle = error || (hakios_geni_se_rd(&geni->i2c.se, SN28_IO_STATUS) & 3) == 3;
 	if (!xg_geni_end(geni) || !idle) return XgRestore;
 	sn28_bus_safe = true;
@@ -184,10 +190,12 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 {
 	unsigned mode = ace6_battery_mode();
 	bool hardware = mode != ACE6_BATTERY_SN28_GPIO;
-	bool qualify = mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
+	bool native_policy = mode == ACE6_BATTERY_SN28_SDP_POLICY;
+	bool qualify = native_policy || mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
 	struct xg_eco_details details = { .ui_soh_percent = -1 };
 	uint16_t qmax_mah[2] = { 0 };
-	uint64_t details_at = 0, details_period;
+	uint64_t details_at = 0, details_period, auth_retry_at = 0;
+	bool pack_verified = false;
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &details_period);
 	struct xg_geni geni = {
 		.gcc = { .name = "gcc" },
@@ -215,10 +223,17 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		struct xg_pack sample;
 		uint64_t now = mach_absolute_time();
 		bool read_details = (mode == ACE6_BATTERY_SN28_CHARGE_POLICY || qualify) && now >= details_at;
+		bool authenticate = native_policy && !pack_verified && now >= auth_retry_at;
 		enum xg_result result = hardware ?
-		    sn28_sample_geni(&geni, &sample, read_details ? &details : NULL, qmax_mah, !good && failures < 4) :
+		    sn28_sample_geni(&geni, &sample, read_details ? &details : NULL, qmax_mah, !good && failures < 4,
+		        authenticate ? &pack_verified : NULL) :
 		    sn28_sample_gpio(&gpio, &sample);
-		if (qualify) sn28_record_charge_sample(result ? NULL : &sample, now);
+		if (result) pack_verified = false;
+		if (authenticate) {
+			auth_retry_at = now + details_period;
+			hakios_tl("ace6-sn28: AP pack authentication verified=%u\n", (unsigned)pack_verified);
+		}
+		if (qualify) sn28_record_charge_sample(result ? NULL : &sample, now, pack_verified);
 		if (!result) {
 			if (read_details) details_at = now + details_period;
 			struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
@@ -252,7 +267,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		if (!sn28_stop_requested && usb_generation == ace6_battery_usb_generation()) thread_block(THREAD_CONTINUE_NULL);
 		else clear_wait(current_thread(), THREAD_AWAKENED);
 	}
-	if (qualify) sn28_record_charge_sample(NULL, 0);
+	if (qualify) sn28_record_charge_sample(NULL, 0, false);
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
 	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, round_page(SN28_GCC_BYTES));
 	if (gpio.mapping) ml_io_unmap(gpio.mapping, bytes);

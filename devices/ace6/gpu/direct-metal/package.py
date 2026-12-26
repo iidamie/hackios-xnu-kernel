@@ -781,6 +781,8 @@ def main():
                          help='Use the PLQ110 GPIO gauge path for comparison')
     battery.add_argument('--battery-sdp-qualify', action='store_true',
                          help='Compare the PLQ110 SDP charge policy without programming the charger')
+    battery.add_argument('--battery-sdp-policy', action='store_true',
+                         help='Verify the pack and preview native SDP votes without charger SETs')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
@@ -845,7 +847,8 @@ def main():
     require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
-    battery_geni = args.battery_telemetry or args.battery_sdp_qualify
+    battery_geni = args.battery_telemetry or args.battery_sdp_qualify or args.battery_sdp_policy
+    require(not args.battery_sdp_policy or args.ufs_root, 'PLQ110 SDP policy requires the UFS System root')
     require(not (battery_geni or args.battery_gpio) or args.speaker_firmware,
             'PLQ110 battery telemetry requires the local ADSP firmware')
     require(not args.wifi_firmware or args.ufs_data, '--wifi-firmware requires the UFS Data volume')
@@ -1064,10 +1067,14 @@ def main():
         if battery_geni:
             require(b'ace6-sn28: GENI hub S1 controller ready' in raw, 'kernel lacks the PLQ110 GENI path')
         mode = 2 if args.battery_gpio else 3
-        if args.battery_sdp_qualify:
+        if args.battery_sdp_qualify or args.battery_sdp_policy:
             require(b'ace6-battery: SDP qualification' in raw, 'kernel lacks PLQ110 SDP qualification')
             require(b'ace6-usbtemp: PMK8550 SDAM0' in raw, 'kernel lacks PLQ110 connector ADC')
             mode = 6
+        if args.battery_sdp_policy:
+            require(b'ace6-ufs: PLQ110 charge CV record' in raw and b'ace6-sn28: AP pack authentication' in raw,
+                    'kernel lacks PLQ110 CV record or pack authentication')
+            mode = 7
         cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)

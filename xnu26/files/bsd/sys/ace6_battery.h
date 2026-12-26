@@ -8,7 +8,7 @@
 enum {
 	ACE6_BATTERY_PMIC = 1, ACE6_BATTERY_SN28_GPIO = 2, ACE6_BATTERY_SN28_GENI = 3,
 	ACE6_BATTERY_SN28_CHARGE_PROBE = 4, ACE6_BATTERY_SN28_CHARGE_POLICY = 5,
-	ACE6_BATTERY_SN28_SDP_QUALIFY = 6,
+	ACE6_BATTERY_SN28_SDP_QUALIFY = 6, ACE6_BATTERY_SN28_SDP_POLICY = 7,
 };
 
 static inline bool
@@ -16,7 +16,7 @@ ace6_battery_is_sn28(unsigned mode)
 {
 	return mode == ACE6_BATTERY_SN28_GPIO || mode == ACE6_BATTERY_SN28_GENI ||
 	    mode == ACE6_BATTERY_SN28_CHARGE_PROBE || mode == ACE6_BATTERY_SN28_CHARGE_POLICY ||
-	    mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
+	    mode == ACE6_BATTERY_SN28_SDP_QUALIFY || mode == ACE6_BATTERY_SN28_SDP_POLICY;
 }
 
 struct ace6_battery_usb {
@@ -26,9 +26,14 @@ struct ace6_battery_usb {
 	uint32_t generation;
 };
 
+enum { ACE6_CHARGE_CV_RECORD_SIZE = 28 };
+
 struct ace6_charge_gauge {
-	int32_t temperature_centi, cell_max_mv, soc;
+	int32_t temperature_centi, cell_max_mv, soc, cycles;
+	bool pack_verified;
 };
+
+bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE]);
 
 unsigned ace6_battery_mode(void);
 bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms);

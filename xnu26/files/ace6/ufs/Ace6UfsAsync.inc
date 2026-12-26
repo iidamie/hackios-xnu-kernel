@@ -139,7 +139,7 @@ static int async_submit(buf_t bp, unsigned minor, uint32_t lba, uint32_t count, 
         uint32_t bit = 1u << tag;
         if (write && (error = async_buffer_copy(&io, slot->dma, count * PLQ_UFS_BLOCK, true))) break;
         error = plq_prepare_slot(plq, tag, async_ucd(index), slot->dma, slot->phys,
-            write ? 0x2a : 0x28, lba, count, &slot->prds);
+            write ? 0x2a : 0x28, 0, lba, count, &slot->prds);
         if (error != 0) break;
         slot->buffer = bp;
         slot->io = io;
@@ -185,7 +185,7 @@ static bool __attribute__((unused)) async_complete(unsigned index, uint32_t door
     } else {
         plq_hc_wr(PLQ_HC_UTRLCNR, bit);
         error = plq_slot_result(plq, tag, async_ucd(index), slot->dma,
-            slot->write ? 0x2a : 0x28, slot->count, slot->prds);
+            slot->write ? 0x2a : 0x28, 0, slot->count, slot->prds);
     }
     uint32_t bytes = slot->count * PLQ_UFS_BLOCK;
     if (!error && !slot->write) error = async_buffer_copy(&slot->io, slot->dma, bytes, false);

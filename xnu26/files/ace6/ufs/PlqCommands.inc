@@ -1,6 +1,6 @@
 
 static int plq_prepare_slot(struct plq_state *s, unsigned slot, uint32_t ucd_off,
-    uint8_t *data_va, const uint64_t *data_pa, uint8_t op, uint32_t lba,
+    uint8_t *data_va, const uint64_t *data_pa, uint8_t op, uint8_t lun, uint32_t lba,
     uint32_t nblks, uint32_t *prds)
 {
     bool is_write = op == 0x2a;
@@ -27,6 +27,7 @@ static int plq_prepare_slot(struct plq_state *s, unsigned slot, uint32_t ucd_off
 		ucd[24] = (uint8_t)nblks;
 
 		if (is_cap) plq110_ufs_make_capacity10(slot, ucd);
+        if (lun) ucd[2] = lun;
         if (is_write) {
             ucd[1] = 0x20;
             ucd[16] = 0x2a;                     /* WRITE(10) */
@@ -83,7 +84,7 @@ static int plq_prepare_slot(struct plq_state *s, unsigned slot, uint32_t ucd_off
 }
 
 static int plq_slot_result(struct plq_state *s, unsigned slot, uint32_t ucd_off,
-    uint8_t *data_va, uint8_t op, uint32_t nblks, uint32_t prdt_cnt)
+    uint8_t *data_va, uint8_t op, uint8_t lun, uint32_t nblks, uint32_t prdt_cnt)
 {
     uint8_t *ucd = s->dma_va + ucd_off;
     volatile uint32_t *utrd = (volatile uint32_t *)(void *)(s->dma_va + (slot << 5));
@@ -96,7 +97,7 @@ static int plq_slot_result(struct plq_state *s, unsigned slot, uint32_t ucd_off,
     }
 	uint32_t st_val = ((utrd[2] & 0xffu) << 16) | ((uint32_t)ucd[518] << 8) | (uint32_t)ucd[519];
 	if (slot <= 1) s->last_st = st_val;
-	if (st_val || ucd[512] != 0x21 || ucd[515] != slot ||
+	if (st_val || ucd[512] != 0x21 || ucd[515] != slot || (lun && ucd[514] != lun) ||
         (ucd[513] & 0x60) || ucd[524] || ucd[525] || ucd[526] || ucd[527]) return EIO;
     if (nblks > PLQ_UFS_MAX_BLKS) {
         bool *reported = is_write ? &wide_write_reported : &wide_read_reported;
@@ -109,13 +110,14 @@ static int plq_slot_result(struct plq_state *s, unsigned slot, uint32_t ucd_off,
 }
 
 __attribute__((noinline)) static int
-plq_ufs_issue(uint8_t op, uint32_t lba, uint32_t nblks)
+plq_ufs_issue(uint8_t op, uint8_t lun, uint64_t capacity, uint32_t lba, uint32_t nblks)
 {
 	struct plq_state *s = plq;
 	if (s == NULL || !s->ready) {
 		return ENXIO;
 	}
 	bool is_write = op == 0x2a, is_flush = op == 0x35;
+    if (lun && (lun != 5 || (op != 0x25 && op != 0x28))) return EPERM;
     if (is_write && !write_range(lba, nblks)) return EPERM;
     if (is_flush && (!data_enabled || data_failed)) return EPERM;
     uint32_t is_cap = (op == 0x25u), data_slot = (op == 0x28u || is_cap || is_write), is_ssu = (op == 0x1bu);
@@ -123,14 +125,14 @@ plq_ufs_issue(uint8_t op, uint32_t lba, uint32_t nblks)
 		return EPERM;
 	}
 	if ((!data_slot || is_cap) ? (nblks || lba) :
-            (!nblks || nblks > transfer_blocks(s) || (uint64_t)lba + nblks > lun_blocks)) {
+            (!nblks || nblks > transfer_blocks(s) || (uint64_t)lba + nblks > capacity)) {
 		return EINVAL;
 	}
 
 	if (!owns_idle_list()) return EBUSY;
     uint32_t ucd_off = 0x0400u + (data_slot << 11);
     uint32_t prds;
-    int error = plq_prepare_slot(s, data_slot, ucd_off, s->data_va, s->data_pa, op, lba, nblks, &prds);
+    int error = plq_prepare_slot(s, data_slot, ucd_off, s->data_va, s->data_pa, op, lun, lba, nblks, &prds);
     if (error != 0 || !owns_idle_list()) return error ? error : EBUSY;
     uint32_t bit = 1u << data_slot;
     plq_hc_wr(PLQ_HC_IS, HC_TRANSFER_COMPLETE);
@@ -142,14 +144,14 @@ plq_ufs_issue(uint8_t op, uint32_t lba, uint32_t nblks)
         return ok ? EIO : ETIMEDOUT;
     }
     plq_hc_wr(PLQ_HC_UTRLCNR, bit);
-    return plq_slot_result(s, data_slot, ucd_off, s->data_va, op, nblks, prds);
+    return plq_slot_result(s, data_slot, ucd_off, s->data_va, op, lun, nblks, prds);
 }
 
 static int plq_ufs_exec(uint8_t op, uint32_t lba, uint32_t count)
 {
-    if (!ufs_profile) return plq_ufs_issue(op, lba, count);
+    if (!ufs_profile) return plq_ufs_issue(op, 0, lun_blocks, lba, count);
     uint64_t start = mach_absolute_time();
-    int error = plq_ufs_issue(op, lba, count);
+    int error = plq_ufs_issue(op, 0, lun_blocks, lba, count);
     if (!error) {
         switch (op) {
         case 0x28:

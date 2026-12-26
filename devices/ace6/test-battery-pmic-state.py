@@ -7,6 +7,7 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 bsd = root / "xnu26/files/bsd"
 driver = bsd / "dev/ace6/power/ace6_battery.c"
+socinfo = root / "common/drivers/board/ace6"
 
 preamble = r'''
 #include <assert.h>
@@ -20,6 +21,10 @@ preamble = r'''
 #include "sys/ace6_battery.h"
 #include "dev/ace6/adsp/ace6_adsp_pmic.h"
 #include "dev/ace6/power/Ace6SdpPolicy.h"
+#include "dev/ace6/power/Ace6ChargeCv.h"
+#include "dev/ace6/power/Ace6ChargeVotes.h"
+#include "dev/ace6/power/Ace6Sn28Auth.h"
+#include "Sm8750SocInfo.h"
 #include "dev/ace6/power/Ace6SdpActuation.h"
 #include "dev/ace6/power/ace6_usbdischg.h"
 #include "dev/ace6/power/ace6_usbtemp.h"
@@ -74,6 +79,15 @@ void ace6_usbtemp_invalidate(void)
 }
 struct ace6_usbtemp_status ace6_usbtemp_snapshot(void) { return connector; }
 static struct ace6_charge_gauge mock_gauge;
+bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
+{
+    memset(out, 0, ACE6_CHARGE_CV_RECORD_SIZE);
+    memcpy(out, "cycle_cv_down", sizeof("cycle_cv_down"));
+    ace6_battery_put(out + 16, 200);
+    ace6_battery_put(out + 20, 20);
+    ace6_battery_put(out + 24, 120);
+    return true;
+}
 bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *out, uint64_t now_ms)
 {
     assert(now_ms == now);
@@ -636,6 +650,194 @@ test_sdp_poll(void)
     puts("SDP qualification: connector safety, optional errors, timeout recovery, reverse role and unplug passed");
 }
 
+
+struct auth_mock {
+    unsigned step, fail_at;
+    bool mismatch;
+    struct ace6_sn28_auth_slot slot;
+};
+
+static bool auth_write(void *context, uint8_t reg, const uint8_t *bytes, unsigned length)
+{
+    struct auth_mock *mock = context;
+    unsigned step = ++mock->step;
+    if (step == 1) {
+        assert(reg == 0x3f && length == 1 && bytes[0] == 0);
+    } else if (step == 2) {
+        assert(reg == 0x40 && length == sizeof(mock->slot.challenge));
+        assert(!memcmp(bytes, mock->slot.challenge, length));
+    } else {
+        assert(step == 4 && reg == 0x54 && length == 1 && bytes[0] == 0x2d);
+    }
+    return step != mock->fail_at;
+}
+
+static void auth_wait(void *context, unsigned ms)
+{
+    struct auth_mock *mock = context;
+    unsigned step = ++mock->step;
+    assert((step == 3 && ms == 5) || (step == 5 && ms == 10));
+}
+
+static bool auth_read(void *context, uint8_t reg, uint8_t *bytes, unsigned length)
+{
+    struct auth_mock *mock = context;
+    assert(++mock->step == 6 && reg == 0x40 && length == sizeof(mock->slot.expected));
+    for (unsigned i = 0; i < length; i++) bytes[i] = mock->slot.expected[length - 1 - i];
+    bytes[0] ^= mock->mismatch;
+    return mock->step != mock->fail_at;
+}
+
+static void test_auth_slot(void)
+{
+    struct auth_mock mock = { 0 };
+    const struct ace6_sn28_auth_io io = { &mock, auth_write, auth_read, auth_wait };
+    assert(!ace6_sn28_verify_slot(&io, &mock.slot) && !mock.step);
+    for (unsigned i = 0; i < ACE6_SN28_AUTH_BYTES; i++) {
+        mock.slot.challenge[i] = i + 1;
+        mock.slot.expected[i] = i + 32;
+    }
+    const unsigned failures[] = { 1, 2, 4, 6 };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        mock.step = 0;
+        mock.fail_at = failures[i];
+        assert(!ace6_sn28_verify_slot(&io, &mock.slot) && mock.step == failures[i]);
+    }
+    mock.step = mock.fail_at = 0;
+    mock.slot.result = 0;
+    assert(ace6_sn28_verify_slot(&io, &mock.slot) && mock.step == 6);
+    mock.step = 0;
+    mock.slot.result = 1;
+    mock.mismatch = true;
+    assert(!ace6_sn28_verify_slot(&io, &mock.slot) && mock.step == 6);
+}
+
+static uint8_t auth_smem[Sm8750SmemBytes];
+
+static int auth_smem_read(void *ctx, uint32_t offset, uint32_t *out)
+{
+    assert(ctx == auth_smem);
+    assert(!(offset & 3) && (offset >= Sm8750SmemTocOffset ||
+        (offset >= Sm8750SmemGlobalStart && offset < Sm8750SmemGlobalEnd)));
+    *out = ace6_battery_word(auth_smem + offset);
+    return 0;
+}
+
+static void test_auth_smem(void)
+{
+    const Sm8750SocInfoIo io = { auth_smem, auth_smem_read };
+    uint8_t *toc = auth_smem + Sm8750SmemTocOffset;
+    uint8_t *part = auth_smem + Sm8750SmemGlobalStart;
+    uint32_t words[22];
+    memcpy(toc, "$TOC", 4);
+    ace6_battery_put(toc + 4, 1);
+    ace6_battery_put(toc + 8, 1);
+    ace6_battery_put(toc + 32, Sm8750SmemGlobalStart);
+    ace6_battery_put(toc + 36, 0x1000);
+    ace6_battery_put(toc + 44, 0xfffefffe);
+    ace6_battery_put(toc + 48, 32);
+    memcpy(part, "$PRT", 4);
+    ace6_battery_put(part + 4, 0xfffefffe);
+    ace6_battery_put(part + 8, 0x1000);
+    ace6_battery_put(part + 12, 48 + sizeof(words));
+    ace6_battery_put(part + 16, 0x1000);
+    ace6_battery_put(part + 32, (ACE6_SN28_AUTH_ITEM << 16) | 0xa5a5);
+    ace6_battery_put(part + 36, sizeof(words));
+    ace6_battery_put(part + 48 + sizeof(words) - 4, 0x11223344);
+    assert(Sm8750SmemReadItemPrefix(&io, ACE6_SN28_AUTH_ITEM, words, sizeof(words)) == Sm8750SocInfoOk);
+    assert(words[0] == 0 && words[21] == 0x11223344);
+    assert(Sm8750SmemReadItemPrefix(&io, 419, words, sizeof(words)) == Sm8750SocInfoMissing);
+    ace6_battery_put(part + 40, 4);
+    assert(Sm8750SmemReadItemPrefix(&io, ACE6_SN28_AUTH_ITEM, words, sizeof(words)) == Sm8750SocInfoShort);
+    ace6_battery_put(toc + 32, Sm8750SmemGlobalEnd);
+    assert(Sm8750SmemReadItemPrefix(&io, ACE6_SN28_AUTH_ITEM, words, sizeof(words)) == Sm8750SocInfoOutOfBounds);
+}
+
+static void test_cv_and_votes(void)
+{
+    uint8_t raw[ACE6_CHARGE_CV_RECORD_SIZE];
+    struct ace6_charge_cv record, effective;
+    assert(ace6_ufs_charge_cv_record(raw));
+    assert(!ace6_charge_cv_decode(raw, sizeof(raw) - 1, &record));
+    raw[13] = 1;
+    assert(!ace6_charge_cv_decode(raw, sizeof(raw), &record));
+    raw[13] = 0;
+    assert(ace6_charge_cv_decode(raw, sizeof(raw), &record));
+    assert(ace6_charge_cv_effective(record, 374, 0, &effective));
+    assert(effective.cycles == 200 && effective.fv_mv == 20 && effective.vct_mv == 120);
+    assert(ace6_charge_cv_effective(record, 400, 0, &effective));
+    assert(effective.cycles == 400 && effective.fv_mv == 40 && effective.vct_mv == 140);
+    assert(ace6_charge_cv_effective(record, 199, 0, &effective));
+    assert(effective.cycles == 199 && effective.fv_mv == 0 && effective.vct_mv == 100);
+    assert(ace6_charge_cv_effective(record, 400, 100, &effective));
+    assert(effective.fv_mv == 0 && effective.vct_mv == 100);
+    assert(!ace6_charge_cv_effective(record, -1, 0, &effective));
+    assert(!ace6_charge_cv_effective(record, 374, 101, &effective));
+    ace6_battery_put(raw + 16, 5001);
+    assert(!ace6_charge_cv_decode(raw, sizeof(raw), &record));
+    assert(ace6_ufs_charge_cv_record(raw));
+    ace6_battery_put(raw + 20, UINT32_MAX);
+    assert(!ace6_charge_cv_decode(raw, sizeof(raw), &record));
+    assert(ace6_ufs_charge_cv_record(raw));
+    ace6_battery_put(raw + 24, 181);
+    assert(!ace6_charge_cv_decode(raw, sizeof(raw), &record));
+
+    struct ace6_charge_votes votes = { 0 };
+    ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_SUSPEND, false);
+    ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, false);
+    ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, 500000);
+    ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, 1500000);
+    ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, 100000);
+    ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_FCC, 600000);
+    assert(!ace6_charge_votes_allow(&votes));
+    ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_FV, 4510);
+    assert(votes.icl_ua == 100000 && ace6_charge_votes_allow(&votes));
+    ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
+    ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, false);
+    assert(!ace6_charge_votes_allow(&votes));
+    votes.stop = 0;
+    ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, 0);
+    assert(votes.icl_ua == 0 && !ace6_charge_votes_allow(&votes));
+}
+
+static void test_native_sdp(void)
+{
+    mode = ACE6_BATTERY_SN28_SDP_POLICY;
+    memset(&battery, 0, sizeof(battery));
+    mock_gauge = (struct ace6_charge_gauge){
+        .temperature_centi = 2790, .cell_max_mv = 4340, .soc = 87, .cycles = 374, .pack_verified = true,
+    };
+    fresh_gauge = true;
+    connector = (struct ace6_usbtemp_status){ .fresh = true };
+    discharge_active = false;
+    assert(battery_enabled() && battery_start() && battery.cv_available);
+    poll();
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+    sdp_pack_telemetry(0, 0);
+    sdp_readbacks(500000, 0, 600000, 8900000);
+    reply_typec = ACE6_TYPEC_SINK;
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
+    assert(battery.last_sdp.fv_mv == 4510 && battery.last_sdp.blocked == ACE6_SDP_VOTES);
+    assert((battery.last_votes.available & ACE6_CHARGE_VOTE_DISABLE) == 0);
+    assert((battery.last_votes.available & ACE6_CHARGE_VOTE_FV) == 0);
+    assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_NOT_CHARGING);
+    advance_period();
+    mock_gauge.pack_verified = false;
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+    sdp_pack_telemetry(1, 1);
+    sdp_readbacks(0, 0, 600000, 8900000);
+    reply_typec = ACE6_TYPEC_SINK;
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
+    assert(battery.last_sdp.blocked & ACE6_SDP_PACK);
+    assert(battery.last_votes.stop == (ACE6_CHARGE_VOTE_SUSPEND | ACE6_CHARGE_VOTE_DISABLE));
+    battery_stop();
+    puts("Native SDP providers: boot authentication sequence, CV aging, torn or absent votes and unsafe limits passed");
+}
+
 int main(void)
 {
     test_usb();
@@ -645,6 +847,10 @@ int main(void)
     test_sdp_plan();
     test_sdp_actions();
     test_sdp_poll();
+    test_auth_slot();
+    test_auth_smem();
+    test_cv_and_votes();
+    test_native_sdp();
 }
 '''
 
@@ -657,7 +863,7 @@ def main():
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie",
-             "-I", str(bsd), str(source), "-o", str(binary)],
+             "-I", str(bsd), "-I", str(socinfo), str(source), str(socinfo / "Sm8750SocInfo.c"), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary)], check=True)
