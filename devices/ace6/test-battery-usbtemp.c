@@ -152,9 +152,6 @@ test_adc(void)
 	assert(ace6_usbtemp_pair_safe(true, 26, 27));
 	assert(!ace6_usbtemp_pair_safe(false, 26, 27) && !ace6_usbtemp_pair_safe(true, 26, 100) &&
 	    !ace6_usbtemp_pair_safe(true, 26, 125) && !ace6_usbtemp_pair_safe(true, -21, 27));
-	assert(ace6_usbtemp_poll_interval(ACE6_USBTEMP_MONITOR_MS, true, 49, 49) == ACE6_USBTEMP_VBUS_MONITOR_MS);
-	assert(ace6_usbtemp_poll_interval(ACE6_USBTEMP_MONITOR_MS, true, 49, 50) == ACE6_USBTEMP_MONITOR_MS);
-	assert(ace6_usbtemp_poll_interval(ACE6_USBTEMP_MONITOR_MS, false, 0, 0) == ACE6_USBTEMP_MONITOR_MS);
 	puts("USB connector ADC: isolation, faults, late EOC, acknowledgment and 855 curve passed");
 }
 

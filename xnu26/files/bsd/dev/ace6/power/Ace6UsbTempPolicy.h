@@ -12,7 +12,6 @@ enum {
 	ACE6_USBTEMP_CONFIRM_MS = 5,
 	ACE6_USBTEMP_RECOVERY_MS = 2000,
 	ACE6_USBTEMP_RECOVERY_POLLS = 30,
-	ACE6_USBTEMP_VBUS_MONITOR_MS = 3000,
 };
 
 enum ace6_usbtemp_trip {
@@ -40,14 +39,6 @@ ace6_usbtemp_ntc_valid(int temperature)
 	/* The 855 table covers -20..125 C, but stock excludes the 100 C
 	 * sentinel and higher values from overheat confirmation. */
 	return temperature >= -20 && temperature < 100;
-}
-
-static inline unsigned
-ace6_usbtemp_poll_interval(unsigned normal_ms, bool sample_valid, unsigned left_mv, unsigned right_mv)
-{
-	/* PLQ110 stock switches to VBUS_MONITOR_INTERVAL only when both
-	 * connector channels fall below USB_50C (50 mV in this check). */
-	return sample_valid && left_mv < 50 && right_mv < 50 ? ACE6_USBTEMP_VBUS_MONITOR_MS : normal_ms;
 }
 
 static inline bool

@@ -152,11 +152,8 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 			sample[1] = pair[1];
 			sampled_at = now;
 		}
-		unsigned delay = ace6_usbtemp_observe(&policy, now / 1000, ntc, valid,
+		const unsigned delay = ace6_usbtemp_observe(&policy, now / 1000, ntc, valid,
 		    gauge.temperature_centi, battery_present && gauge_valid);
-		if (delay == ACE6_USBTEMP_MONITOR_MS) {
-			delay = ace6_usbtemp_poll_interval(delay, valid, pair[0].mv, pair[1].mv);
-		}
 		if (delay) usbtemp_schedule(delay);
 	}
 	lck_mtx_unlock(&usbtemp_lock);
