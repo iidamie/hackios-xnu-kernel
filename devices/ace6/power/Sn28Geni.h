@@ -132,10 +132,11 @@ xg_geni_read(void *ctx, unsigned reg, uint8_t *data, unsigned count)
 }
 
 static inline enum xg_result
-xg_geni_write_mac(void *ctx)
+xg_geni_select_mac(void *ctx, uint16_t selector)
 {
 	struct xg_geni *geni = ctx;
-	const uint8_t command[] = { XgDaStatus1 & 0xff, XgDaStatus1 >> 8 };
+	if (selector != XgDaStatus1 && selector != XgItStatus3 && selector != XgOplusData) return XgRegister;
+	const uint8_t command[] = { selector & 0xff, selector >> 8 };
 	return hakios_geni_i2c_write_reg(&geni->i2c, XgAddress, XgMac, command, sizeof(command)) ? XgIo : XgOk;
 }
 

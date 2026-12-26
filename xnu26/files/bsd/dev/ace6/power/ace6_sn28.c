@@ -4,6 +4,7 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <mach/thread_act.h>
+#include <mach/mach_time.h>
 #include <sys/ace6_battery.h>
 #include <sys/board/input.h>
 #include <vm/memory_types.h>
@@ -86,9 +87,10 @@ sn28_sample_gpio(struct sn28_gpio *gpio, struct xg_pack *sample)
 }
 
 static enum xg_result
-sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, bool announce)
+sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_details *details,
+    uint16_t qmax_mah[2], bool announce)
 {
-	const struct xg_gauge_io io = { geni, xg_geni_read, xg_geni_write_mac, sn28_delay };
+	const struct xg_gauge_io io = { geni, xg_geni_read, xg_geni_select_mac, sn28_delay };
 	sn28_bus_safe = false;
 	const char *error = xg_geni_begin(geni);
 	if (announce) {
@@ -97,6 +99,11 @@ sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, bool announce)
 		    hakios_geni_se_rd(&geni->i2c.se, GENI_SE_FW_REVISION_RO));
 	}
 	enum xg_result result = error ? XgConfig : xg_gauge_read_pack(&io, sample);
+	if (!result && details) {
+		*details = xg_gauge_read_eco_details(&io);
+		/* Preserve the last complete pair on a failed optional read. */
+		xg_gauge_read_qmax(&io, qmax_mah);
+	}
 	bool idle = error || (hakios_geni_se_rd(&geni->i2c.se, SN28_IO_STATUS) & 3) == 3;
 	if (!xg_geni_end(geni) || !idle) return XgRestore;
 	sn28_bus_safe = true;
@@ -104,7 +111,8 @@ sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, bool announce)
 }
 
 static void
-sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
+sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb,
+    const struct xg_eco_details *details, const uint16_t qmax_mah[2])
 {
 	struct hakios_battery_state state = {
 		.size = sizeof(state),
@@ -114,6 +122,7 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 		.temperature_hundredths = sample->temperature_centi,
 		.present = 1,
 		.external = usb.online,
+		.status = usb.online == 0 ? HAKIOS_BATTERY_DISCHARGING : usb.status,
 		.charge_uah = sample->remaining_mah * 1000,
 		.full_uah = sample->full_mah * 1000,
 		.design_uah = SN28_PACK_DESIGN_UAH,
@@ -122,6 +131,10 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 		.usb_voltage_uv = usb.voltage_uv,
 		.usb_current_ua = usb.current_ua,
 		.cell_voltage_uv = { sample->cell_mv[0] * 1000, sample->cell_mv[1] * 1000 },
+		.gauge_soh_percent = sample->soh_percent,
+		.first_use_yyyymmdd = details->first_use_yyyymmdd,
+		.gauge_ui_soh_percent = details->ui_soh_percent,
+		.cell_qmax_mah = { qmax_mah[0], qmax_mah[1] },
 	};
 	hakios_battery_report(&state);
 }
@@ -129,7 +142,12 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 static void
 sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 {
-	bool hardware = ace6_battery_mode() == ACE6_BATTERY_SN28_GENI;
+	unsigned mode = ace6_battery_mode();
+	bool hardware = mode != ACE6_BATTERY_SN28_GPIO;
+	struct xg_eco_details details = { .ui_soh_percent = -1 };
+	uint16_t qmax_mah[2] = { 0 };
+	uint64_t details_at = 0, details_period;
+	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &details_period);
 	struct xg_geni geni = {
 		.gcc = { .name = "gcc" },
 		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000 },
@@ -154,12 +172,16 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	while (mapped && !sn28_stop_requested) {
 		uint32_t usb_generation = ace6_battery_usb_generation();
 		struct xg_pack sample;
-		enum xg_result result = hardware ? sn28_sample_geni(&geni, &sample, !good && failures < 4) :
+		uint64_t now = mach_absolute_time();
+		bool read_details = mode == ACE6_BATTERY_SN28_CHARGE_POLICY && now >= details_at;
+		enum xg_result result = hardware ?
+		    sn28_sample_geni(&geni, &sample, read_details ? &details : NULL, qmax_mah, !good && failures < 4) :
 		    sn28_sample_gpio(&gpio, &sample);
 		if (!result) {
+			if (read_details) details_at = now + details_period;
 			struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
 			usb_generation = usb.generation;
-			sn28_publish(&sample, usb);
+			sn28_publish(&sample, usb, &details, qmax_mah);
 			good++;
 			if (good <= 4 || good % 12 == 0 || last_online != usb.online) {
 				hakios_tl("ace6-sn28: sample=%u cells_mV=%u/%u pack_mV=%u soc=%u current_uA=%d "
@@ -206,6 +228,7 @@ ace6_sn28_init(void)
 {
 	if (!ace6_battery_is_sn28(ace6_battery_mode()) || sn28_stop_requested ||
 	    !hakios_board_has(HAKIOS_HAS_GPU_A830) || !hakios_board_has(HAKIOS_HAS_TOUCH_S3910)) return;
+	hakios_battery_prepare_power_source();
 	thread_t thread;
 	sn28_live = true;
 	if (kernel_thread_start(sn28_worker, NULL, &thread) == KERN_SUCCESS) {

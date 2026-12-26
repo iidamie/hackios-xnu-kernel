@@ -75,7 +75,7 @@ static int write_reg(void *ctx,uint64_t a,uint32_t v){
 int main(void){unsigned cases=0;
 #define CHECK(c) do{assert(c);cases++;}while(0)
  struct wire w;struct xg_bus bus={&w,low,sample,delay_us};uint16_t value;
- const unsigned regs[]={6,8,10,12,44,XgRemainingCapacity,XgFullCapacity,XgCycleCount};
+ const unsigned regs[]={6,8,10,12,44,XgRemainingCapacity,XgFullCapacity,XgCycleCount,XgStateOfHealth};
  for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);i++){
   prepare(&w,regs[i],0xa652);value=0;CHECK(xg_read_word(&bus,regs[i],&value)==XgOk&&value==0xa652);
   CHECK(w.at==w.n&&w.edge_n==47);CHECK(byte_at(&w,0)==0xaa&&byte_at(&w,9)==regs[i]&&byte_at(&w,19)==0xab);
@@ -130,6 +130,10 @@ int main(void){unsigned cases=0;
    queue_word(&w,XgRemainingCapacity,i==0?0:2218);
    queue_word(&w,XgFullCapacity,3191);
    queue_word(&w,XgCycleCount,i==0?0:374);
+   if(i==0){
+    // The optional SOH transaction may NACK without invalidating the pack.
+    push(&w,1);send_bits(&w,0xaa);w.bits[w.n-1]=1;push(&w,1);
+   } else queue_word(&w,XgStateOfHealth,i==1?94:101);
   }
   struct xg_pack previous=pack;
   enum xg_result expected=i<3?XgOk:i==5?XgNack:XgData;
@@ -138,6 +142,7 @@ int main(void){unsigned cases=0;
    CHECK(pack.cell_mv[0]==3861&&pack.cell_mv[1]==3856&&pack.pack_mv==7702&&pack.soc==soc_values[i]);
    CHECK(pack.temperature_centi==2940&&pack.current_ua==(i==0?139000:-139000));
    CHECK(pack.remaining_mah==(i==0?0:2218)&&pack.full_mah==3191&&pack.cycles==(i==0?0:374));
+   CHECK(pack.soh_percent==(i==1?94:-1));
   } else CHECK(!memcmp(&pack,&previous,sizeof(pack)));
  }
  const unsigned capacities[][3]={{12001,3191,374},{2218,9,374},{2218,12001,374},{2218,3191,5001}};

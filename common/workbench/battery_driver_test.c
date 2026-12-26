@@ -77,6 +77,7 @@ HakiosBatteryReport(const void *state, unsigned size)
 }
 
 void hakios_tl(const char *format __unused, ...) {}
+void HakiosBatteryStart(void) {}
 
 /*
  * The driver's copy of the cache, which a test can have the loader write into while it is made: half of it
@@ -481,15 +482,22 @@ from_the_dual_cell_gauge(void)
 		.size = sizeof(state), .percent_hundredths = 4900, .voltage_uv = 7702000,
 		.current_ua = -139000, .temperature_hundredths = 2940, .present = 1,
 		.charge_uah = 2218000, .full_uah = 3191000, .design_uah = 3900000, .cycles = 374,
-		.external = -1, .cell_voltage_uv = { 3861000, 3856000 },
+		.external = -1, .cell_voltage_uv = { 3861000, 3856000 }, .gauge_soh_percent = 94,
+		.first_use_yyyymmdd = 20240229, .gauge_ui_soh_percent = 93,
+		.cell_qmax_mah = { 3608, 3605 },
 	};
 	phone("phone-cmd");
 	hakios_battery_report(&state);
 	CHECK(reported == 1 && told()->size == sizeof(state) && told()->percent_hundredths == 4900 &&
 	    told()->voltage_uv == 7702000 && told()->cell_voltage_uv[0] == 3861000 &&
-	    told()->cell_voltage_uv[1] == 3856000, "the two cells and pack arrive independently");
+	    told()->cell_voltage_uv[1] == 3856000 && told()->gauge_soh_percent == 94,
+	    "the two cells, pack and measured SOH arrive independently");
 	CHECK(told()->external == -1 && told()->status == 0 && s("battery_charging") == 0 &&
 	    s("battery_charger_present") == 0 && s("battery_from_dsp") == 0, "unknown USB and charging stay unknown");
+	CHECK(told()->first_use_yyyymmdd == 20240229 && told()->gauge_ui_soh_percent == 93,
+	    "eco-design metadata reaches IOKit independently of raw SOH");
+	CHECK(told()->cell_qmax_mah[0] == 3608 && told()->cell_qmax_mah[1] == 3605,
+	    "the learned chemical capacities retain cell order");
 	state.external = 1;
 	hakios_battery_report(&state);
 	CHECK(told()->external == 1 && s("battery_charger_present") == 1 && s("battery_charging") == 0,
@@ -500,18 +508,86 @@ from_the_dual_cell_gauge(void)
 	hakios_battery_report(&state);
 	CHECK(told()->charge_uah == 0 && s("battery_cycles") == 0, "the SN28 can report a measured zero");
 
-	/* Model an existing caller whose allocation ends before the extension. */
-	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
+	/* Model callers whose allocations end before the extensions. */
+	state.size = offsetof(struct hakios_battery_state, cell_qmax_mah);
+	struct hakios_battery_state *previous = malloc(state.size);
+	if (!previous) abort();
+	memcpy(previous, &state, state.size);
+	hakios_battery_report(previous);
+	free(previous);
+	CHECK(reported == 4 && told()->gauge_ui_soh_percent == 93 &&
+	    !told()->cell_qmax_mah[0] && !told()->cell_qmax_mah[1], "the previous eco-design ABI has no Qmax");
+
+	state.size = offsetof(struct hakios_battery_state, first_use_yyyymmdd);
 	struct hakios_battery_state *legacy = malloc(state.size);
 	if (!legacy) abort();
 	memcpy(legacy, &state, state.size);
 	hakios_battery_report(legacy);
 	free(legacy);
-	CHECK(reported == 4 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
-	    told()->cell_voltage_uv[1] == 0 && s("battery_from_dsp") == 1, "the old ABI remains valid");
+	CHECK(reported == 5 && told()->gauge_soh_percent == 94 && told()->first_use_yyyymmdd == 0 &&
+	    told()->gauge_ui_soh_percent == -1, "the previous raw SOH ABI has no eco-design metadata");
+
+	state.size = offsetof(struct hakios_battery_state, gauge_soh_percent);
+	legacy = malloc(state.size);
+	if (!legacy) abort();
+	memcpy(legacy, &state, state.size);
+	hakios_battery_report(legacy);
+	free(legacy);
+	CHECK(reported == 6 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 3861000 &&
+	    told()->gauge_soh_percent == -1 && s("battery_from_dsp") == 0, "the previous per-cell ABI has no SOH");
+
+	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
+	legacy = malloc(state.size);
+	if (!legacy) abort();
+	memcpy(legacy, &state, state.size);
+	hakios_battery_report(legacy);
+	free(legacy);
+	CHECK(reported == 7 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
+	    told()->cell_voltage_uv[1] == 0 && told()->gauge_soh_percent == -1 && s("battery_from_dsp") == 1,
+	    "the old ABI remains valid");
 	state.size--;
 	hakios_battery_report(&state);
-	CHECK(reported == 4, "invalid caller size is rejected");
+	CHECK(reported == 7, "invalid caller size is rejected");
+}
+
+static void
+charge_status_publication(void)
+{
+	const struct {
+		int present, external, status, published;
+	} cases[] = {
+		{ 1, 1, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_CHARGING },
+		{ 1, 1, HAKIOS_BATTERY_NOT_CHARGING, HAKIOS_BATTERY_NOT_CHARGING },
+		{ 1, 1, HAKIOS_BATTERY_FULL, HAKIOS_BATTERY_FULL },
+		{ 1, 1, HAKIOS_BATTERY_DISCHARGING, HAKIOS_BATTERY_DISCHARGING },
+		{ 1, 0, HAKIOS_BATTERY_DISCHARGING, HAKIOS_BATTERY_DISCHARGING },
+		{ 1, 0, HAKIOS_BATTERY_FULL, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 0, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, -1, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 1, HAKIOS_BATTERY_UNKNOWN, HAKIOS_BATTERY_UNKNOWN },
+		{ 0, 1, HAKIOS_BATTERY_CHARGING, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 1, -1, HAKIOS_BATTERY_UNKNOWN },
+		{ 1, 1, HAKIOS_BATTERY_FULL + 1, HAKIOS_BATTERY_UNKNOWN },
+	};
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = 10000, .charge_uah = 3000000,
+		.full_uah = 3191000, .cell_voltage_uv = { 4300000, 4303000 },
+	};
+	phone("phone-cmd");
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		state.present = cases[i].present;
+		state.external = cases[i].external;
+		state.status = cases[i].status;
+		hakios_battery_report(&state);
+		CHECK(told()->status == cases[i].published && told()->external == state.external,
+		    "charge state case %u reaches Darwin with independent supply", i);
+		CHECK(s("battery_charging") == (cases[i].published == HAKIOS_BATTERY_CHARGING) &&
+		    s("battery_charger_present") == (cases[i].external > 0),
+		    "charge state case %u keeps sysctls and Darwin consistent", i);
+		if (cases[i].published != HAKIOS_BATTERY_CHARGING) {
+			CHECK(told()->minutes_to_full == BAT_TIME_UNKNOWN, "case %u clears charge time", i);
+		}
+	}
 }
 
 /* the arithmetic: the table, the resistance, the firmware's figure believed only when the voltage agrees */
@@ -1178,6 +1254,7 @@ main(int argc, char **argv)
 		{ "another_version", another_version }, { "no_address", no_address }, { "off_by_default", off_by_default },
 		{ "board_without_it", board_without_it }, { "from_the_dsp", from_the_dsp }, { "asked_for_none", asked_for_none },
 		{ "from_the_dual_cell_gauge", from_the_dual_cell_gauge },
+		{ "charge_status_publication", charge_status_publication },
 		{ "the_arithmetic", the_arithmetic }, { "a_stale_figure_is_not_shown", a_stale_figure_is_not_shown },
 		{ "on_a_port_that_gives_too_little", on_a_port_that_gives_too_little },
 		{ "shown_a_little_at_a_time", shown_a_little_at_a_time }, { "the_dsp_knows_better", the_dsp_knows_better }, { "at_the_edges", at_the_edges },
