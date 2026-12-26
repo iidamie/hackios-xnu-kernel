@@ -109,7 +109,8 @@ delay_mac(void *ctx, unsigned usec)
 {
 	(void)ctx;
 	assert(usec == 1000 && geni.commands == 1 && geni.stops == 1);
-	assert(geni.dev.reg[XgMac] == 0x71 && geni.dev.reg[XgMac + 1] == 0);
+	assert((geni.dev.reg[XgMac] == XgDaStatus1 || geni.dev.reg[XgMac] == XgOplusData) &&
+	    geni.dev.reg[XgMac + 1] == 0);
 	command_delays++;
 }
 
@@ -148,7 +149,7 @@ main(void)
 	word(XgCycleCount, 374);
 	word(XgStateOfHealth, 94);
 	struct xg_pack sample;
-	const struct xg_gauge_io io = { &device, xg_geni_read, xg_geni_write_mac, delay_mac };
+	const struct xg_gauge_io io = { &device, xg_geni_read, xg_geni_select_mac, delay_mac };
 	assert(xg_gauge_read_pack(&io, &sample) == XgOk);
 	assert(sample.cell_mv[0] == 3861 && sample.cell_mv[1] == 3856 && sample.pack_mv == 7717);
 	assert(sample.soc == 49 && sample.temperature_centi == 2940 && sample.current_ua == -139000);
@@ -157,6 +158,32 @@ main(void)
 	assert(command_delays == 1 && geni.commands == 19 && geni.stops == 10);
 	assert(xg_geni_end(&device));
 	restored();
+
+	device = setup();
+	assert(xg_geni_begin(&device) == NULL);
+	const uint16_t leap_day = (2024 - 1980) << 9 | 2 << 5 | 29;
+	word(XgMac + 22, leap_day);
+	geni.dev.reg[XgMac + 24] = (uint8_t)(0xff - (leap_day & 0xff) - (leap_day >> 8));
+	word(XgMac + 25, 93 | (0xff - 93) << 8);
+	assert(xg_geni_select_mac(&device, 0x0030) == XgRegister && geni.commands == 0);
+	struct xg_eco_details details = xg_gauge_read_eco_details(&io);
+	assert(details.first_use_yyyymmdd == 20240229 && details.ui_soh_percent == 93);
+	assert(command_delays == 1 && geni.commands == 3 && geni.stops == 2);
+	assert(xg_geni_end(&device));
+	restored();
+
+	uint8_t invalid_eco[27] = { 0 };
+	/* 2100-02-29 has a valid checksum but is not a leap day. */
+	const uint16_t invalid_day = (2100 - 1980) << 9 | 2 << 5 | 29;
+	invalid_eco[22] = (uint8_t)invalid_day;
+	invalid_eco[23] = invalid_day >> 8;
+	invalid_eco[24] = (uint8_t)(0xff - invalid_eco[22] - invalid_eco[23]);
+	invalid_eco[25] = 94;
+	invalid_eco[26] = 0xff - invalid_eco[25];
+	details = xg_decode_eco_details(invalid_eco);
+	assert(!details.first_use_yyyymmdd && details.ui_soh_percent == 94);
+	invalid_eco[26]--;
+	assert(xg_decode_eco_details(invalid_eco).ui_soh_percent == -1);
 
 	device = setup();
 	icc_acquire_result = ACE6_RPMH_BCM_UNCONFIRMED;

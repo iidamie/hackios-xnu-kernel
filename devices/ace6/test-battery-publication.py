@@ -134,6 +134,8 @@ int main()
     state.design_uah = 3900000;
     state.cycles = 374;
     state.gauge_soh_percent = 94;
+    state.first_use_yyyymmdd = 20240229;
+    state.gauge_ui_soh_percent = 93;
     unsigned count = 0;
     for (const auto &expected : states) {
         state.external = expected.external;
@@ -160,6 +162,8 @@ int main()
         assert(detail.numbers.at("NominalChargeCapacity") == 3191 && ps.at("AppleRawMaxCapacity") == 3191);
         assert(detail.numbers.at("DesignCapacity") == 3900 && ps.at("DesignCapacity") == 3900);
         assert(detail.numbers.at("Ace6StateOfHealth") == 94);
+        assert(detail.numbers.at("Ace6FirstUseDate") == 20240229);
+        assert(detail.numbers.at("Ace6OplusUISOH") == 93);
         assert(detail.dictionaries.empty() && !dicts.count("ChargerData"));
         assert(service.updates == ++count);
     }
@@ -173,8 +177,12 @@ int main()
     assert(dicts.at("BatteryData").numbers.at("CycleCount") == 0);
     assert(dicts.at("BatteryData").numbers.at("Ace6StateOfHealth") == 0);
     state.gauge_soh_percent = -1;
+    state.first_use_yyyymmdd = 0;
+    state.gauge_ui_soh_percent = -1;
     service.report(&state);
     assert(!dicts.at("BatteryData").numbers.count("Ace6StateOfHealth"));
+    assert(!dicts.at("BatteryData").numbers.count("Ace6FirstUseDate"));
+    assert(!dicts.at("BatteryData").numbers.count("Ace6OplusUISOH"));
     assert(dicts.at("BatteryData").numbers.at("NominalChargeCapacity") == 3191);
     state.cell_voltage_uv[0] = state.cell_voltage_uv[1] = 0;
     state.full_uah = state.design_uah = 0;

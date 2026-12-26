@@ -316,6 +316,7 @@ battery_tell_ios(const struct loader_battery *sample)
 	memset(&state, 0, sizeof(state));
 	state.size = sizeof(state);
 	state.gauge_soh_percent = -1;
+	state.gauge_ui_soh_percent = -1;
 	state.percent_hundredths = battery_shown_tenths * 10;
 	state.voltage_uv = mv > 0 ? mv * 1000 : 0;
 	state.current_ua = -ma * 1000;
@@ -418,9 +419,10 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED
 void
 hakios_battery_report(const struct hakios_battery_state *b)
 {
-	struct hakios_battery_state told = { .gauge_soh_percent = -1 };
-	/* Direct Metal can link existing callers that predate either gauge extension. */
-	if (b->size != sizeof(told) && b->size != offsetof(struct hakios_battery_state, gauge_soh_percent) &&
+	struct hakios_battery_state told = { .gauge_soh_percent = -1, .gauge_ui_soh_percent = -1 };
+	/* Direct Metal can link existing callers that predate the gauge extensions. */
+	if (b->size != sizeof(told) && b->size != offsetof(struct hakios_battery_state, first_use_yyyymmdd) &&
+	    b->size != offsetof(struct hakios_battery_state, gauge_soh_percent) &&
 	    b->size != offsetof(struct hakios_battery_state, cell_voltage_uv)) {
 		return;
 	}

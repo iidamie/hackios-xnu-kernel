@@ -48,6 +48,8 @@ struct hakios_battery_state {
 	int32_t minutes_to_empty, minutes_to_full;      /* -1 not known or not what is happening, -2 not to be said */
 	int32_t cell_voltage_uv[2];
 	int32_t gauge_soh_percent;
+	uint32_t first_use_yyyymmdd;
+	int32_t gauge_ui_soh_percent;
 };
 
 extern "C" void HakiosBatteryReport(const void * state, unsigned size);
@@ -200,7 +202,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	}
 	if (cell_measurements) {
 		/* Match K90's BatteryData container without inventing lifetime telemetry. */
-		OSDictionary * data = OSDictionary::withCapacity(4);
+		OSDictionary * data = OSDictionary::withCapacity(6);
 		if (data != NULL) {
 			if (gauge_capacities) {
 				dictionary_number(data, "CycleCount", b->cycles);
@@ -209,6 +211,12 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 			if (b->design_uah > 0) dictionary_number(data, "DesignCapacity", b->design_uah / 1000);
 			if (b->gauge_soh_percent >= 0 && b->gauge_soh_percent <= 100) {
 				dictionary_number(data, "Ace6StateOfHealth", b->gauge_soh_percent);
+			}
+			if (b->first_use_yyyymmdd != 0) {
+				dictionary_number(data, "Ace6FirstUseDate", b->first_use_yyyymmdd);
+			}
+			if (b->gauge_ui_soh_percent >= 0 && b->gauge_ui_soh_percent <= 100) {
+				dictionary_number(data, "Ace6OplusUISOH", b->gauge_ui_soh_percent);
 			}
 			object("BatteryData", data);
 			data->release();

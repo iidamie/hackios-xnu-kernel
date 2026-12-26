@@ -27,7 +27,7 @@ static const unsigned charge_probe_round[] = {
 };
 static const unsigned charge_policy_round[] = {
 	ACE6_USB_IN_STATUS, ACE6_USB_VOLTAGE, ACE6_USB_CURRENT, ACE6_USB_TYPE,
-	ACE6_BATT_STATUS, ACE6_BATT_CHG_EN, ACE6_USB_IN_STATUS,
+	ACE6_BATT_STATUS, ACE6_BATT_CHG_EN, ACE6_BATT_STATUS, ACE6_USB_IN_STATUS,
 };
 static LCK_GRP_DECLARE(usb_lock_group, "ace6-battery-usb");
 static LCK_MTX_DECLARE(usb_lock, &usb_lock_group);
@@ -39,7 +39,7 @@ static uint32_t usb_generation;
 static struct {
 	int32_t value[ACE6_BATT_QUERY_COUNT];
 	bool charge_probe_timed_out[ACE6_BATT_QUERY_COUNT];
-	int32_t first_online, last_external, last_status;
+	int32_t first_online, first_charge_status, last_external, last_status;
 	unsigned step;
 	uint64_t due_ms, deadline_ms, initial_ms;
 	bool waiting, confirmed, initial_warned, usb_only, usb_dirty, charge_probe, charge_policy;
@@ -120,7 +120,8 @@ battery_charge_status(void)
 {
 	int32_t status = battery.value[ACE6_BATT_STATUS];
 	int32_t enabled = battery.value[ACE6_BATT_CHG_EN];
-	if (status < ACE6_BATT_STATUS_CHARGING || status > ACE6_BATT_STATUS_FULL ||
+	if (status != battery.first_charge_status ||
+	    status < ACE6_BATT_STATUS_CHARGING || status > ACE6_BATT_STATUS_FULL ||
 	    enabled < 0 || (status == ACE6_BATT_STATUS_CHARGING && !enabled)) {
 		return ACE6_BATT_STATUS_UNKNOWN;
 	}
@@ -213,6 +214,7 @@ battery_restart(uint64_t deadline_ms)
 	battery.value[ACE6_USB_CURRENT] = 0;
 	battery.value[ACE6_USB_TYPE] = 0;
 	if (battery.charge_probe || battery.charge_policy) {
+		battery.first_charge_status = -1;
 		battery.value[ACE6_BATT_STATUS] = -1;
 		battery.value[ACE6_BATT_CHG_EN] = -1;
 		battery.value[ACE6_BATT_CAPACITY] = -1;
@@ -288,6 +290,11 @@ battery_poll(void)
 			return 25;
 		}
 		if (error && battery_policy_query(query)) battery_invalidate_charge_status();
+		if (battery.charge_policy && query == ACE6_BATT_STATUS) {
+			/* The output-enable flag must belong to a stable status on both sides of its GET. */
+			if (round[battery.step + 1] == ACE6_BATT_CHG_EN) battery.first_charge_status = error ? -1 : value;
+			else if (value != battery.first_charge_status) battery_invalidate_charge_status();
+		}
 		if (!error) battery.value[query] = value;
 		else if (!battery_usb_detail(query)) battery.value[query] = -1;
 		if (query == ACE6_USB_IN_STATUS) {
