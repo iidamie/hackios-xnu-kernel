@@ -61,7 +61,7 @@ bool ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state)
     *state = (struct ace6_usbdischg_state){
         .found = true, .writable = true, .identity_valid = true, .output_high = discharge_active,
         .gpio = {
-            .type = 0x10, .subtype = 0x11, .pull = 5, .out_ctl = 3, .mode = 1, .enable = 0x80,
+            .type = 0x10, .subtype = 0x13, .pull = 5, .out_ctl = 1, .mode = 2, .enable = 0x80,
             .source = discharge_active ? 0x80 : 0, .rt_sts = discharge_active,
         },
     };

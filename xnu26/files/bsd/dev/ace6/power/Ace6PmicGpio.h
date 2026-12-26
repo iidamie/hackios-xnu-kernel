@@ -21,17 +21,17 @@ enum ace6_pmic_gpio_register {
 };
 
 enum {
-	ACE6_PM8550VS_J_GPIO6_PPID = 0x988,
+	/* SID 9, pinctrl base 0x8800 plus five 0x100-byte GPIO blocks. */
+	ACE6_PM8550VS_J_GPIO6_PPID = 0x98d,
 	ACE6_PMIC_GPIO_TYPE_GPIO = 0x10,
 	ACE6_PMIC_GPIO_SUBTYPE_LV = 0x10,
 	ACE6_PMIC_GPIO_SUBTYPE_MV_VIN3 = 0x13,
 	ACE6_PMIC_GPIO_VIN0 = 0,
 	ACE6_PMIC_GPIO_NO_PULL = 5,
-	ACE6_PMIC_GPIO_OUTPUT = 1,
+	ACE6_PMIC_GPIO_INPUT_OUTPUT = 2,
 	ACE6_PMIC_GPIO_ENABLED = 0x80,
-	ACE6_PMIC_GPIO_DRIVE_2MA = 1,
-	ACE6_PMIC_GPIO_DRIVE_4MA = 2,
-	ACE6_PMIC_GPIO_DRIVE_6MA = 3,
+	/* DT PMIC_GPIO_STRENGTH_LOW (3) maps to hardware drive code 1. */
+	ACE6_PMIC_GPIO_DRIVE_LOW = 1,
 };
 
 struct ace6_pmic_gpio_state {
@@ -57,8 +57,8 @@ ace6_pmic_gpio_output_valid(const struct ace6_pmic_gpio_state *state, bool high)
 	return ace6_pmic_gpio_identity_valid(state) &&
 	    state->vin == ACE6_PMIC_GPIO_VIN0 &&
 	    state->pull == ACE6_PMIC_GPIO_NO_PULL &&
-	    state->out_ctl == ACE6_PMIC_GPIO_DRIVE_6MA &&
-	    state->mode == ACE6_PMIC_GPIO_OUTPUT &&
+	    state->out_ctl == ACE6_PMIC_GPIO_DRIVE_LOW &&
+	    state->mode == ACE6_PMIC_GPIO_INPUT_OUTPUT &&
 	    state->source == (high ? ACE6_PMIC_GPIO_ENABLED : 0) &&
 	    state->enable == ACE6_PMIC_GPIO_ENABLED &&
 	    (state->rt_sts & 1) == (high ? 1 : 0);
@@ -70,12 +70,12 @@ static inline unsigned
 ace6_pmic_gpio_output_plan(bool high, struct ace6_pmic_gpio_write plan[6])
 {
 	if (!plan) return 0;
-	plan[0] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_DIG_VIN_CTL, 0x00 };
-	plan[1] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_DIG_PULL_CTL, 0x05 };
-	plan[2] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_DIG_OUT_CTL, 0x03 };
-	plan[3] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_MODE_CTL, 0x01 };
-	plan[4] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_OUT_SOURCE_CTL, high ? 0x80 : 0x00 };
-	plan[5] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_EN_CTL, 0x80 };
+	plan[0] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_DIG_VIN_CTL, ACE6_PMIC_GPIO_VIN0 };
+	plan[1] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_DIG_PULL_CTL, ACE6_PMIC_GPIO_NO_PULL };
+	plan[2] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_DIG_OUT_CTL, ACE6_PMIC_GPIO_DRIVE_LOW };
+	plan[3] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_MODE_CTL, ACE6_PMIC_GPIO_INPUT_OUTPUT };
+	plan[4] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_OUT_SOURCE_CTL, high ? ACE6_PMIC_GPIO_ENABLED : 0 };
+	plan[5] = (struct ace6_pmic_gpio_write){ ACE6_PMIC_GPIO_EN_CTL, ACE6_PMIC_GPIO_ENABLED };
 	return 6;
 }
 
