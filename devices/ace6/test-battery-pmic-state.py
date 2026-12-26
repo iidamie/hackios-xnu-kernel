@@ -20,6 +20,7 @@ preamble = r'''
 #include "sys/ace6_battery.h"
 #include "dev/ace6/adsp/ace6_adsp_pmic.h"
 #include "dev/ace6/power/Ace6SdpPolicy.h"
+#include "dev/ace6/power/ace6_usbtemp.h"
 #define LCK_GRP_DECLARE(name, label) int name
 #define LCK_MTX_DECLARE(name, group) int name
 #define NSEC_PER_MSEC 1000000
@@ -30,12 +31,25 @@ struct hakios_battery_state {
 };
 static uint64_t now = 100;
 static unsigned wakeups, sent, query, probes;
+static unsigned usbtemp_requests, usbtemp_invalidations;
 static unsigned mode = ACE6_BATTERY_SN28_GENI;
 static int last_probe[4];
 static int reply_error = EAGAIN;
 static int32_t reply_value;
 static bool pending, notice, disconnected, notice_on_reply, peer_closed;
 static bool fresh_gauge;
+static bool fresh_usbtemp;
+bool ace6_usbtemp_start(void) { return true; }
+void ace6_usbtemp_stop(void) { ace6_usbtemp_invalidate(); }
+void ace6_usbtemp_request(void) { usbtemp_requests++; }
+void ace6_usbtemp_invalidate(void) { fresh_usbtemp = false; usbtemp_invalidations++; }
+bool ace6_usbtemp_snapshot(struct ace6_usbtemp_pair *pair)
+{
+    if (fresh_usbtemp) {
+        *pair = (struct ace6_usbtemp_pair){ .left.celsius = 27, .right.celsius = 28 };
+    }
+    return fresh_usbtemp;
+}
 static struct ace6_charge_gauge mock_gauge;
 bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *out, uint64_t now_ms)
 {
@@ -132,6 +146,7 @@ static void test_usb(void)
     battery_stop();
     assert(ace6_battery_usb_snapshot().online == -1 && wakeups == 5);
     assert(probes == 0);
+    assert(usbtemp_requests == 0 && usbtemp_invalidations == 0);
     puts("Immediate confirmed state, coherent telemetry, in-flight edge and stop passed");
 }
 static void advance_period(void)
@@ -434,11 +449,14 @@ test_sdp_poll(void)
     respond(ACE6_USB_PORT_LIMIT, 500000);
     respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
     respond(ACE6_BATT_PRESENT, 1);
+    fresh_usbtemp = true;
     policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     assert(battery.sdp_reported && battery.last_sdp.icl_ua == 500000 && battery.last_sdp.fcc_ua == 600000);
     assert(battery.last_sdp.base_fv_mv == 4530 && battery.last_sdp.fv_mv == 0);
     assert(battery.last_sdp.blocked == (ACE6_SDP_CONNECTOR | ACE6_SDP_SINK | ACE6_SDP_PACK | ACE6_SDP_VOTES));
     assert(battery.last_sdp_role == ACE6_USB_NOT_REVERSE && battery.sdp_gear.high);
+    assert(battery.sdp_ntc_reported && usbtemp_requests == 1);
+    assert(battery.last_sdp_ntc_c[0] == 27 && battery.last_sdp_ntc_c[1] == 28);
     advance_period();
     input_round(1);
     respond(ACE6_USB_PORT_LIMIT, 500000);
@@ -455,6 +473,7 @@ test_sdp_poll(void)
     respond(ACE6_USB_TYPE, 2);
     policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     assert(!battery.sdp_reported && !battery.sdp_gear.valid);
+    assert(!fresh_usbtemp && usbtemp_invalidations > 0 && usbtemp_requests == 2);
     advance_period();
     input_round(1);
     assert(pending && query == ACE6_USB_PORT_LIMIT);

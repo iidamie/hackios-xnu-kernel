@@ -188,9 +188,18 @@ threshold and region-specific hysteresis. The preview uses SN28
 temperature for region selection. Loss of the gauge sample or an
 incoherent attachment invalidates the comparison.
 
-This profile issues GETs only. The independent left and right PLQ110
-connector thermistors and their protection actions, a confirmed Type-C
+The charger interface in this profile issues GETs only. Connector
+qualification samples the independent left and right thermistors
+through PMK8550 SDAM0 on a separate thread call. It reports the
+calibrated voltages and the PLQ110 `855` curve temperatures when both
+conversions complete. Disconnect, loss of coherent attachment or failed
+sampling invalidates the pair. A late result is drained before the
+immediate slot can be used again.
+
+Charger programming still requires the connector monitor and its
+cool-down, suspend, discharge and recovery actions, a confirmed Type-C
 sink role, pack validation, and native charge inhibit, termination and
-FV reduction votes must be available before applying a charge plan.
-A non-reverse power-role reply alone is insufficient to establish sink
-operation. Mode 3 remains the routine telemetry profile.
+FV reduction votes. The ADC currently uses the stock EOC status
+fallback for opt-in sampling. The permanent monitor needs SDAM interrupt
+integration and verification of the installed GPIO state. Mode 3
+remains the routine telemetry profile.

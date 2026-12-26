@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ACE6_USB_TEMP_ADC_H
+#define ACE6_USB_TEMP_ADC_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* PMK8550 ADC5 SDAM0 immediate slot, as used by the PLQ110 Android
+ * qcom-spmi-adc5-gen3 driver. Both inputs select Gen4 on SID 7. */
+enum {
+	ACE6_ADC_HS = 0x45, ACE6_ADC_STATUS = 0x46,
+	ACE6_ADC_EOC = 0x4a, ACE6_ADC_EOC_CLR = 0x4b,
+	ACE6_ADC_ERR_CLR = 0x4e, ACE6_ADC_SID = 0x4f,
+	ACE6_ADC_SLOT = 0x50, ACE6_ADC_DATA = 0x5c,
+	ACE6_ADC_ERRORS = 0x6e, ACE6_ADC_REQUEST = 0xe5,
+	ACE6_ADC_READY = 1, ACE6_ADC_DONE = 1, ACE6_ADC_FAULT = 0x80,
+	ACE6_ADC_START = 1, ACE6_ADC_SAMPLE = 0x80,
+	ACE6_ADC_LEFT = 0x4a, ACE6_ADC_RIGHT = 0x5e,
+};
+
+enum ace6_adc_result {
+	ACE6_ADC_OK, ACE6_ADC_IO, ACE6_ADC_TIMEOUT, ACE6_ADC_CONVERSION_FAULT, ACE6_ADC_INVALID,
+};
+
+struct ace6_adc_io {
+	void *ctx;
+	bool (*read)(void *, uint8_t, uint8_t *, unsigned);
+	bool (*write)(void *, uint8_t, const uint8_t *, unsigned);
+	uint64_t (*now_us)(void);
+	void (*wait_us)(unsigned);
+	bool pending;
+};
+
+static inline bool
+ace6_adc_write_byte(const struct ace6_adc_io *io, uint8_t reg, uint8_t value)
+{
+	return io->write(io->ctx, reg, &value, 1);
+}
+
+static inline enum ace6_adc_result
+ace6_adc_wait_idle(const struct ace6_adc_io *io)
+{
+	const uint64_t start = io->now_us();
+	do {
+		uint8_t hs, request;
+		if (!io->read(io->ctx, ACE6_ADC_HS, &hs, 1)) return ACE6_ADC_IO;
+		if (hs == ACE6_ADC_READY) {
+			if (!io->read(io->ctx, ACE6_ADC_REQUEST, &request, 1)) return ACE6_ADC_IO;
+			if (!request) return ACE6_ADC_OK;
+		}
+		io->wait_us(100);
+	} while (io->now_us() - start < 15000);
+	return ACE6_ADC_TIMEOUT;
+}
+
+/* The status-only request acknowledges just immediate slot 0. Leave the
+ * thermal-monitor slots alone and confirm the acknowledgment before use. */
+static inline enum ace6_adc_result
+ace6_adc_clear_slot(const struct ace6_adc_io *io, uint8_t eoc, uint8_t errors)
+{
+	if (!((eoc | errors) & 1)) return ACE6_ADC_OK;
+	if ((eoc & 1) && !ace6_adc_write_byte(io, ACE6_ADC_EOC_CLR, 1)) return ACE6_ADC_IO;
+	if ((errors & 1) && !ace6_adc_write_byte(io, ACE6_ADC_ERR_CLR, 1)) return ACE6_ADC_IO;
+	if (!ace6_adc_write_byte(io, ACE6_ADC_SLOT, 0) ||
+	    !ace6_adc_write_byte(io, ACE6_ADC_REQUEST, ACE6_ADC_START)) return ACE6_ADC_IO;
+	enum ace6_adc_result result = ace6_adc_wait_idle(io);
+	if (result != ACE6_ADC_OK) return result;
+	if (!io->read(io->ctx, ACE6_ADC_EOC, &eoc, 1) ||
+	    !io->read(io->ctx, ACE6_ADC_ERRORS, &errors, 1)) return ACE6_ADC_IO;
+	return ((eoc | errors) & 1) ? ACE6_ADC_CONVERSION_FAULT : ACE6_ADC_OK;
+}
+
+static inline enum ace6_adc_result
+ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
+{
+	if (channel != ACE6_ADC_LEFT && channel != ACE6_ADC_RIGHT) return ACE6_ADC_INVALID;
+	enum ace6_adc_result result = ace6_adc_wait_idle(io);
+	if (result != ACE6_ADC_OK) return result;
+	uint8_t eoc, errors;
+	if (!io->read(io->ctx, ACE6_ADC_EOC, &eoc, 1) ||
+	    !io->read(io->ctx, ACE6_ADC_ERRORS, &errors, 1)) return ACE6_ADC_IO;
+	/* After an ambiguous request or timeout, a ready mailbox is not a
+	 * completion. Drain the old slot before assigning it to either input. */
+	if (io->pending && !((eoc | errors) & 1)) return ACE6_ADC_TIMEOUT;
+	result = ace6_adc_clear_slot(io, eoc, errors);
+	if (result != ACE6_ADC_OK) return result;
+	io->pending = false;
+
+	uint8_t config[7];
+	if (!io->read(io->ctx, ACE6_ADC_SID, config, sizeof(config))) return ACE6_ADC_IO;
+	config[0] = 7;
+	config[1] = ACE6_ADC_SAMPLE;
+	config[2] = 1; /* Immediate timer. */
+	config[3] = (config[3] & ~0x3c) | 0x24; /* Absolute calibration and Gen4 decimation 340. */
+	config[4] = (config[4] & ~0x07) | 0x80; /* Fast average with one sample. */
+	config[5] = channel;
+	config[6] = (config[6] & ~0x0f) | 0x02; /* 200 µs hardware settling. */
+	if (!io->write(io->ctx, ACE6_ADC_SID, config, sizeof(config))) return ACE6_ADC_IO;
+	io->pending = true;
+	if (!ace6_adc_write_byte(io, ACE6_ADC_REQUEST, ACE6_ADC_START)) return ACE6_ADC_IO;
+
+	const uint64_t start = io->now_us();
+	do {
+		uint8_t status;
+		if (!io->read(io->ctx, ACE6_ADC_STATUS, &status, 1) ||
+		    !io->read(io->ctx, ACE6_ADC_EOC, &eoc, 1) ||
+		    !io->read(io->ctx, ACE6_ADC_ERRORS, &errors, 1)) return ACE6_ADC_IO;
+		if ((errors & 1) || ((status & ACE6_ADC_FAULT) && !errors)) {
+			if (errors & 1) {
+				result = ace6_adc_clear_slot(io, eoc, errors);
+				if (result != ACE6_ADC_OK) return result;
+				io->pending = false;
+			}
+			return ACE6_ADC_CONVERSION_FAULT;
+		}
+		if ((status & ACE6_ADC_DONE) && (eoc & 1)) {
+			uint8_t data[2];
+			bool read = io->read(io->ctx, ACE6_ADC_DATA, data, sizeof(data));
+			result = ace6_adc_clear_slot(io, eoc, errors);
+			if (result != ACE6_ADC_OK) return result;
+			io->pending = false;
+			if (!read) return ACE6_ADC_IO;
+			*code = (uint16_t)data[0] | (uint16_t)data[1] << 8;
+			return ACE6_ADC_OK;
+		}
+		io->wait_us(1000);
+	} while (io->now_us() - start < 500000);
+	return ACE6_ADC_TIMEOUT;
+}
+
+#endif

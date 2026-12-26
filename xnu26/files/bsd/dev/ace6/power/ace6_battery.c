@@ -11,6 +11,7 @@
 #include <sys/board/input.h>
 #include "../adsp/ace6_adsp_pmic.h"
 #include "Ace6SdpPolicy.h"
+#include "ace6_usbtemp.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
@@ -53,6 +54,8 @@ static struct {
 	uint64_t usb_detail_retry_ms[ACE6_BATT_QUERY_COUNT];
 	int32_t first_online, last_external, last_status;
 	int32_t last_sdp_role;
+	int16_t last_sdp_ntc_c[2];
+	bool sdp_ntc_reported;
 	struct ace6_sdp_limits last_sdp;
 	struct ace6_sdp_gear sdp_gear;
 	unsigned step;
@@ -95,7 +98,10 @@ battery_start(void)
 	battery.sdp_reported = false;
 	battery.sdp_gear.valid = false;
 	battery.charge_policy = mode == ACE6_BATTERY_SN28_CHARGE_POLICY || battery.sdp_qualify;
-	return ace6_adsp_pmic_start(battery.usb_only);
+	if (!ace6_adsp_pmic_start(battery.usb_only)) return false;
+	if (battery.sdp_qualify && !ace6_usbtemp_start())
+		hakios_tl("ace6-battery: SDP connector ADC unavailable\n");
+	return true;
 }
 
 uint32_t
@@ -125,6 +131,7 @@ battery_invalidate_charge_status(void)
 	if (!battery.charge_policy) return;
 	battery.sdp_reported = false;
 	battery.sdp_gear.valid = false;
+	if (battery.sdp_qualify) ace6_usbtemp_invalidate();
 	lck_mtx_lock(&usb_lock);
 	bool changed = usb_sample.status != ACE6_BATT_STATUS_UNKNOWN;
 	if (changed) {
@@ -229,6 +236,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	if (present != 1 || battery.value[ACE6_USB_TYPE] != ACE6_USB_TYPE_SDP) {
 		battery.sdp_reported = false;
 		battery.sdp_gear.valid = false;
+		ace6_usbtemp_invalidate();
 		return;
 	}
 	struct ace6_charge_gauge gauge = { 0 };
@@ -255,15 +263,27 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.fv_decrease_mv = -1,
 	};
 	struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
-	if (battery.sdp_reported && input.power_role == battery.last_sdp_role &&
+	struct ace6_usbtemp_pair connector = { 0 };
+	bool ntc_ready = ace6_usbtemp_snapshot(&connector);
+	if (battery.sdp_reported && ntc_ready == battery.sdp_ntc_reported &&
+	    connector.left.celsius == battery.last_sdp_ntc_c[0] &&
+	    connector.right.celsius == battery.last_sdp_ntc_c[1] &&
+	    input.power_role == battery.last_sdp_role &&
 	    limits.icl_ua == battery.last_sdp.icl_ua &&
 	    limits.fcc_ua == battery.last_sdp.fcc_ua && limits.base_fv_mv == battery.last_sdp.base_fv_mv &&
 	    limits.blocked == battery.last_sdp.blocked) return;
 	battery.sdp_reported = true;
+	battery.sdp_ntc_reported = ntc_ready;
+	battery.last_sdp_ntc_c[0] = connector.left.celsius;
+	battery.last_sdp_ntc_c[1] = connector.right.celsius;
 	battery.last_sdp_role = input.power_role;
 	battery.last_sdp = limits;
-	hakios_tl("ace6-battery: SDP qualification icl_uA=%u fcc_uA=%u base_fv_mV=%u role=%d blocked=%#x\n",
-	    limits.icl_ua, limits.fcc_ua, limits.base_fv_mv, input.power_role, limits.blocked);
+	hakios_tl("ace6-battery: SDP qualification icl_uA=%u fcc_uA=%u base_fv_mV=%u role=%d ntc=%d blocked=%#x\n",
+	    limits.icl_ua, limits.fcc_ua, limits.base_fv_mv, input.power_role, ntc_ready, limits.blocked);
+	if (ntc_ready) {
+		hakios_tl("ace6-battery: SDP connector L=%u uV/%d C R=%u uV/%d C\n",
+		    connector.left.uv, connector.left.celsius, connector.right.uv, connector.right.celsius);
+	}
 }
 
 static bool
@@ -371,6 +391,10 @@ battery_poll(void)
 		if (error && query == ACE6_BATT_CHARGER_STATE) battery_invalidate_charge_status();
 		if (!error) battery.value[query] = value;
 		else if (battery.usb_only || !battery_usb_detail(query)) battery.value[query] = -1;
+		if (battery.sdp_qualify && query == ACE6_USB_TYPE && battery.first_online == 1) {
+			if (!error && value == ACE6_USB_TYPE_SDP) ace6_usbtemp_request();
+			else ace6_usbtemp_invalidate();
+		}
 		if (query == ACE6_USB_IN_STATUS) {
 			/* The input result is independent of charger classification and VBUS telemetry. */
 			bool coherent = battery.step + 1 == count && battery.first_online == value;
@@ -421,6 +445,7 @@ static void
 battery_stop(void)
 {
 	ace6_adsp_pmic_stop();
+	if (battery.sdp_qualify) ace6_usbtemp_stop();
 	if (battery.usb_only) {
 		lck_mtx_lock(&usb_lock);
 		bool changed = usb_sample.online >= 0;

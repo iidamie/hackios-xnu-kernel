@@ -1066,6 +1066,7 @@ def main():
         mode = 2 if args.battery_gpio else 3
         if args.battery_sdp_qualify:
             require(b'ace6-battery: SDP qualification' in raw, 'kernel lacks PLQ110 SDP qualification')
+            require(b'ace6-usbtemp: PMK8550 SDAM0' in raw, 'kernel lacks PLQ110 connector ADC')
             mode = 6
         cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
