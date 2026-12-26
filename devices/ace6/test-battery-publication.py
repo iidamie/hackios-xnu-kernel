@@ -37,7 +37,7 @@ struct OSDictionary : OSObject {
     std::map<std::string, long long> numbers;
     std::map<std::string, OSDictionary> dictionaries;
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
-    void setObject(const char *key, OSObject *object);
+    bool setObject(const char *key, OSObject *object);
     OSObject *getObject(const OSSymbol *key);
     void removeObject(const OSSymbol *key) {
         numbers.erase(key->name);
@@ -47,15 +47,16 @@ struct OSDictionary : OSObject {
 static OSObject true_value, false_value;
 static OSObject *kOSBooleanTrue = &true_value, *kOSBooleanFalse = &false_value;
 
-void OSDictionary::setObject(const char *key, OSObject *object)
+bool OSDictionary::setObject(const char *key, OSObject *object)
 {
     if (auto *dict = dynamic_cast<OSDictionary *>(object)) {
         dictionaries.insert_or_assign(key, *dict);
-        return;
+        return true;
     }
     auto *number = dynamic_cast<OSNumber *>(object);
     assert(number || object == kOSBooleanTrue || object == kOSBooleanFalse);
     numbers[key] = number ? number->value : object == kOSBooleanTrue;
+    return true;
 }
 
 OSObject *OSDictionary::getObject(const OSSymbol *key)
@@ -70,13 +71,30 @@ OSObject *OSDictionary::getObject(const OSSymbol *key)
 #define kIOPMPSAdapterDetailsFamilyKey "Family"
 #define kIOPMPSAdapterDetailsKey "AdapterDetails"
 
-class IOPMPowerSource {
+class IOService : public OSObject {
+public:
+    static IOService *getPlatform() { static IOService platform; return &platform; }
+    bool init() { return true; }
+    bool attach(IOService *) { return true; }
+    void detach(IOService *) {}
+    void setName(const char *) {}
+    bool start(IOService *) { return true; }
+};
+
+class IOPMPowerSource : public IOService {
 public:
     OSDictionary staged;
     OSDictionary *properties = &staged;
     OSDictionary published_properties;
     bool settingsChangedSinceUpdate = false;
     unsigned updates = 0;
+    unsigned registrations = 0;
+    OSDictionary at_registration;
+
+    void registerService() {
+        at_registration = published_properties;
+        registrations++;
+    }
 
     void setPSProperty(const OSSymbol *key, OSObject *value) {
         staged.setObject(key->name.c_str(), value);
@@ -102,12 +120,23 @@ public:
 };
 
 #define OSDeclareDefaultStructors(class_name)
+#define OSDefineMetaClassAndStructors(class_name, base_class)
+#define OSTypeAlloc(class_name) new class_name
+static void IOLog(const char *, ...) {}
 """
 
 SCENARIOS = r"""
 int main()
 {
-    HakiosBattery service;
+    HakiosBatteryStart();
+    assert(battery);
+    auto &service = *battery;
+    const auto &initial = service.at_registration;
+    assert(initial.numbers.empty());
+    assert(initial.dictionaries.at("BatteryData").dictionaries.count("LifetimeData"));
+    assert(initial.dictionaries.at("ChargerData").numbers.empty());
+    HakiosBatteryStart();
+    assert(battery == &service && service.registrations == 1);
     const struct {
         int external, status, capacity, charging, full, known;
     } states[] = {
@@ -136,14 +165,14 @@ int main()
     state.gauge_soh_percent = 94;
     state.first_use_yyyymmdd = 20240229;
     state.gauge_ui_soh_percent = 93;
-    unsigned count = 0;
+    unsigned count = service.updates;
     for (const auto &expected : states) {
         state.external = expected.external;
         state.status = expected.status;
         state.percent_hundredths = 100 * expected.capacity;
         state.minutes_to_empty = -1;
         state.minutes_to_full = expected.charging ? 1 : -1;
-        service.report(&state);
+        HakiosBatteryReport(&state, sizeof(state));
         const auto &ps = service.published_properties.numbers;
         assert(ps.at("ExternalConnected") == (expected.external > 0));
         assert(ps.at("ExternalChargeCapable") == ps.at("ExternalConnected"));
@@ -164,7 +193,8 @@ int main()
         assert(detail.numbers.at("Ace6StateOfHealth") == 94);
         assert(detail.numbers.at("Ace6FirstUseDate") == 20240229);
         assert(detail.numbers.at("Ace6OplusUISOH") == 93);
-        assert(detail.dictionaries.empty() && !dicts.count("ChargerData"));
+        assert(detail.dictionaries.at("LifetimeData").numbers.empty());
+        assert(dicts.at("ChargerData").numbers.empty());
         assert(service.updates == ++count);
     }
     state.external = 1;
@@ -193,8 +223,21 @@ int main()
     assert(ps.at("Ace6USBStateKnown") == 0);
     assert(ps.at("CurrentCapacity") == 100 && ps.at("FullyCharged") == 0);
     assert(ps.at("IsCharging") == 1);
-    assert(!dicts.count("BatteryData") && !ps.count("CycleCount") && !ps.count("NominalChargeCapacity"));
+    const auto &unavailable = dicts.at("BatteryData");
+    assert(unavailable.numbers.empty() && unavailable.dictionaries.count("LifetimeData"));
+    assert(dicts.at("ChargerData").numbers.empty());
+    assert(!ps.count("CycleCount") && !ps.count("NominalChargeCapacity"));
     assert(!ps.count("DesignCapacity") && !ps.count("AppleRawMaxCapacity") && !ps.count("AppleRawCurrentCapacity"));
+    delete battery;
+    battery = nullptr;
+
+    /* Boards without the SN28 startup path retain lazy registration. */
+    HakiosBatteryReport(&state, sizeof(state));
+    assert(battery && battery->at_registration.numbers.count("CurrentCapacity"));
+    assert(!battery->at_registration.dictionaries.count("BatteryData"));
+    assert(!battery->at_registration.dictionaries.count("ChargerData"));
+    delete battery;
+    battery = nullptr;
 }
 """
 
@@ -202,12 +245,7 @@ int main()
 def main():
     source = DRIVER.read_text()
     start = source.index("struct hakios_battery_state {")
-    end = source.index("/* With every reading of the battery")
-    implementation = source[start:end]
-    implementation = "\n".join(
-        line for line in implementation.splitlines()
-        if not line.startswith(("OSDefineMetaClassAndStructors", "static HakiosBattery * battery;"))
-    )
+    implementation = source[start:]
     with tempfile.TemporaryDirectory(prefix="ace6-battery-publication-") as folder:
         fixture = Path(folder) / "battery-publication.cpp"
         binary = fixture.with_suffix("")

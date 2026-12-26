@@ -11,8 +11,9 @@
  *
  * What the values are comes from the audio DSP's battery manager (bsd/dev/board/adsp.c,
  * with adsp=1, unless battmgr=0), by way of bsd/dev/board/battery.c, which calls
- * HakiosBatteryReport() with every reading; the first one makes the service. Nothing here asks
- * the charger anything or tells it anything.
+ * HakiosBatteryReport() with every reading. On PLQ110, the SN28 driver registers the service
+ * before starting its worker so that batteryintelligenced can read its property dictionaries
+ * even before telemetry arrives. Nothing here asks the charger anything or tells it anything.
  *
  * As on Apple's newer batteries, CurrentCapacity is the percentage that the fuel gauge shows (and
  * MaxCapacity 100); the charges in mAh are AppleRawCurrentCapacity, AppleRawMaxCapacity (what the
@@ -53,6 +54,7 @@ struct hakios_battery_state {
 };
 
 extern "C" void HakiosBatteryReport(const void * state, unsigned size);
+extern "C" void HakiosBatteryStart(void);
 
 class HakiosBattery : public IOPMPowerSource
 {
@@ -60,9 +62,11 @@ class HakiosBattery : public IOPMPowerSource
 
 public:
 	void report(const struct hakios_battery_state * b);
+	bool prepareHealthData();
 
 private:
 	bool reportedCells = false;
+	bool healthDataReady = false;
 	void number(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
@@ -81,6 +85,50 @@ dictionary_number(OSDictionary * dict, const char * key, uint32_t value)
 		dict->setObject(key, n);
 		n->release();
 	}
+}
+
+static OSDictionary *
+battery_data(const struct hakios_battery_state * b, bool gauge_capacities)
+{
+	OSDictionary * data = OSDictionary::withCapacity(7);
+	OSDictionary * lifetime = OSDictionary::withCapacity(1);
+	if (data == NULL || lifetime == NULL || !data->setObject("LifetimeData", lifetime)) {
+		OSSafeReleaseNULL(data);
+	}
+	OSSafeReleaseNULL(lifetime);
+
+	/* Unavailable leaves remain absent, including lifetime and charge-voltage limit. */
+	if (data == NULL || b == NULL) return data;
+	if (gauge_capacities) {
+		dictionary_number(data, "CycleCount", b->cycles);
+		dictionary_number(data, "NominalChargeCapacity", b->full_uah / 1000);
+	}
+	if (b->design_uah > 0) dictionary_number(data, "DesignCapacity", b->design_uah / 1000);
+	if (b->gauge_soh_percent >= 0 && b->gauge_soh_percent <= 100) {
+		dictionary_number(data, "Ace6StateOfHealth", b->gauge_soh_percent);
+	}
+	if (b->first_use_yyyymmdd != 0) dictionary_number(data, "Ace6FirstUseDate", b->first_use_yyyymmdd);
+	if (b->gauge_ui_soh_percent >= 0 && b->gauge_ui_soh_percent <= 100) {
+		dictionary_number(data, "Ace6OplusUISOH", b->gauge_ui_soh_percent);
+	}
+	return data;
+}
+
+bool
+HakiosBattery::prepareHealthData()
+{
+	if (healthDataReady) return true;
+	OSDictionary * data = battery_data(NULL, false);
+	OSDictionary * charger = OSDictionary::withCapacity(1);
+	if (data != NULL && charger != NULL) {
+		/* Like K90, satisfy the dictionary types required by batteryintelligenced. */
+		object("BatteryData", data);
+		object("ChargerData", charger);
+		healthDataReady = true;
+	}
+	OSSafeReleaseNULL(data);
+	OSSafeReleaseNULL(charger);
+	return healthDataReady;
 }
 
 void
@@ -200,29 +248,12 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	} else if (reportedCells) {
 		forget("CycleCount");
 	}
-	if (cell_measurements) {
-		/* Match K90's BatteryData container without inventing lifetime telemetry. */
-		OSDictionary * data = OSDictionary::withCapacity(6);
+	if ((healthDataReady || cell_measurements) && prepareHealthData()) {
+		OSDictionary * data = battery_data(cell_measurements ? b : NULL, gauge_capacities);
 		if (data != NULL) {
-			if (gauge_capacities) {
-				dictionary_number(data, "CycleCount", b->cycles);
-				dictionary_number(data, "NominalChargeCapacity", b->full_uah / 1000);
-			}
-			if (b->design_uah > 0) dictionary_number(data, "DesignCapacity", b->design_uah / 1000);
-			if (b->gauge_soh_percent >= 0 && b->gauge_soh_percent <= 100) {
-				dictionary_number(data, "Ace6StateOfHealth", b->gauge_soh_percent);
-			}
-			if (b->first_use_yyyymmdd != 0) {
-				dictionary_number(data, "Ace6FirstUseDate", b->first_use_yyyymmdd);
-			}
-			if (b->gauge_ui_soh_percent >= 0 && b->gauge_ui_soh_percent <= 100) {
-				dictionary_number(data, "Ace6OplusUISOH", b->gauge_ui_soh_percent);
-			}
 			object("BatteryData", data);
 			data->release();
 		}
-	} else if (reportedCells) {
-		forget("BatteryData");
 	}
 	reportedCells = cell_measurements;
 	if (b->minutes_to_empty >= -1 && b->minutes_to_full >= -1) {
@@ -274,12 +305,57 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	updateStatus();
 }
 
-/* With every reading of the battery (bsd/dev/board/battery.c); the first one makes the service. One caller at a time. */
+/* Creation and updates are serialized by battery_report_lock in bsd/dev/board/battery.c. */
+static bool
+make_battery_service(const struct hakios_battery_state * b)
+{
+	IOService * platform = IOService::getPlatform();
+	if (platform == NULL) return false;
+	HakiosBattery * made = OSTypeAlloc(HakiosBattery);
+	if (made == NULL) return false;
+	if (!made->init()) {
+		made->release();
+		return false;
+	}
+	if (b != NULL) {
+		made->report(b);
+	} else {
+		if (!made->prepareHealthData()) {
+			made->release();
+			return false;
+		}
+		/* setPSProperty stages values. Copy them to the registry before matching. */
+		made->updateStatus();
+	}
+	if (!made->attach(platform)) {
+		made->release();
+		return false;
+	}
+	made->setName("HakiosBattery");
+	if (!made->start(platform)) {
+		made->detach(platform);
+		made->release();
+		return false;
+	}
+	made->registerService();
+	battery = made;
+	return true;
+}
+
+void
+HakiosBatteryStart(void)
+{
+	if (battery == NULL) {
+		if (!make_battery_service(NULL)) IOLog("HakiosBattery: could not register before the first reading\n");
+	} else if (battery->prepareHealthData()) {
+		battery->updateStatus();
+	}
+}
+
 void
 HakiosBatteryReport(const void * state, unsigned size)
 {
 	const struct hakios_battery_state * b = (const struct hakios_battery_state *) state;
-	IOService * platform;
 
 	if (size != sizeof(struct hakios_battery_state) || b->size != sizeof(struct hakios_battery_state)) {
 		static bool said;
@@ -291,30 +367,13 @@ HakiosBatteryReport(const void * state, unsigned size)
 		}
 		return;
 	}
-	if (battery == NULL) {
-		HakiosBattery * made = OSTypeAlloc(HakiosBattery);
-
-		if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
-			OSSafeReleaseNULL(made);
-			return;
-		}
-		made->report(b);        /* (the properties are there before anybody finds the service) */
-		if (!made->attach(platform)) {
-			made->release();
-			return;
-		}
-		made->setName("HakiosBattery");
-		if (!made->start(platform)) {
-			made->detach(platform);
-			made->release();
-			return;
-		}
-		made->registerService();
-		battery = made;
+	if (battery != NULL) {
+		battery->report(b);
+		return;
+	}
+	if (make_battery_service(b)) {
 		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
 		    b->external < 0 ? "USB supply unknown" : !b->external ? "not on a charger" :
 		    b->status == 1 ? "charging" : b->status == 0 ? "charging state unknown" : "on a charger, not charging");
-		return;
 	}
-	battery->report(b);
 }

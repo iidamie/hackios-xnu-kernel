@@ -207,6 +207,7 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_shown, CTLFLAG_RD | CTLFLAG_LOCKED, &
     "the charge iOS is shown, tenths of a percent: the firmware's when the voltage agrees, else the voltage's (-1 if none)");
 
 extern void HakiosBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/BoardBattery.cpp */
+extern void HakiosBatteryStart(void);
 
 /*
  * How long the charge lasts, for Darwin's power source to say beside the percentage (battery_core.h has what is
@@ -279,6 +280,14 @@ battery_time_tell(struct hakios_battery_state *state)
 static LCK_GRP_DECLARE(battery_lock_group, "hakios-battery");
 static LCK_MTX_DECLARE(battery_report_lock, &battery_lock_group);
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+
+void
+hakios_battery_prepare_power_source(void)
+{
+	lck_mtx_lock(&battery_report_lock);
+	HakiosBatteryStart();
+	lck_mtx_unlock(&battery_report_lock);
+}
 
 /* Validate status against the source's battery and input presence before publication or time estimation. */
 static void

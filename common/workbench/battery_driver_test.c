@@ -77,6 +77,7 @@ HakiosBatteryReport(const void *state, unsigned size)
 }
 
 void hakios_tl(const char *format __unused, ...) {}
+void HakiosBatteryStart(void) {}
 
 /*
  * The driver's copy of the cache, which a test can have the loader write into while it is made: half of it

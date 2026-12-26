@@ -220,6 +220,7 @@ ace6_sn28_init(void)
 {
 	if (!ace6_battery_is_sn28(ace6_battery_mode()) || sn28_stop_requested ||
 	    !hakios_board_has(HAKIOS_HAS_GPU_A830) || !hakios_board_has(HAKIOS_HAS_TOUCH_S3910)) return;
+	hakios_battery_prepare_power_source();
 	thread_t thread;
 	sn28_live = true;
 	if (kernel_thread_start(sn28_worker, NULL, &thread) == KERN_SUCCESS) {
