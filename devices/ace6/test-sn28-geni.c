@@ -109,7 +109,8 @@ delay_mac(void *ctx, unsigned usec)
 {
 	(void)ctx;
 	assert(usec == 1000 && geni.commands == 1 && geni.stops == 1);
-	assert((geni.dev.reg[XgMac] == XgDaStatus1 || geni.dev.reg[XgMac] == XgOplusData) &&
+	assert((geni.dev.reg[XgMac] == XgDaStatus1 || geni.dev.reg[XgMac] == XgItStatus3 ||
+	    geni.dev.reg[XgMac] == XgOplusData) &&
 	    geni.dev.reg[XgMac + 1] == 0);
 	command_delays++;
 }
@@ -169,6 +170,26 @@ main(void)
 	struct xg_eco_details details = xg_gauge_read_eco_details(&io);
 	assert(details.first_use_yyyymmdd == 20240229 && details.ui_soh_percent == 93);
 	assert(command_delays == 1 && geni.commands == 3 && geni.stops == 2);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	assert(xg_geni_begin(&device) == NULL);
+	word(XgMac + 2, 3608);
+	word(XgMac + 4, 3605);
+	uint16_t qmax_mah[2] = { 0 };
+	assert(xg_gauge_read_qmax(&io, qmax_mah) == XgOk);
+	assert(qmax_mah[0] == 3608 && qmax_mah[1] == 3605);
+	assert(command_delays == 1 && geni.commands == 3 && geni.stops == 2);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	assert(xg_geni_begin(&device) == NULL);
+	word(XgMac + 2, 3599);
+	word(XgMac + 4, 12001);
+	assert(xg_gauge_read_qmax(&io, qmax_mah) == XgData);
+	assert(qmax_mah[0] == 3608 && qmax_mah[1] == 3605);
 	assert(xg_geni_end(&device));
 	restored();
 

@@ -430,7 +430,8 @@ hakios_battery_report(const struct hakios_battery_state *b)
 {
 	struct hakios_battery_state told = { .gauge_soh_percent = -1, .gauge_ui_soh_percent = -1 };
 	/* Direct Metal can link existing callers that predate the gauge extensions. */
-	if (b->size != sizeof(told) && b->size != offsetof(struct hakios_battery_state, first_use_yyyymmdd) &&
+	if (b->size != sizeof(told) && b->size != offsetof(struct hakios_battery_state, cell_qmax_mah) &&
+	    b->size != offsetof(struct hakios_battery_state, first_use_yyyymmdd) &&
 	    b->size != offsetof(struct hakios_battery_state, gauge_soh_percent) &&
 	    b->size != offsetof(struct hakios_battery_state, cell_voltage_uv)) {
 		return;

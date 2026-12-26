@@ -119,6 +119,7 @@ struct hakios_battery_state {
 	int32_t gauge_soh_percent;      /* raw gauge SOH, 0..100 or -1 when unavailable */
 	uint32_t first_use_yyyymmdd;    /* gauge-stored first use date, 0 when unavailable */
 	int32_t gauge_ui_soh_percent;   /* OnePlus UI SOH, 0..100 or -1 when unavailable */
+	uint16_t cell_qmax_mah[2];      /* SN28 learned chemical capacity in cell order, both zero if unavailable */
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
 void hakios_battery_prepare_power_source(void);

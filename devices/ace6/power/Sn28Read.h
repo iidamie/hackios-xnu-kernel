@@ -7,7 +7,7 @@
 enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore,XgData,XgRegister,XgEcho};
 enum {XgSda,XgScl};
 enum {XgAddress = 0x55, XgWriteAddress = XgAddress << 1, XgReadAddress = XgWriteAddress | 1,
- XgMac = 0x3e, XgDaStatus1 = 0x0071, XgOplusData = 0x00b1 };
+ XgMac = 0x3e, XgDaStatus1 = 0x0071, XgItStatus3 = 0x0075, XgOplusData = 0x00b1 };
 enum { XgRemainingCapacity = 0x10, XgFullCapacity = 0x12, XgCycleCount = 0x2a, XgStateOfHealth = 0x2e };
 struct xg_bus {void *ctx;int (*low)(void *,unsigned,unsigned);int (*sample)(void *,unsigned);void (*delay)(void *,unsigned);};
 struct xg_gauge_io {
@@ -156,6 +156,21 @@ xg_gauge_read_cells(const struct xg_gauge_io *io, uint16_t cells[2])
   cells[1] = xg_le16(data + 4);
  }
  return result;
+}
+
+static inline enum xg_result
+xg_gauge_read_qmax(const struct xg_gauge_io *io, uint16_t cells[2])
+{
+ // SN28Z729 IT_STATUS3 returns ten bytes after the MAC echo. The first
+ // two words are the learned chemical capacities in mAh, in cell order.
+ uint8_t data[12];
+ enum xg_result result = xg_gauge_read_mac(io, XgItStatus3, data, sizeof(data));
+ if (result) return result;
+ uint16_t first = xg_le16(data + 2), second = xg_le16(data + 4);
+ if (first < 10 || first > 12000 || second < 10 || second > 12000) return XgData;
+ cells[0] = first;
+ cells[1] = second;
+ return XgOk;
 }
 
 struct xg_eco_details {

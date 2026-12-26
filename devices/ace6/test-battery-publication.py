@@ -15,6 +15,7 @@ STUB = r"""
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 struct OSObject {
     virtual ~OSObject() = default;
@@ -33,15 +34,25 @@ struct OSNumber : OSObject {
         return new OSNumber(number);
     }
 };
+struct OSArray : OSObject {
+    std::vector<uint32_t> values;
+    static OSArray *withCapacity(unsigned) { return new OSArray; }
+    bool setObject(OSNumber *number) {
+        values.push_back(number->value);
+        return true;
+    }
+};
 struct OSDictionary : OSObject {
     std::map<std::string, long long> numbers;
     std::map<std::string, OSDictionary> dictionaries;
+    std::map<std::string, std::vector<uint32_t>> arrays;
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
     bool setObject(const char *key, OSObject *object);
     OSObject *getObject(const OSSymbol *key);
     void removeObject(const OSSymbol *key) {
         numbers.erase(key->name);
         dictionaries.erase(key->name);
+        arrays.erase(key->name);
     }
 };
 static OSObject true_value, false_value;
@@ -53,6 +64,10 @@ bool OSDictionary::setObject(const char *key, OSObject *object)
         dictionaries.insert_or_assign(key, *dict);
         return true;
     }
+    if (auto *array = dynamic_cast<OSArray *>(object)) {
+        arrays.insert_or_assign(key, array->values);
+        return true;
+    }
     auto *number = dynamic_cast<OSNumber *>(object);
     assert(number || object == kOSBooleanTrue || object == kOSBooleanFalse);
     numbers[key] = number ? number->value : object == kOSBooleanTrue;
@@ -61,7 +76,7 @@ bool OSDictionary::setObject(const char *key, OSObject *object)
 
 OSObject *OSDictionary::getObject(const OSSymbol *key)
 {
-    return numbers.count(key->name) || dictionaries.count(key->name) ? kOSBooleanTrue : nullptr;
+    return numbers.count(key->name) || dictionaries.count(key->name) || arrays.count(key->name) ? kOSBooleanTrue : nullptr;
 }
 
 #define OSSafeReleaseNULL(object) do { if (object) { (object)->release(); (object) = nullptr; } } while (0)
@@ -134,6 +149,7 @@ int main()
     const auto &initial = service.at_registration;
     assert(initial.numbers.empty());
     assert(initial.dictionaries.at("BatteryData").dictionaries.count("LifetimeData"));
+    assert(initial.dictionaries.at("BatteryData").arrays.empty());
     assert(initial.dictionaries.at("ChargerData").numbers.empty());
     HakiosBatteryStart();
     assert(battery == &service && service.registrations == 1);
@@ -165,6 +181,8 @@ int main()
     state.gauge_soh_percent = 94;
     state.first_use_yyyymmdd = 20240229;
     state.gauge_ui_soh_percent = 93;
+    state.cell_qmax_mah[0] = 3608;
+    state.cell_qmax_mah[1] = 3605;
     unsigned count = service.updates;
     for (const auto &expected : states) {
         state.external = expected.external;
@@ -193,6 +211,7 @@ int main()
         assert(detail.numbers.at("Ace6StateOfHealth") == 94);
         assert(detail.numbers.at("Ace6FirstUseDate") == 20240229);
         assert(detail.numbers.at("Ace6OplusUISOH") == 93);
+        assert((detail.arrays.at("Qmax") == std::vector<uint32_t>{3608, 3605}));
         assert(detail.dictionaries.at("LifetimeData").numbers.empty());
         assert(dicts.at("ChargerData").numbers.empty());
         assert(service.updates == ++count);
@@ -209,10 +228,12 @@ int main()
     state.gauge_soh_percent = -1;
     state.first_use_yyyymmdd = 0;
     state.gauge_ui_soh_percent = -1;
+    state.cell_qmax_mah[1] = 0;
     service.report(&state);
     assert(!dicts.at("BatteryData").numbers.count("Ace6StateOfHealth"));
     assert(!dicts.at("BatteryData").numbers.count("Ace6FirstUseDate"));
     assert(!dicts.at("BatteryData").numbers.count("Ace6OplusUISOH"));
+    assert(!dicts.at("BatteryData").arrays.count("Qmax"));
     assert(dicts.at("BatteryData").numbers.at("NominalChargeCapacity") == 3191);
     state.cell_voltage_uv[0] = state.cell_voltage_uv[1] = 0;
     state.full_uah = state.design_uah = 0;

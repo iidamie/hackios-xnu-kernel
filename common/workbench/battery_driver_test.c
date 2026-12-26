@@ -484,6 +484,7 @@ from_the_dual_cell_gauge(void)
 		.charge_uah = 2218000, .full_uah = 3191000, .design_uah = 3900000, .cycles = 374,
 		.external = -1, .cell_voltage_uv = { 3861000, 3856000 }, .gauge_soh_percent = 94,
 		.first_use_yyyymmdd = 20240229, .gauge_ui_soh_percent = 93,
+		.cell_qmax_mah = { 3608, 3605 },
 	};
 	phone("phone-cmd");
 	hakios_battery_report(&state);
@@ -495,6 +496,8 @@ from_the_dual_cell_gauge(void)
 	    s("battery_charger_present") == 0 && s("battery_from_dsp") == 0, "unknown USB and charging stay unknown");
 	CHECK(told()->first_use_yyyymmdd == 20240229 && told()->gauge_ui_soh_percent == 93,
 	    "eco-design metadata reaches IOKit independently of raw SOH");
+	CHECK(told()->cell_qmax_mah[0] == 3608 && told()->cell_qmax_mah[1] == 3605,
+	    "the learned chemical capacities retain cell order");
 	state.external = 1;
 	hakios_battery_report(&state);
 	CHECK(told()->external == 1 && s("battery_charger_present") == 1 && s("battery_charging") == 0,
@@ -506,13 +509,22 @@ from_the_dual_cell_gauge(void)
 	CHECK(told()->charge_uah == 0 && s("battery_cycles") == 0, "the SN28 can report a measured zero");
 
 	/* Model callers whose allocations end before the extensions. */
+	state.size = offsetof(struct hakios_battery_state, cell_qmax_mah);
+	struct hakios_battery_state *previous = malloc(state.size);
+	if (!previous) abort();
+	memcpy(previous, &state, state.size);
+	hakios_battery_report(previous);
+	free(previous);
+	CHECK(reported == 4 && told()->gauge_ui_soh_percent == 93 &&
+	    !told()->cell_qmax_mah[0] && !told()->cell_qmax_mah[1], "the previous eco-design ABI has no Qmax");
+
 	state.size = offsetof(struct hakios_battery_state, first_use_yyyymmdd);
 	struct hakios_battery_state *legacy = malloc(state.size);
 	if (!legacy) abort();
 	memcpy(legacy, &state, state.size);
 	hakios_battery_report(legacy);
 	free(legacy);
-	CHECK(reported == 4 && told()->gauge_soh_percent == 94 && told()->first_use_yyyymmdd == 0 &&
+	CHECK(reported == 5 && told()->gauge_soh_percent == 94 && told()->first_use_yyyymmdd == 0 &&
 	    told()->gauge_ui_soh_percent == -1, "the previous raw SOH ABI has no eco-design metadata");
 
 	state.size = offsetof(struct hakios_battery_state, gauge_soh_percent);
@@ -521,7 +533,7 @@ from_the_dual_cell_gauge(void)
 	memcpy(legacy, &state, state.size);
 	hakios_battery_report(legacy);
 	free(legacy);
-	CHECK(reported == 5 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 3861000 &&
+	CHECK(reported == 6 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 3861000 &&
 	    told()->gauge_soh_percent == -1 && s("battery_from_dsp") == 0, "the previous per-cell ABI has no SOH");
 
 	state.size = offsetof(struct hakios_battery_state, cell_voltage_uv);
@@ -530,12 +542,12 @@ from_the_dual_cell_gauge(void)
 	memcpy(legacy, &state, state.size);
 	hakios_battery_report(legacy);
 	free(legacy);
-	CHECK(reported == 6 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
+	CHECK(reported == 7 && told()->size == sizeof(state) && told()->cell_voltage_uv[0] == 0 &&
 	    told()->cell_voltage_uv[1] == 0 && told()->gauge_soh_percent == -1 && s("battery_from_dsp") == 1,
 	    "the old ABI remains valid");
 	state.size--;
 	hakios_battery_report(&state);
-	CHECK(reported == 6, "invalid caller size is rejected");
+	CHECK(reported == 7, "invalid caller size is rejected");
 }
 
 static void

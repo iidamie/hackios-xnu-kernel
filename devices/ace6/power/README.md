@@ -153,3 +153,11 @@ YYYYMMDD format and `Ace6OplusUISOH` as a percentage when their separate
 checksums and values are valid. The first-use date is distinct from the
 manufacture date. Raw gauge SOH and the stored OnePlus UI SOH remain
 separate readings.
+
+The same low-frequency GENI sampling reads the stock `IT_STATUS3` selector
+`0x0075`. When both words pass the OnePlus HAL range check, `BatteryData.Qmax`
+contains the two learned chemical capacities in mAh, in cell order. An
+unavailable pair is omitted. A failed refresh retains the last complete pair
+from this boot. The pack voltage, full-charge capacity and SOH use their
+existing registers. Qmax publication has passed host tests and the 23G90
+kernel build. Device validation and native health-page integration are pending.

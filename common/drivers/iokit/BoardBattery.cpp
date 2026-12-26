@@ -30,6 +30,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -51,6 +52,7 @@ struct hakios_battery_state {
 	int32_t gauge_soh_percent;
 	uint32_t first_use_yyyymmdd;
 	int32_t gauge_ui_soh_percent;
+	uint16_t cell_qmax_mah[2];
 };
 
 extern "C" void HakiosBatteryReport(const void * state, unsigned size);
@@ -90,7 +92,7 @@ dictionary_number(OSDictionary * dict, const char * key, uint32_t value)
 static OSDictionary *
 battery_data(const struct hakios_battery_state * b, bool gauge_capacities)
 {
-	OSDictionary * data = OSDictionary::withCapacity(7);
+	OSDictionary * data = OSDictionary::withCapacity(8);
 	OSDictionary * lifetime = OSDictionary::withCapacity(1);
 	if (data == NULL || lifetime == NULL || !data->setObject("LifetimeData", lifetime)) {
 		OSSafeReleaseNULL(data);
@@ -110,6 +112,19 @@ battery_data(const struct hakios_battery_state * b, bool gauge_capacities)
 	if (b->first_use_yyyymmdd != 0) dictionary_number(data, "Ace6FirstUseDate", b->first_use_yyyymmdd);
 	if (b->gauge_ui_soh_percent >= 0 && b->gauge_ui_soh_percent <= 100) {
 		dictionary_number(data, "Ace6OplusUISOH", b->gauge_ui_soh_percent);
+	}
+	if (b->cell_qmax_mah[0] != 0 && b->cell_qmax_mah[1] != 0) {
+		/* powerd consumes BatteryData.Qmax as an array of numeric capacities. */
+		OSArray * cells = OSArray::withCapacity(2);
+		OSNumber * first = OSNumber::withNumber(b->cell_qmax_mah[0], 32);
+		OSNumber * second = OSNumber::withNumber(b->cell_qmax_mah[1], 32);
+		if (cells != NULL && first != NULL && second != NULL &&
+		    cells->setObject(first) && cells->setObject(second)) {
+			data->setObject("Qmax", cells);
+		}
+		OSSafeReleaseNULL(second);
+		OSSafeReleaseNULL(first);
+		OSSafeReleaseNULL(cells);
 	}
 	return data;
 }
