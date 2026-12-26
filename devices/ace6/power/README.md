@@ -249,3 +249,10 @@ the relevant state and reopen the GLINK channel before retrying.
 Host tests cover the temperature latch, over-FV counter, user-stop blocks,
 composed FV and ordered runtime SET plan. The current snapshot still requires
 one normal SDP charge-demand device run before it can be considered accepted.
+
+The controller confirms the USB power source independently of gauge reads.
+If a gauge transaction fails after the first valid sample, IOKit retains
+the measured capacity and receives current PMIC status. A start plan still
+requires fresh gauge and connector data plus verified GPIO6 state. The worker
+drains the active SET response before discarding a start plan invalidated by
+a USB event. It also checks the protection inputs before enabling output.

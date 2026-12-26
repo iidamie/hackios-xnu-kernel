@@ -8,7 +8,7 @@ static void
 test_identity_and_states(void)
 {
 	struct ace6_pmic_gpio_state state = {
-		.type = 4, .subtype = 5, .vin = 0, .pull = 5, .out_ctl = 3, .rt_sts = 0,
+		.type = 0x10, .subtype = 0x11, .vin = 0, .pull = 5, .out_ctl = 3, .rt_sts = 0,
 		.mode = 1, .source = 0, .enable = 0x80,
 	};
 	assert(ace6_pmic_gpio_identity_valid(&state));
@@ -22,7 +22,16 @@ test_identity_and_states(void)
 	state.out_ctl = 0x13;
 	assert(!ace6_pmic_gpio_output_valid(&state, true));
 	state.out_ctl = 3;
-	state.type = 3;
+	state.subtype = 5;
+	assert(!ace6_pmic_gpio_identity_valid(&state));
+	state.type = 4;
+	assert(!ace6_pmic_gpio_identity_valid(&state));
+	state.type = 0x10;
+	for (uint8_t subtype = 0x10; subtype <= 0x13; subtype++) {
+		state.subtype = subtype;
+		assert(ace6_pmic_gpio_identity_valid(&state));
+	}
+	state.subtype = 0x14;
 	assert(!ace6_pmic_gpio_identity_valid(&state));
 }
 

@@ -61,7 +61,7 @@ bool ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state)
     *state = (struct ace6_usbdischg_state){
         .found = true, .writable = true, .identity_valid = true, .output_high = discharge_active,
         .gpio = {
-            .type = 0x04, .subtype = 0x05, .pull = 5, .out_ctl = 3, .mode = 1, .enable = 0x80,
+            .type = 0x10, .subtype = 0x11, .pull = 5, .out_ctl = 3, .mode = 1, .enable = 0x80,
             .source = discharge_active ? 0x80 : 0, .rt_sts = discharge_active,
         },
     };
@@ -897,6 +897,7 @@ static void test_native_sdp(void)
     assert(battery.last_votes.available == (ACE6_CHARGE_VOTE_SUSPEND | ACE6_CHARGE_VOTE_DISABLE |
         ACE6_CHARGE_VOTE_ICL | ACE6_CHARGE_VOTE_FCC | ACE6_CHARGE_VOTE_FV));
     complete_sdp_sets();
+    assert(battery.applied_fv_mv == 4510);
     assert((battery.last_votes.available & ACE6_CHARGE_VOTE_FV) != 0);
     assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_NOT_CHARGING);
     advance_period();
@@ -914,6 +915,52 @@ static void test_native_sdp(void)
     puts("Native SDP providers: boot authentication sequence, CV aging, torn or absent votes and unsafe limits passed");
 }
 
+static void test_sdp_start_guard(void)
+{
+    memset(&battery, 0, sizeof(battery));
+    mode = ACE6_BATTERY_SN28_SDP_POLICY;
+    assert(battery_start());
+    struct ace6_sdp_input input = {
+        .first_present = 1, .last_present = 1, .usb_type = ACE6_USB_TYPE_SDP,
+        .vbus_uv = 5000000, .port_limit_ua = 500000, .temperature_centi = 2790,
+        .cell_max_mv = 4340, .soc = 87, .power_role = ACE6_USB_NOT_REVERSE,
+        .charger_status = ACE6_BATT_STATUS_CHARGING, .gauge_fresh = true,
+        .connector_safe = true, .sink_confirmed = true, .pack_verified = true,
+        .votes_allow = true, .discharge_safe = true, .high_fcc_gear = true,
+        .fv_decrease_mv = 20,
+    };
+    struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
+    assert(!limits.blocked);
+    battery.policy_enabled_once = true;
+    battery.applied_fv_mv = limits.fv_mv;
+    battery.value[ACE6_USB_INPUT_LIMIT] = (int32_t)limits.icl_ua;
+    battery.value[ACE6_BATT_FCC] = (int32_t)limits.fcc_ua;
+    battery.value[ACE6_BATT_CHG_EN] = 1;
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(!battery.setting);
+
+    input.fv_over_decrease_mv = 10;
+    limits = ace6_sdp_limits(&input);
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(battery.setting && battery.set_plan[2].value == limits.fv_mv);
+    poll();
+    assert(set_pending && set_control == ACE6_PMIC_SET_CHARGE_ENABLED && set_value == 0);
+    notice = true;
+    reply_error = 0;
+    poll();
+    assert(!set_pending && !battery.setting && battery.usb_dirty);
+
+    battery.usb_dirty = false;
+    battery_schedule_sdp_plan(&input, &limits);
+    battery.set_step = ACE6_SDP_START_WRITES - 1;
+    mock_gauge.pack_verified = true;
+    connector = (struct ace6_usbtemp_status){ .fresh = true, .trip = ACE6_USBTEMP_ABSOLUTE };
+    poll();
+    assert(!set_pending && !battery.setting && battery.applied_fv_mv == 0);
+    battery_stop();
+    puts("SDP start guard: unchanged limits, FV-only update, edge drain and final thermal guard passed");
+}
+
 int main(void)
 {
     test_usb();
@@ -928,6 +975,7 @@ int main(void)
     test_auth_smem();
     test_cv_and_votes();
     test_native_sdp();
+    test_sdp_start_guard();
 }
 '''
 

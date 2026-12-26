@@ -112,6 +112,23 @@ sn28_delay(__unused void *context, unsigned usec)
 	delay_for_interval(usec, NSEC_PER_USEC);
 }
 
+static uint64_t
+sn28_geni_now_us(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+static bool
+sn28_geni_wait_us(unsigned usec)
+{
+	assert_wait_timeout((event_t)&sn28_stop_requested, THREAD_UNINT, usec, NSEC_PER_USEC);
+	if (!sn28_stop_requested) thread_block(THREAD_CONTINUE_NULL);
+	else clear_wait(current_thread(), THREAD_AWAKENED);
+	return !sn28_stop_requested;
+}
+
 static enum xg_result
 sn28_sample_gpio(struct sn28_gpio *gpio, struct xg_pack *sample)
 {
@@ -150,7 +167,7 @@ sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_det
 	if (!idle) {
 		hakios_tl("ace6-sn28: GENI idle timeout status=%#x io=%#x\n",
 		    hakios_geni_se_rd(&geni->i2c.se, GENI_SE_STATUS),
-		    hakios_geni_se_rd(&geni->i2c.se, SN28_IO_STATUS));
+		    hakios_geni_se_rd(&geni->i2c.se, GENI_I2C_IO_STATUS));
 	}
 	if (!xg_geni_end(geni)) {
 		hakios_tl("ace6-sn28: GENI resource restoration failed\n");
@@ -209,7 +226,8 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &details_period);
 	struct xg_geni geni = {
 		.gcc = { .name = "gcc" },
-		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000 },
+		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000,
+		    .now_us = sn28_geni_now_us, .wait_us = sn28_geni_wait_us },
 	};
 	struct sn28_gpio gpio = {
 		.physical = trunc_page(xg_pin(XgSda)),

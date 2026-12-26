@@ -5,48 +5,25 @@
 #include <string.h>
 #include <vm/memory_types.h>
 
+#include "kernel.h"
 #include "board.h"
-#include "log.h"
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void ml_io_unmap(vm_offset_t address, vm_size_t size);
-#include "spmi.h"
+#include "Ace6PowerSpmi.h"
 #include "ace6_usbdischg.h"
 
 extern void hakios_spmi_lock(void);
 extern void hakios_spmi_unlock(void);
+extern void hakios_tl(const char *, ...) __printflike(1, 2);
 
-static struct hakios_spmi arb;
-static vm_offset_t gpio_read, gpio_write;
-static unsigned gpio_channel;
-static bool mapped, writable;
+static vm_offset_t observer_map, gpio_read, gpio_write;
 static struct ace6_usbdischg_state current;
-
-static void
-usbdischg_unmap(vm_offset_t address, vm_size_t bytes)
-{
-	if (address != 0) ml_io_unmap(trunc_page(address), round_page(address - trunc_page(address) + bytes));
-}
-
-static void
-usbdischg_release_maps(void)
-{
-	usbdischg_unmap(gpio_write, ARB_V7_WRITE_CHANNEL);
-	usbdischg_unmap(arb.observer, ARB_V7_OBSERVER_SIZE);
-	usbdischg_unmap(arb.cnfg, 4 * arb.channels);
-	usbdischg_unmap(arb.core, ARB_V7_CORE_SIZE);
-	gpio_read = gpio_write = 0;
-	mapped = writable = false;
-	arb = (struct hakios_spmi){ 0 };
-	current = (struct ace6_usbdischg_state){ 0 };
-}
 
 static bool
 usbdischg_transfer(bool write, uint8_t reg, uint8_t *bytes, unsigned count)
 {
 	const char *error;
-	if (!mapped || !bytes || count == 0 || count > 8) return false;
+	if (!gpio_read || (write && !gpio_write) || !bytes || count == 0 || count > 8) return false;
 	boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
 	hakios_spmi_lock();
 	error = write ? hakios_spmi_write_bytes(gpio_write, reg, bytes, count) :
@@ -76,37 +53,11 @@ usbdischg_read_state(struct ace6_pmic_gpio_state *state)
 	return true;
 }
 
-static bool
-usbdischg_map(void)
-{
-	const struct hakios_board *board = hakios_board();
-	if (!board) return false;
-	if (!hakios_spmi_map(&arb) || !hakios_spmi_is_v7(&arb)) {
-		usbdischg_release_maps();
-		return false;
-	}
-	bool ours = false;
-	int channel = hakios_spmi_find(&arb, ACE6_PM8550VS_J_GPIO6_PPID, &ours);
-	if (channel < 0) {
-		usbdischg_release_maps();
-		return false;
-	}
-	gpio_channel = (unsigned)channel;
-	gpio_read = hakios_spmi_observer(&arb, gpio_channel);
-	gpio_write = ours ? hakios_spmi_map_write(&arb, gpio_channel) : 0;
-	writable = ours && gpio_write != 0;
-	mapped = gpio_read != 0;
-	current = (struct ace6_usbdischg_state){
-		.found = mapped, .writable = writable, .channel = gpio_channel,
-	};
-	return mapped;
-}
-
 bool
 ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state)
 {
 	struct ace6_pmic_gpio_state gpio;
-	if (!state || !mapped || !usbdischg_read_state(&gpio)) return false;
+	if (!state || !usbdischg_read_state(&gpio)) return false;
 	current.gpio = gpio;
 	current.identity_valid = ace6_pmic_gpio_identity_valid(&gpio);
 	current.output_high = (gpio.rt_sts & 1) != 0;
@@ -117,16 +68,23 @@ ace6_usbdischg_snapshot(struct ace6_usbdischg_state *state)
 bool
 ace6_usbdischg_start(void)
 {
-	if (mapped) return ace6_usbdischg_snapshot(&current);
-	if (!usbdischg_map()) {
-		hakios_say("ace6-usbdischg: PM8550VS SID9 GPIO6 PPID %#x unavailable\n",
+	const struct hakios_board *board = hakios_board();
+	if (!board || strcmp(board->name, "ace6") != 0) return false;
+	if (gpio_read) return ace6_usbdischg_snapshot(&current);
+	unsigned channel;
+	if (!ace6_power_spmi_map(ACE6_PM8550VS_J_GPIO6_PPID, &observer_map, &gpio_write, &channel)) {
+		hakios_tl("ace6-usbdischg: PM8550VS SID9 GPIO6 PPID %#x unavailable\n",
 		    ACE6_PM8550VS_J_GPIO6_PPID);
 		return false;
 	}
-	struct ace6_usbdischg_state state = { 0 };
+	gpio_read = observer_map + ARB_V7_OBSERVER_CHANNEL * channel;
+	current = (struct ace6_usbdischg_state){ .found = true, .writable = gpio_write != 0, .channel = channel };
+	struct ace6_usbdischg_state state = current;
 	bool ready = ace6_usbdischg_snapshot(&state);
-	hakios_say("ace6-usbdischg: PM8550VS SID9 GPIO6 APID=%u owner=%s identity=%d source=%#x enable=%#x\n",
-	    state.channel, writable ? "AP" : "other", ready, state.gpio.source, state.gpio.enable);
+	hakios_tl("ace6-usbdischg: PM8550VS SID9 GPIO6 APID=%u writable=%d type=%#x subtype=%#x mode=%#x "
+	    "source=%#x enable=%#x rt=%#x vin=%#x pull=%#x out=%#x ready=%d\n", state.channel,
+	    state.writable, state.gpio.type, state.gpio.subtype, state.gpio.mode, state.gpio.source,
+	    state.gpio.enable, state.gpio.rt_sts, state.gpio.vin, state.gpio.pull, state.gpio.out_ctl, ready);
 	return ready;
 }
 
@@ -135,7 +93,7 @@ ace6_usbdischg_set(bool high)
 {
 	struct ace6_pmic_gpio_write plan[6];
 	struct ace6_usbdischg_state before;
-	if (!writable || !ace6_usbdischg_snapshot(&before) || !before.identity_valid) return false;
+	if (!gpio_write || !ace6_usbdischg_snapshot(&before)) return false;
 	if (ace6_pmic_gpio_output_valid(&before.gpio, high)) return true;
 	unsigned count = ace6_pmic_gpio_output_plan(high, plan);
 	for (unsigned i = 0; i < count; i++) {
@@ -151,5 +109,8 @@ ace6_usbdischg_set(bool high)
 void
 ace6_usbdischg_stop(void)
 {
-	usbdischg_release_maps();
+	ace6_power_spmi_unmap(gpio_write, ARB_V7_WRITE_CHANNEL);
+	ace6_power_spmi_unmap(observer_map, ARB_V7_OBSERVER_SIZE);
+	observer_map = gpio_read = gpio_write = 0;
+	current = (struct ace6_usbdischg_state){ 0 };
 }

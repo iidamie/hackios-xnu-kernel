@@ -16,7 +16,6 @@
 #define SN28_GCC_SE        0x17020u
 #define SN28_GCC_SE_RCG    0x17024u
 #define SN28_GCC_BYTES     (SN28_GCC_VOTE + sizeof(uint32_t))
-#define SN28_IO_STATUS     0x908u
 #define SN28_SE_ACTIVE     ((1u << 12) | 1u)
 #define SN28_CLOCK_VOTES   ((1u << 7) | (1u << 8) | (1u << 11))
 #define SN28_PIN_CFG_MASK  0x3ffu

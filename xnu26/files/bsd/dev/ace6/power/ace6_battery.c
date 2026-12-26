@@ -80,7 +80,7 @@ static struct {
 	struct ace6_sdp_write set_plan[ACE6_SDP_START_WRITES];
 	unsigned set_count, set_step;
 	enum ace6_pmic_control set_control;
-	uint32_t set_value;
+	uint32_t set_value, applied_fv_mv;
 	uint64_t set_deadline_ms;
 	bool setting, set_waiting, policy_stopped, policy_enabled_once;
 	bool sdp_reported, native_policy, cv_available;
@@ -261,6 +261,22 @@ battery_usb_detail(unsigned query)
 }
 
 static void battery_restart(uint64_t deadline_ms);
+static bool battery_check_notice(void);
+
+static bool
+battery_connector_safe(struct ace6_usbtemp_status connector)
+{
+	return connector.fresh && !connector.checking && !connector.trip && !connector.cooldown &&
+	    connector.recovery == ACE6_USBTEMP_RECOVERY_IDLE;
+}
+
+static bool
+battery_discharge_safe(void)
+{
+	struct ace6_usbdischg_state discharge;
+	return ace6_usbdischg_snapshot(&discharge) && discharge.writable &&
+	    ace6_pmic_gpio_output_valid(&discharge.gpio, false);
+}
 
 static void
 battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
@@ -279,9 +295,10 @@ battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
 	}
 	if (!ace6_sdp_start_plan(input, battery.set_plan)) return;
 	if (battery.policy_enabled_once && !battery.policy_stopped &&
-	    battery.last_readback.output_enabled == 1 &&
-	    battery.last_readback.icl_ua == (int32_t)limits->icl_ua &&
-	    battery.last_readback.fcc_ua == (int32_t)limits->fcc_ua) return;
+	    battery.value[ACE6_BATT_CHG_EN] == 1 &&
+	    battery.value[ACE6_USB_INPUT_LIMIT] == (int32_t)limits->icl_ua &&
+	    battery.value[ACE6_BATT_FCC] == (int32_t)limits->fcc_ua &&
+	    battery.applied_fv_mv == limits->fv_mv) return;
 	battery.set_count = ACE6_SDP_START_WRITES;
 	battery.set_step = 0;
 	battery.policy_stopped = false;
@@ -293,6 +310,7 @@ static unsigned
 battery_poll_sdp_set(uint64_t now)
 {
 	if (!battery.setting) return 0;
+	bool connected = battery_check_notice();
 	if (battery.set_waiting) {
 		int error = ace6_adsp_pmic_result(NULL);
 		if (error == EAGAIN) {
@@ -319,13 +337,32 @@ battery_poll_sdp_set(uint64_t now)
 		battery.set_step++;
 		if (battery.set_step == battery.set_count) {
 			battery.setting = false;
-			if (!battery.policy_stopped) battery.policy_enabled_once = true;
+			if (!battery.policy_stopped) {
+				battery.applied_fv_mv = battery.set_plan[2].value;
+				battery.policy_enabled_once = true;
+			}
 			battery_restart(now);
 			return 25;
 		}
 	}
 	if (!battery.set_waiting && battery.set_step < battery.set_count) {
 		const struct ace6_sdp_write *write = &battery.set_plan[battery.set_step];
+		if (!battery.policy_stopped) {
+			bool valid = connected && !battery.usb_dirty;
+			if (valid && write->control == ACE6_PMIC_SET_CHARGE_ENABLED && write->value == 1) {
+				struct ace6_charge_gauge gauge;
+				valid = ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified && gauge.soc < 100 &&
+				    battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe();
+			}
+			if (!valid) {
+				/* Drain any pending reply above before replacing the stale
+				 * start plan. A partial start must not enable the output. */
+				battery.setting = false;
+				battery.applied_fv_mv = 0;
+				battery_restart(now);
+				return 25;
+			}
+		}
 		int error = ace6_adsp_pmic_set(write->control, write->value);
 		if (error == EAGAIN) return 25;
 		if (error) {
@@ -359,6 +396,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		battery.sdp_gear.valid = false;
 		battery.policy_stopped = false;
 		battery.policy_enabled_once = false;
+		battery.applied_fv_mv = 0;
 		battery.setting = false;
 		battery.set_waiting = false;
 		ace6_sdp_reset_fv_over(&battery.fv_state);
@@ -375,9 +413,6 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	    gauge.temperature_centi) : 0;
 	bool high_fcc_gear = fresh &&
 	    ace6_sdp_update_gear(&battery.sdp_gear, gauge.temperature_centi, gauge.cell_max_mv);
-	struct ace6_usbdischg_state discharge;
-	bool discharge_safe = ace6_usbdischg_snapshot(&discharge) && discharge.writable &&
-	    ace6_pmic_gpio_output_valid(&discharge.gpio, false);
 	struct ace6_sdp_input input = {
 		.first_present = battery.first_online,
 		.last_present = present,
@@ -393,7 +428,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.charger_status = battery.value[ACE6_BATT_CHARGER_STATE],
 		.gauge_fresh = fresh,
 		.sink_confirmed = battery.typec == ACE6_TYPEC_SINK && battery.value[ACE6_USB_CID] == 1,
-		.discharge_safe = discharge_safe,
+		.discharge_safe = battery_discharge_safe(),
 		.user_input_suspend = battery.policy_enabled_once &&
 		    battery.value[ACE6_USB_INPUT_LIMIT] == 0 && !battery.policy_stopped,
 		.user_output_disable = battery.policy_enabled_once &&
@@ -406,8 +441,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	if (input.first_present == 1 && input.last_present == 1 && input.usb_type == ACE6_USB_TYPE_SDP &&
 	    input.power_role != ACE6_USB_REVERSE) ace6_usbtemp_monitor(battery_present);
 	const struct ace6_usbtemp_status connector = ace6_usbtemp_snapshot();
-	input.connector_safe = connector.fresh && !connector.checking && !connector.trip && !connector.cooldown &&
-	    connector.recovery == ACE6_USBTEMP_RECOVERY_IDLE && battery.typec != ACE6_TYPEC_FAULT;
+	input.connector_safe = battery_connector_safe(connector) && battery.typec != ACE6_TYPEC_FAULT;
 	struct ace6_charge_cv cv = { 0 };
 	if (battery.native_policy) {
 		input.pack_verified = fresh && gauge.pack_verified;

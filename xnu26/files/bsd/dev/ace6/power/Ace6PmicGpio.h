@@ -22,8 +22,9 @@ enum ace6_pmic_gpio_register {
 
 enum {
 	ACE6_PM8550VS_J_GPIO6_PPID = 0x988,
-	ACE6_PMIC_GPIO_TYPE_LV_MV = 0x04,
-	ACE6_PMIC_GPIO_SUBTYPE_LV_MV = 0x05,
+	ACE6_PMIC_GPIO_TYPE_GPIO = 0x10,
+	ACE6_PMIC_GPIO_SUBTYPE_LV = 0x10,
+	ACE6_PMIC_GPIO_SUBTYPE_MV_VIN3 = 0x13,
 	ACE6_PMIC_GPIO_VIN0 = 0,
 	ACE6_PMIC_GPIO_NO_PULL = 5,
 	ACE6_PMIC_GPIO_OUTPUT = 1,
@@ -45,8 +46,9 @@ struct ace6_pmic_gpio_write {
 static inline bool
 ace6_pmic_gpio_identity_valid(const struct ace6_pmic_gpio_state *state)
 {
-	return state != NULL && state->type == ACE6_PMIC_GPIO_TYPE_LV_MV &&
-	    state->subtype == ACE6_PMIC_GPIO_SUBTYPE_LV_MV;
+	return state != NULL && state->type == ACE6_PMIC_GPIO_TYPE_GPIO &&
+	    state->subtype >= ACE6_PMIC_GPIO_SUBTYPE_LV &&
+	    state->subtype <= ACE6_PMIC_GPIO_SUBTYPE_MV_VIN3;
 }
 
 static inline bool

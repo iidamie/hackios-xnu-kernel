@@ -23,6 +23,7 @@
 #define GENI_I2C_TX_TRANS_LEN   0x26c
 #define GENI_I2C_RX_TRANS_LEN   0x270
 #define GENI_I2C_SCL_COUNTERS   0x278           /* [29:20] high, [19:10] low, [9:0] the cycle */
+#define GENI_I2C_IO_STATUS      0x908           /* sampled SDA and SCL in bits 0 and 1 */
 #define GENI_I2C_M_GP_LENGTH    0x910           /* the bytes a command moved before it stopped */
 
 #define GENI_I2C_WRITE          1u              /* M_CMD0's operations */
@@ -46,6 +47,7 @@
 #define GENI_I2C_SAYS_ARB_LOST  "arbitration lost: the clock line cannot be driven"
 #define GENI_I2C_SAYS_FAILED    "the serial engine says the command failed"
 #define GENI_I2C_SAYS_TIMEOUT   "the I2C command did not end in time"
+#define GENI_I2C_SAYS_STOPPED   "the I2C command was interrupted for shutdown"
 #define GENI_I2C_SAYS_SHORT     "the serial engine ended a read short"
 
 /* The SCL's counts for a bus rate from a source rate: Linux's geni_i2c_clk_map_19p2mhz and _32mhz */
@@ -70,6 +72,10 @@ struct hakios_geni_i2c {
 	unsigned        clock_select;   /* ... number so many */
 	const struct hakios_geni_i2c_timing *timing;    /* (hakios_geni_i2c_setup()) */
 	uint32_t        found_scl;      /* SCL_COUNTERS as it was */
+	/* For a sleepable FIFO owner. Use the vendor completion budget and
+	 * release the CPU if a command outlasts the short service interval. */
+	uint64_t        (*now_us)(void);
+	bool            (*wait_us)(unsigned);
 };
 
 /* one message: `length' bytes to or from the device at `addr' (7 bits) */
@@ -151,16 +157,24 @@ hakios_geni_i2c_one(struct hakios_geni_i2c *i2c, const struct hakios_geni_i2c_ms
 {
 	const struct hakios_geni_se *se = &i2c->se;
 	uint32_t param = (uint32_t)(m->addr & 0x7f) << 9 | (last ? 0 : GENI_I2C_STOP_STRETCH);
-	/* nine clocks a byte, twice over, and a millisecond besides */
-	uint32_t us = (uint32_t)(((uint64_t)m->length + 1) * 9 * 2000000 / i2c->timing->bus_hz) + 1000;
-	uint32_t put = 0, got = 0, waited = 0;
+	const unsigned fast_poll_us = 1000;
+	const bool sleepable = i2c->now_us && i2c->wait_us;
+	const uint64_t byte_time_us = (uint64_t)m->length * 9 * 1000000 / i2c->timing->bus_hz;
+	/* OnePlus i2c-msm-geni: ten nominal wire times plus 500 ms. Keep
+	 * the short polling budget for existing non-sleepable callers. */
+	const uint64_t timeout_us = sleepable ? byte_time_us * 10 + 500000 :
+	    ((uint64_t)m->length + 1) * 9 * 2000000 / i2c->timing->bus_hz + fast_poll_us;
+	const uint64_t start = sleepable ? i2c->now_us() : 0;
+	uint32_t put = 0, got = 0;
+	uint64_t elapsed = 0;
+	uint32_t status;
 	const char *wrong;
 	bool over = false;              /* the command ended: nothing to cancel */
 
 	hakios_geni_se_wr(se, m->read ? GENI_I2C_RX_TRANS_LEN : GENI_I2C_TX_TRANS_LEN, m->length);
 	hakios_geni_se_wr(se, GENI_SE_M_CMD0, (m->read ? GENI_I2C_READ : GENI_I2C_WRITE) << 27 | param);
 	for (;;) {
-		uint32_t status = hakios_geni_se_rd(se, GENI_SE_M_IRQ_STATUS);
+		status = hakios_geni_se_rd(se, GENI_SE_M_IRQ_STATUS);
 
 		if (status & GENI_I2C_ERRORS) {
 			wrong = hakios_geni_i2c_error(i2c, status);
@@ -195,15 +209,36 @@ hakios_geni_i2c_one(struct hakios_geni_i2c *i2c, const struct hakios_geni_i2c_ms
 			hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, status);
 			return NULL;
 		}
-		if (waited >= us) {
+		if (sleepable) elapsed = i2c->now_us() - start;
+		if (elapsed >= timeout_us) {
 			wrong = GENI_I2C_SAYS_TIMEOUT;
 			break;
 		}
-		spin_us(10);
-		waited += 10;
+		if (sleepable && elapsed >= fast_poll_us) {
+			unsigned pause = timeout_us - elapsed < 1000 ? (unsigned)(timeout_us - elapsed) : 1000;
+			if (!i2c->wait_us(pause)) {
+				wrong = GENI_I2C_SAYS_STOPPED;
+				break;
+			}
+		} else {
+			spin_us(10);
+			elapsed += 10;
+		}
 	}
 	hakios_say("geni-i2c: %s: %s 0x%02x, %u of %u bytes: %s\n", se->name, m->read ? "reading from" : "writing to", m->addr,
 	    m->read ? got : put, m->length, wrong);
+	if (sleepable && se->i2c_hub) {
+		uint32_t lines = hakios_geni_se_rd(se, GENI_I2C_IO_STATUS);
+		hakios_say("geni-i2c: %s: failure after %llu us irq=%#x state=%#x lines=%#x wire=%u\n",
+		    se->name, (unsigned long long)elapsed, status, hakios_geni_se_rd(se, GENI_SE_STATUS), lines,
+		    hakios_geni_se_rd(se, GENI_I2C_M_GP_LENGTH));
+		/* The OEM RTL hub releases held outputs before cancelling a failed
+		 * command. Cancel only after both lines can be released. */
+		if (!over && (lines & 3) != 3) {
+			hakios_geni_se_wr(se, GENI_SE_FORCE_DEFAULT, 1);
+			if ((hakios_geni_se_rd(se, GENI_I2C_IO_STATUS) & 3) != 3) return wrong;
+		}
+	}
 	if (over) {
 		hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, 0xffffffff);         /* (at the address, or a read short) */
 	} else {
