@@ -18,7 +18,7 @@ static const unsigned battery_round[] = {
 	ACE6_BATT_TEMP, ACE6_USB_VOLTAGE, ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_BATT_STATUS, ACE6_USB_ONLINE,
 };
 static const unsigned usb_round[] = {
-	ACE6_USB_ONLINE, ACE6_USB_VOLTAGE, ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_ONLINE,
+	ACE6_USB_IN_STATUS, ACE6_USB_VOLTAGE, ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS,
 };
 static LCK_GRP_DECLARE(usb_lock_group, "ace6-battery-usb");
 static LCK_MTX_DECLARE(usb_lock, &usb_lock_group);
@@ -86,29 +86,33 @@ ace6_battery_usb_snapshot(void)
 }
 
 static void
-battery_publish(uint64_t now)
+battery_publish_usb(uint64_t now, int32_t present, bool with_telemetry)
 {
-	const int32_t *value = battery.value;
-	if (battery.usb_only) {
-		struct ace6_battery_usb sample = {
-			.online = value[ACE6_USB_ONLINE], .voltage_uv = value[ACE6_USB_VOLTAGE],
-			.current_ua = value[ACE6_USB_CURRENT], .type = value[ACE6_USB_TYPE],
-		};
-		lck_mtx_lock(&usb_lock);
-		bool changed = sample.online != usb_sample.online || now - usb_updated_ms >= BATT_USB_FRESH_MS;
+	struct ace6_battery_usb sample = { .online = present };
+	if (with_telemetry && present) {
+		sample.voltage_uv = battery.value[ACE6_USB_VOLTAGE];
+		sample.current_ua = battery.value[ACE6_USB_CURRENT];
+		sample.type = battery.value[ACE6_USB_TYPE];
+	}
+	lck_mtx_lock(&usb_lock);
+	bool changed = present != usb_sample.online || now - usb_updated_ms >= BATT_USB_FRESH_MS;
+	if (changed || with_telemetry) {
 		usb_sample = sample;
 		usb_updated_ms = now;
-		if (changed) __atomic_add_fetch(&usb_generation, 1, __ATOMIC_RELEASE);
-		lck_mtx_unlock(&usb_lock);
-		if (changed) {
-			hakios_tl("ace6-battery: PMIC USB online=%d type=%d voltage_uV=%d current_uA=%d\n",
-			    sample.online, sample.type, sample.voltage_uv, sample.current_ua);
-			ace6_sn28_usb_changed();
-		}
-		battery.confirmed = true;
-		battery.last_external = sample.online;
-		return;
 	}
+	if (changed) __atomic_add_fetch(&usb_generation, 1, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&usb_lock);
+	if (changed) {
+		ace6_sn28_usb_changed();
+		hakios_tl("ace6-battery: PMIC USB input present=%d\n", present);
+	}
+	battery.confirmed = true;
+}
+
+static void
+battery_publish(void)
+{
+	const int32_t *value = battery.value;
 	struct hakios_battery_state state = {
 		.size = sizeof(state),
 		.percent_hundredths = value[ACE6_BATT_CAPACITY],
@@ -164,6 +168,7 @@ battery_poll(void)
 		battery.initial_warned = true;
 	}
 	if (now < battery.due_ms && !battery.usb_dirty) return 25;
+	if (battery.usb_dirty && !battery.waiting && battery.step) battery_restart(now);
 
 	const unsigned *round = battery.usb_only ? usb_round : battery_round;
 	unsigned count = battery.usb_only ? sizeof(usb_round) / sizeof(usb_round[0]) :
@@ -183,20 +188,30 @@ battery_poll(void)
 			return 25;
 		}
 		battery.waiting = false;
+		if (battery.usb_dirty) {
+			/* Drain the outstanding request before restarting on the new event. */
+			battery_restart(now);
+			return 25;
+		}
 		if (error && (error != EPROTO || !battery_optional(query))) {
 			battery_restart(now + BATT_PERIOD_MS);
 			return 25;
 		}
 		if (!error) battery.value[query] = value;
+		if (query == ACE6_USB_IN_STATUS) {
+			/* The input result is independent of charger classification and VBUS telemetry. */
+			bool coherent = battery.step + 1 == count && battery.first_online == value;
+			battery_publish_usb(now, value, coherent);
+		}
 		if (!battery.step) battery.first_online = value;
 		battery.step++;
 		if (battery.step == count) {
 			int32_t last_online = battery.value[ACE6_USB_ONLINE];
-			bool coherent = battery.usb_only ? last_online == battery.first_online :
+			bool coherent = battery.usb_only ? value == battery.first_online :
 			    ace6_battery_coherent(battery.first_online, last_online,
 			    battery.value[ACE6_BATT_STATUS], battery.value[ACE6_BATT_PRESENT]);
 			if (coherent) {
-				battery_publish(now);
+				if (!battery.usb_only) battery_publish();
 				battery_restart(now + BATT_PERIOD_MS);
 			} else {
 				battery_restart(now + 50);
@@ -210,7 +225,10 @@ battery_poll(void)
 	int error = ace6_adsp_pmic_send(query);
 	if (!error) {
 		/* If an edge arrives during a round, keep it pending until a new round starts. */
-		if (battery.step == 0) battery.usb_dirty = false;
+		if (battery.step == 0) {
+			battery.due_ms = 0;
+			battery.usb_dirty = false;
+		}
 		battery.waiting = true;
 		battery.deadline_ms = now + BATT_RESPONSE_MS;
 	}

@@ -86,8 +86,9 @@ make_reply(unsigned query, uint32_t value, uint32_t result, uint8_t *frame)
 static void
 test_codec(void)
 {
-	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 6 };
-	const int32_t samples[] = { 1, 1, 4750, 3880000, -212000, -125, 1, 5000000, 500000, 1 };
+	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 6, 0x32 };
+	const int32_t samples[] = { 1, 1, 4750, 3880000, -212000, -125, 1, 5000000, 500000, 1, 0x101 };
+	const int32_t decoded[] = { 1, 1, 4750, 3880000, 212000, -125, 1, 5000000, 500000, 1, 1 };
 	for (unsigned query = 0; query < ACE6_BATT_QUERY_COUNT; query++) {
 		uint8_t frame[ACE6_BATT_BYTES];
 		assert(ace6_battery_encode(query, frame, sizeof(frame)));
@@ -100,12 +101,18 @@ test_codec(void)
 		assert(ace6_battery_decode(query, frame, sizeof(frame) - 1, &value) == ACE6_BATT_UNMATCHED);
 		assert(value == INT32_MIN);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-		assert(value == (query == ACE6_BATT_CURRENT ? -samples[query] : samples[query]));
+		assert(value == decoded[query]);
 		make_reply(query, (uint32_t)samples[query], 9, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 		make_reply(query, (uint32_t)INT32_MIN, 0, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 	}
+	uint8_t no_input[ACE6_BATT_BYTES];
+	make_reply(ACE6_USB_IN_STATUS, 0, 0, no_input);
+	int32_t present = 1;
+	assert(ace6_battery_decode(ACE6_USB_ONLINE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
+	assert(ace6_battery_decode(ACE6_USB_IN_STATUS, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present == 0);
 	assert(ace6_battery_coherent(0, 0, 2, 1));
 	assert(ace6_battery_coherent(1, 1, 1, 1));
 	assert(!ace6_battery_coherent(1, 0, 2, 1));

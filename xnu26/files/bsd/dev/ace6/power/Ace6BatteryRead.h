@@ -14,7 +14,7 @@
 enum ace6_battery_query {
 	ACE6_BATT_STATUS, ACE6_BATT_PRESENT, ACE6_BATT_CAPACITY, ACE6_BATT_VOLTAGE,
 	ACE6_BATT_CURRENT, ACE6_BATT_TEMP, ACE6_USB_ONLINE, ACE6_USB_VOLTAGE,
-	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_BATT_QUERY_COUNT,
+	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
@@ -36,6 +36,8 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_USB_VOLTAGE] = { 0x32, 1 },
 	[ACE6_USB_CURRENT] = { 0x32, 3 },
 	[ACE6_USB_TYPE] = { 0x32, 6 },
+	/* Stock PLQ110 USB_IN_STATUS on the non-SOCCP USB GET path. */
+	[ACE6_USB_IN_STATUS] = { 0x32, 0x32 },
 };
 
 static inline uint32_t
@@ -101,6 +103,10 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *v
 	case ACE6_BATT_PRESENT:
 	case ACE6_USB_ONLINE:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
+		break;
+	case ACE6_USB_IN_STATUS:
+		if (raw < 0) return ACE6_BATT_REJECTED;
+		raw = raw != 0;
 		break;
 	case ACE6_BATT_CAPACITY:
 		if (raw < 0 || raw > 10000) return ACE6_BATT_REJECTED;
