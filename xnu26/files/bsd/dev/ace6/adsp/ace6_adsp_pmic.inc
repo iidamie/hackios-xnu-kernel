@@ -1,0 +1,179 @@
+/*
+ * PMIC_RTR_ADSP_APPS, using the LPASS GLINK edge shared with audio and SSC.
+ * Channel state and reply publication are serialized by glink_rx_lock.
+ */
+#define PMIC_CHANNEL "PMIC_RTR_ADSP_APPS"
+#define PMIC_CID 3u
+#define PMIC_INTENT_BYTES 0x200u
+#define PMIC_INITIAL_INTENTS 4u
+#define PMIC_MAX_INTENTS 8u
+
+struct pmic_fragment {
+	uint32_t used, total;
+	uint8_t data[ACE6_BATT_BYTES];
+};
+
+static struct {
+	struct glink_intent_pool intents;
+	struct pmic_fragment fragment[PMIC_MAX_INTENTS];
+	uint64_t intent_retry_at;
+	unsigned advertised, pending_query;
+	uint16_t remote;
+	bool wanted, open_sent, opened, closing, close_sent, close_ack, pending;
+	enum ace6_battery_reply reply;
+	int32_t value;
+} pmic;
+
+static bool
+pmic_advertise_intent(void)
+{
+	uint32_t frame[] = { GLINK_INTENT | (PMIC_CID << 16), 1u, PMIC_INTENT_BYTES, pmic.advertised + 1 };
+	if (!glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, frame, sizeof(frame))) return false;
+	pmic.advertised++;
+	return true;
+}
+
+static bool
+pmic_intent_request(uint32_t size)
+{
+	bool grant = pmic.wanted && !pmic.closing && size && size <= PMIC_INTENT_BYTES &&
+	    pmic.advertised < PMIC_MAX_INTENTS && pmic_advertise_intent();
+	return glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, PMIC_CID, grant);
+}
+
+static void
+pmic_reset_channel(void)
+{
+	while (pmic.intents.head)
+		glink_complete_their_intent(&pmic.intents, pmic.intents.head->id, false);
+	bool wanted = pmic.wanted;
+	memset(&pmic, 0, sizeof(pmic));
+	pmic.wanted = wanted;
+}
+
+static void
+pmic_begin_close(void)
+{
+	pmic.closing = true;
+	pmic.pending = false;
+	if (adsp_hw_up && pmic.open_sent && !pmic.close_sent)
+		pmic.close_sent = glink_send_cmd2(GLINK_CLOSE, PMIC_CID, 0);
+}
+
+static void
+pmic_finish_close(void)
+{
+	if (!pmic.remote && (!pmic.open_sent || pmic.close_ack)) pmic_reset_channel();
+}
+
+static bool
+pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, uint32_t left)
+{
+	if (!id || id > pmic.advertised) return true;
+	struct pmic_fragment frame = pmic.fragment[id - 1];
+	if (command == GLINK_TX_DATA) {
+		frame.used = 0;
+		frame.total = chunk <= sizeof(frame.data) && left <= sizeof(frame.data) - chunk ? chunk + left : 0;
+	}
+	if (frame.total && chunk <= frame.total - frame.used && left == frame.total - frame.used - chunk) {
+		for (uint32_t i = 0; i < chunk; i++)
+			smem_peek(glink_their_q + ((position + 16 + i) % glink_their_q_size),
+			    &frame.data[frame.used + i], 1);
+		frame.used += chunk;
+	} else {
+		frame.total = 0;
+	}
+	if (!left) {
+		/* If the TX ring is full, let the receiver revisit this fragment. */
+		if (!glink_send_cmd2(GLINK_DONE_REUSE, PMIC_CID, id)) return false;
+		if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
+			pmic.reply = ace6_battery_decode(pmic.pending_query, frame.data, frame.total, &pmic.value);
+		}
+		frame.total = 0;
+	}
+	pmic.fragment[id - 1] = frame;
+	return true;
+}
+
+bool
+ace6_adsp_pmic_start(void)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	pmic.wanted = adsp_hw_up;
+	bool started = pmic.wanted;
+	lck_mtx_unlock(&glink_rx_lock);
+	return started;
+}
+
+void
+ace6_adsp_pmic_stop(void)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	pmic.wanted = false;
+	pmic_begin_close();
+	lck_mtx_unlock(&glink_rx_lock);
+}
+
+void
+ace6_adsp_pmic_reconnect(void)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	pmic_begin_close();
+	pmic_finish_close();
+	lck_mtx_unlock(&glink_rx_lock);
+}
+
+int
+ace6_adsp_pmic_send(unsigned query)
+{
+	struct {
+		uint32_t header[4];
+		uint8_t data[ACE6_BATT_BYTES];
+	} frame = { .header = { GLINK_TX_DATA | (PMIC_CID << 16), 0, ACE6_BATT_BYTES, 0 } };
+	if (!ace6_battery_encode(query, frame.data, sizeof(frame.data))) return EINVAL;
+
+	int error = EAGAIN;
+	lck_mtx_lock(&glink_rx_lock);
+	if (!adsp_hw_up || !pmic.wanted) {
+		error = ENXIO;
+	} else if (pmic.closing) {
+		pmic_begin_close();
+	} else if (!pmic.open_sent) {
+		pmic.open_sent = glink_send_open(PMIC_CID, PMIC_CHANNEL);
+	} else if (pmic.opened && pmic.remote && !pmic.pending) {
+		while (pmic.advertised < PMIC_INITIAL_INTENTS && pmic_advertise_intent()) {}
+		if (pmic.advertised && glink_try_take_their_intent(&pmic.intents, sizeof(frame.data), &frame.header[1])) {
+			if (glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, &frame, sizeof(frame))) {
+				pmic.pending = true;
+				pmic.pending_query = query;
+				pmic.reply = ACE6_BATT_UNMATCHED;
+				error = 0;
+			} else {
+				glink_complete_their_intent(&pmic.intents, frame.header[1], true);
+			}
+		} else if (pmic.advertised) {
+			uint64_t now = now_us();
+			if (now >= pmic.intent_retry_at &&
+			    glink_send_cmd2(GLINK_RX_INTENT_REQ, PMIC_CID, sizeof(frame.data)))
+				pmic.intent_retry_at = now + 1000000;
+		}
+	}
+	lck_mtx_unlock(&glink_rx_lock);
+	return error;
+}
+
+int
+ace6_adsp_pmic_result(int32_t *value)
+{
+	int error = EAGAIN;
+	lck_mtx_lock(&glink_rx_lock);
+	if (!adsp_hw_up || !pmic.pending) {
+		error = ENOTCONN;
+	} else if (pmic.reply != ACE6_BATT_UNMATCHED) {
+		error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
+		if (!error) *value = pmic.value;
+		pmic.pending = false;
+	}
+	lck_mtx_unlock(&glink_rx_lock);
+	return error;
+}

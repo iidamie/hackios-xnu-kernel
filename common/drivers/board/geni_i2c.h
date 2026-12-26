@@ -59,6 +59,11 @@ static const struct hakios_geni_i2c_timing hakios_geni_i2c_timings[] = {
 	{ 32000000, 100000, 12, 9, 10, 26 }, { 32000000, 400000, 4, 3, 9, 19 }, { 32000000, 1000000, 2, 3, 5, 15 },
 };
 
+/* Qualcomm i2c-msm-geni selects a separate SCL table for qcom,i2c-hub. */
+static const struct hakios_geni_i2c_timing hakios_geni_i2c_hub_timings[] = {
+	{ 19200000, 100000, 7, 10, 11, 26 }, { 19200000, 400000, 2, 7, 10, 24 }, { 19200000, 1000000, 1, 3, 9, 18 },
+};
+
 struct hakios_geni_i2c {
 	struct hakios_geni_se se;
 	uint32_t        source_hz;      /* the engine's clock, at its preset rate ... */
@@ -84,12 +89,15 @@ static inline const char * __attribute__((unused))
 hakios_geni_i2c_setup(struct hakios_geni_i2c *i2c, uint32_t bus_hz)
 {
 	const struct hakios_geni_i2c_timing *t = NULL;
+	const struct hakios_geni_i2c_timing *table = i2c->se.i2c_hub ? hakios_geni_i2c_hub_timings : hakios_geni_i2c_timings;
+	unsigned entries = i2c->se.i2c_hub ? sizeof(hakios_geni_i2c_hub_timings) / sizeof(*table) :
+	    sizeof(hakios_geni_i2c_timings) / sizeof(*table);
 	const char *wrong;
 
 	i2c->timing = NULL;
-	for (unsigned i = 0; i < sizeof(hakios_geni_i2c_timings) / sizeof(hakios_geni_i2c_timings[0]); i++) {
-		if (hakios_geni_i2c_timings[i].source_hz == i2c->source_hz && hakios_geni_i2c_timings[i].bus_hz == bus_hz) {
-			t = &hakios_geni_i2c_timings[i];
+	for (unsigned i = 0; i < entries; i++) {
+		if (table[i].source_hz == i2c->source_hz && table[i].bus_hz == bus_hz) {
+			t = &table[i];
 		}
 	}
 	if (i2c->se.base == 0) {
@@ -103,6 +111,9 @@ hakios_geni_i2c_setup(struct hakios_geni_i2c *i2c, uint32_t bus_hz)
 	wrong = hakios_geni_se_check(&i2c->se, GENI_SE_I2C);
 	if (wrong != NULL) {
 		return wrong;
+	}
+	if (hakios_geni_se_rd(&i2c->se, GENI_SE_STATUS) & 0x1001) {
+		return GENI_I2C_SAYS_BUSY;
 	}
 	if (!i2c->se.saved) {
 		i2c->found_scl = hakios_geni_se_rd(&i2c->se, GENI_I2C_SCL_COUNTERS);

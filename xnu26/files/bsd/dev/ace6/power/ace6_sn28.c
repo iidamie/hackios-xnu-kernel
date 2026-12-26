@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: MIT */
+/* PLQ110 fuel gauge. The worker owns gauge transactions independently of ADSP and USB. */
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <mach/thread_act.h>
+#include <sys/ace6_battery.h>
+#include <sys/board/input.h>
+#include <vm/memory_types.h>
+#include "board.h"
+#include "Sn28Read.h"
+#include "Sn28Gpio.h"
+#define HAKIOS_MMIO_SYNC
+#define HAKIOS_CC_JOURNAL_SIZE 4
+#include "mmio.h"
+#include "Sn28Geni.h"
+
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
+extern void hakios_tl(const char *, ...) __printflike(1, 2);
+
+/* Stock PLQ110 FDT specifies 7800 mAh at single-cell voltage. The two
+ * series cells add their voltages while carrying the same charge. */
+enum { SN28_PACK_DESIGN_UAH = 3900000 };
+
+static _Atomic bool sn28_stop_requested, sn28_live;
+static _Atomic bool sn28_bus_safe = true;
+
+struct sn28_gpio {
+	vm_offset_t mapping;
+	uint64_t physical;
+	struct xg_gpio pins;
+	struct xg_gpio_io io;
+};
+
+static uint32_t
+sn28_mmio_read(void *context, uint64_t address)
+{
+	struct sn28_gpio *gpio = context;
+	__asm__ volatile("dmb osh" ::: "memory");
+	uint32_t value = *(volatile uint32_t *)(gpio->mapping + address - gpio->physical);
+	__asm__ volatile("dmb osh" ::: "memory");
+	return value;
+}
+
+static int
+sn28_mmio_write(void *context, uint64_t address, uint32_t value)
+{
+	struct sn28_gpio *gpio = context;
+	__asm__ volatile("dmb osh" ::: "memory");
+	*(volatile uint32_t *)(gpio->mapping + address - gpio->physical) = value;
+	__asm__ volatile("dmb osh" ::: "memory");
+	return 1;
+}
+
+static int
+sn28_line_low(void *context, unsigned pin, unsigned low)
+{
+	struct sn28_gpio *gpio = context;
+	return xg_gpio_low(&gpio->io, &gpio->pins, pin, low);
+}
+
+static int
+sn28_line_sample(void *context, unsigned pin)
+{
+	struct sn28_gpio *gpio = context;
+	return xg_gpio_sample(&gpio->io, pin);
+}
+
+static void
+sn28_delay(__unused void *context, unsigned usec)
+{
+	delay_for_interval(usec, NSEC_PER_USEC);
+}
+
+static enum xg_result
+sn28_sample_gpio(struct sn28_gpio *gpio, struct xg_pack *sample)
+{
+	struct xg_bus bus = { gpio, sn28_line_low, sn28_line_sample, sn28_delay };
+	sn28_bus_safe = false;
+	enum xg_result result = xg_gpio_begin(&gpio->io, &gpio->pins);
+	if (!result) result = xg_read_pack(&bus, sample);
+	if (gpio->pins.owned && !xg_gpio_restore(&gpio->io, &gpio->pins)) return XgRestore;
+	sn28_bus_safe = true;
+	return result;
+}
+
+static enum xg_result
+sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, bool announce)
+{
+	const struct xg_gauge_io io = { geni, xg_geni_read, xg_geni_write_mac, sn28_delay };
+	sn28_bus_safe = false;
+	const char *error = xg_geni_begin(geni);
+	if (announce) {
+		if (error) hakios_tl("ace6-sn28: GENI setup: %s\n", error);
+		else hakios_tl("ace6-sn28: GENI hub S1 controller ready 100000 Hz revision=%#x\n",
+		    hakios_geni_se_rd(&geni->i2c.se, GENI_SE_FW_REVISION_RO));
+	}
+	enum xg_result result = error ? XgConfig : xg_gauge_read_pack(&io, sample);
+	bool idle = error || (hakios_geni_se_rd(&geni->i2c.se, SN28_IO_STATUS) & 3) == 3;
+	if (!xg_geni_end(geni) || !idle) return XgRestore;
+	sn28_bus_safe = true;
+	return result;
+}
+
+static void
+sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state),
+		.percent_hundredths = sample->soc * 100,
+		.voltage_uv = sample->pack_mv * 1000,
+		.current_ua = sample->current_ua,
+		.temperature_hundredths = sample->temperature_centi,
+		.present = 1,
+		.external = usb.online,
+		.charge_uah = sample->remaining_mah * 1000,
+		.full_uah = sample->full_mah * 1000,
+		.design_uah = SN28_PACK_DESIGN_UAH,
+		.cycles = sample->cycles,
+		.usb_type = usb.type,
+		.usb_voltage_uv = usb.voltage_uv,
+		.usb_current_ua = usb.current_ua,
+		.cell_voltage_uv = { sample->cell_mv[0] * 1000, sample->cell_mv[1] * 1000 },
+	};
+	hakios_battery_report(&state);
+}
+
+static void
+sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
+{
+	bool hardware = ace6_battery_mode() == ACE6_BATTERY_SN28_GENI;
+	struct xg_geni geni = {
+		.gcc = { .name = "gcc" },
+		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000 },
+	};
+	struct sn28_gpio gpio = {
+		.physical = trunc_page(xg_pin(XgSda)),
+		.io = { &gpio, sn28_mmio_read, sn28_mmio_write },
+	};
+	vm_size_t bytes = round_page(xg_pin(XgScl) + 8) - gpio.physical;
+	unsigned good = 0, failures = 0;
+	int32_t last_online = -2;
+	gpio.mapping = ml_io_map_unmappable(gpio.physical, bytes, VM_WIMG_IO);
+	if (!gpio.mapping) hakios_tl("ace6-sn28: cannot map gauge GPIO\n");
+	bool mapped = gpio.mapping != 0;
+	if (mapped && hardware) {
+		geni.gcc.base = ml_io_map_unmappable(SN28_GCC_BASE, round_page(SN28_GCC_BYTES), VM_WIMG_IO);
+		geni.i2c.se.base = ml_io_map_unmappable(SN28_GENI_BASE, GENI_SE_SIZE, VM_WIMG_IO);
+		for (unsigned pin = 0; pin < 2; pin++) geni.pins[pin] = gpio.mapping + xg_pin(pin) - gpio.physical;
+		mapped = geni.gcc.base && geni.i2c.se.base;
+		if (!mapped) hakios_tl("ace6-sn28: cannot map GENI or GCC\n");
+	}
+	while (mapped && !sn28_stop_requested) {
+		struct xg_pack sample;
+		enum xg_result result = hardware ? sn28_sample_geni(&geni, &sample, !good && failures < 4) :
+		    sn28_sample_gpio(&gpio, &sample);
+		if (!result) {
+			struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
+			sn28_publish(&sample, usb);
+			good++;
+			if (good <= 4 || good % 12 == 0 || last_online != usb.online) {
+				hakios_tl("ace6-sn28: sample=%u cells_mV=%u/%u pack_mV=%u soc=%u current_uA=%d "
+				    "temp_centi=%d usb_online=%d restored=1 backend=%s remaining_mAh=%u full_mAh=%u cycles=%u\n",
+				    good, sample.cell_mv[0],
+				    sample.cell_mv[1], sample.pack_mv, sample.soc, sample.current_ua,
+				    sample.temperature_centi, usb.online, hardware ? "geni" : "gpio",
+				    sample.remaining_mah, sample.full_mah, sample.cycles);
+			}
+			last_online = usb.online;
+		} else {
+			failures++;
+			if (failures <= 4 || failures % 12 == 0 || result == XgRestore) {
+				hakios_tl("ace6-sn28: sample failed result=%u failures=%u safe=%u\n",
+				    result, failures, (unsigned)sn28_bus_safe);
+			}
+			if (result == XgRestore) {
+				if (!hardware && xg_gpio_restore(&gpio.io, &gpio.pins)) sn28_bus_safe = true;
+				hakios_tl("ace6-sn28: stopped after gauge restore error safe=%u\n",
+				    (unsigned)sn28_bus_safe);
+				break;
+			}
+		}
+		assert_wait_timeout((event_t)&sn28_stop_requested, THREAD_UNINT, 5, NSEC_PER_SEC);
+		if (!sn28_stop_requested) thread_block(THREAD_CONTINUE_NULL);
+		else clear_wait(current_thread(), THREAD_AWAKENED);
+	}
+	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
+	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, round_page(SN28_GCC_BYTES));
+	if (gpio.mapping) ml_io_unmap(gpio.mapping, bytes);
+	sn28_live = false;
+	thread_terminate(current_thread());
+}
+
+void
+ace6_sn28_init(void)
+{
+	if (!ace6_battery_is_sn28(ace6_battery_mode()) || sn28_stop_requested ||
+	    !hakios_board_has(HAKIOS_HAS_GPU_A830) || !hakios_board_has(HAKIOS_HAS_TOUCH_S3910)) return;
+	thread_t thread;
+	sn28_live = true;
+	if (kernel_thread_start(sn28_worker, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		sn28_live = false;
+		hakios_tl("ace6-sn28: cannot start gauge worker\n");
+	}
+}
+
+void
+ace6_sn28_stop(void)
+{
+	sn28_stop_requested = true;
+	if (!sn28_live && sn28_bus_safe) return;
+	thread_wakeup((event_t)&sn28_stop_requested);
+	for (unsigned waited = 0; sn28_live && waited < 50; waited++) {
+		delay_for_interval(10, NSEC_PER_MSEC);
+	}
+	hakios_tl("ace6-sn28: stop live=%u safe=%u\n", (unsigned)sn28_live, (unsigned)sn28_bus_safe);
+}
+
+/* Called after the other CPUs have stopped. An interrupted gauge transaction
+ * cannot complete at this point, so require a reset instead of a warm return. */
+bool
+ace6_sn28_can_return(void)
+{
+	return sn28_bus_safe;
+}

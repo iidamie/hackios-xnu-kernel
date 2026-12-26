@@ -62,6 +62,12 @@ def compile_unit(unit, args, config, database):
             flags.extend(("-include", str(BOARD / "wifi/K90Namespace.h")))
     if unit in {"bsd/dev/board/drivers.c", "loader_return.c"}:
         flags.append(f"-I{SOURCE / 'bsd'}")
+    if unit in {"common/drivers/board/battery.c", "bsd/dev/ace6/power/ace6_battery.c",
+                "bsd/dev/ace6/power/ace6_sn28.c"}:
+        flags.extend(("-include", "stdbool.h", "-include", "sys/types.h",
+                      "-include", str(COMMON / "include/board/input.h")))
+    if path.name == "ace6_sn28.c":
+        flags.extend((f"-I{BOARD / 'power'}", "-iquote", str(COMMON / "drivers/board")))
     for option, name in (
         (args.full_performance, "ACE6_FULL_PERFORMANCE"),
         (args.wifi_source, "ACE6_WIFI"),

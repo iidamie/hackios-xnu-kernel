@@ -13,6 +13,7 @@
 #include <sys/errno.h>
 #include "ace6_adsp_dma.h"
 #include "ace6_adsp_glink.h"
+#include "ace6_adsp_pmic.h"
 #include "ace6_adsp_services.h"
 
 extern const uint8_t *ace6_image_file(const char *, const char *, uint64_t *, int *);
@@ -386,6 +387,7 @@ static void glink_qrtr_announce_intents(void)
 
 #include "ace6_adsp_gpr.inc"
 #include "fastrpc/ace6_adsp_fastrpc.inc"
+#include "ace6_adsp_pmic.inc"
 
 static void glink_poll_rx(void)
 {
@@ -409,8 +411,9 @@ static void glink_poll_rx(void)
 		bool gpr = cid != 0 && cid == glink_gpr_their_cid;
 		bool router = cid != 0 && cid == qrtr_remote_cid;
 		bool rpc = cid != 0 && cid == frpc_remote_cid;
+		bool charger = cid != 0 && cid == pmic.remote;
 		struct glink_intent_pool *intents = gpr ? &glink_gpr_intents : router ? &glink_qrtr_intents :
-		    rpc ? &frpc_intents : NULL;
+		    rpc ? &frpc_intents : charger ? &pmic.intents : NULL;
 		uint32_t step = 8;
 		if (cmd == GLINK_VERSION) {
 			glink_send_cmd2(GLINK_VERSION_ACK, MIN(cid, 1), w1 & 1u);
@@ -419,6 +422,7 @@ static void glink_poll_rx(void)
 			step += roundup(length, 8);
 			if (step > available) break;
 			if (cid && (length == sizeof("adsp_apps") || length == sizeof("IPCRTR") ||
+			    (pmic.wanted && length == sizeof(PMIC_CHANNEL)) ||
 			    (frpc_enabled && length == sizeof(FRPC_CHAN)))) {
 				char name[sizeof(FRPC_CHAN)] = {0};
 				for (uint32_t i = 0; i < length; i++) {
@@ -437,6 +441,10 @@ static void glink_poll_rx(void)
 					if (!glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) break;
 					frpc_remote_cid = cid;
 					frpc_wake_worker();
+				} else if (pmic.wanted && !pmic.closing && length == sizeof(PMIC_CHANNEL) &&
+				    memcmp(name, PMIC_CHANNEL, length) == 0 && (!pmic.remote || pmic.remote == cid)) {
+					if (!glink_send_cmd2(GLINK_OPEN_ACK, cid, 0)) break;
+					pmic.remote = cid;
 				}
 			}
 		} else if (!gpr_closing && cmd == GLINK_OPEN_ACK && cid && cid == glink_gpr_our_cid) {
@@ -448,6 +456,11 @@ static void glink_poll_rx(void)
 		} else if (cmd == GLINK_OPEN_ACK && cid == FRPC_CID && frpc_open_sent) {
 			frpc_open_ack = true;
 			frpc_wake_worker();
+		} else if (cmd == GLINK_OPEN_ACK && cid == PMIC_CID && pmic.open_sent && !pmic.closing) {
+			pmic.opened = true;
+		} else if (cmd == GLINK_CLOSE_ACK && cid == PMIC_CID && pmic.close_sent) {
+			pmic.close_ack = true;
+			pmic_finish_close();
 		} else if (cmd == GLINK_CLOSE_ACK && cid == FRPC_CID) {
 			frpc_close_ack = true;
 		} else if (cmd == GLINK_CLOSE) {
@@ -464,6 +477,11 @@ static void glink_poll_rx(void)
 				qrtr_ready = false;
 				qrtr_remote_cid = 0;
 			}
+			if (charger) {
+				pmic.remote = 0;
+				pmic_begin_close();
+				pmic_finish_close();
+			}
 		} else if (gpr_closing && cmd == GLINK_CLOSE_ACK && cid && cid == glink_gpr_our_cid) {
 			gpr_close_ack = true;
 		} else if (cmd == GLINK_INTENT) {
@@ -478,7 +496,9 @@ static void glink_poll_rx(void)
 		} else if (cmd == GLINK_RX_INTENT_REQ) {
 			/* The graph's incoming events fit the eight resident 2 KiB intents. */
 			if (rpc) frpc_intent_request(w1);
-			else glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, cid, 0);
+			else if (charger) {
+				if (!pmic_intent_request(w1)) break;
+			} else glink_send_cmd2(GLINK_RX_INTENT_REQ_ACK, cid, 0);
 		} else if (cmd == GLINK_RX_DONE || cmd == GLINK_DONE_REUSE) {
 			if (intents) glink_complete_their_intent(intents, w1, cmd == GLINK_DONE_REUSE);
 			if (rpc && cmd == GLINK_DONE_REUSE) frpc_wake_worker();
@@ -490,6 +510,7 @@ static void glink_poll_rx(void)
 			step = 16 + roundup(chunk, 8);
 			if (step > available) break;
 			if (rpc) frpc_receive(cmd, w1, r, chunk, left);
+			if (charger && !pmic_receive(cmd, w1, r, chunk, left)) break;
 			if (gpr && w1 >= 1 && w1 <= 8) {
 				if (cmd == GLINK_TX_DATA) {
 					gpr_rx.used = 0;
@@ -635,6 +656,10 @@ ace6_adsp_glink_close(void)
 {
 	adsp_hw_up = false;
 	adsp_doorbell_unwatch();
+	lck_mtx_lock(&glink_rx_lock);
+	pmic.wanted = false;
+	pmic_reset_channel();
+	lck_mtx_unlock(&glink_rx_lock);
 	qrtr_ready = false;
 	if (qrtr_attached) ace6_qrtr_attach_node(ACE6_ADSP_QRTR_NODE, NULL);
 	while (glink_gpr_intents.head) {

@@ -15,7 +15,7 @@ The device-owned implementation uses register/protocol facts; the GPL reference
 files remain outside this repository and are not embedded in the generated
 driver. No binary firmware is added.
 
-`Sn28Read.h` fixes the 7-bit address to 0x55 and permits only standard read-word
+The V52/V53 path fixes the 7-bit address to 0x55 and uses only standard read-word
 transactions for temperature (0x06), voltage (0x08), flags (0x0a), current
 (0x0c) and SOC (0x2c). There is no API for data writes, manufacturer access,
 unseal, authentication, firmware/calibration/NVM changes, or charger control.
@@ -105,3 +105,23 @@ Native tests add 20 ABI/units/sign/range/atomic-output cases and two USB cases,
 for 565 cases total. The actual linked USB-worker call to `Ace6PowerReport`
 was verified. The test establishes one visible percentage match, not visible
 tracking across SOC changes, charging/adapter status or long-run reliability.
+
+## 23G90 dual-cell gauge
+
+The dedicated SN28Z729 worker samples every five seconds and restores the
+bus resources before publishing. The fixed `DA_STATUS1`
+transaction selects `0x0071` at `0x3e`, waits 1 ms after STOP, then reads the
+two-byte echo and two little-endian cell voltages. An echo mismatch retries
+the transaction after 2 ms, up to three times. Pack voltage and SOC come
+from separate standard words. The earlier PMIC-only mode remains `ace6_battmgr=1`.
+
+`--battery-telemetry` selects `ace6_battmgr=3` and the PLQ110 QUP hub S1
+controller at `0x984000`. It applies the stock 100 kHz hub timing and GPIO66/67
+mux for each sample, then releases the controller and its resource votes.
+`--battery-gpio` explicitly selects `ace6_battmgr=2` for comparison.
+
+`HakiosBattery` publishes `Voltage` for the pack and `Ace6Cell1Voltage` and
+`Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
+`CurrentCapacity` out of 100. PMIC GLINK supplies USB telemetry only in
+both SN28 modes. `Ace6USBStateKnown` indicates whether the USB snapshot is current,
+and `Ace6ChargingStateKnown` is false pending a verified charge-state source.

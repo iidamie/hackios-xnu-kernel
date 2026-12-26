@@ -46,6 +46,7 @@ struct hakios_battery_state {
 	int32_t usb_type;
 	int32_t usb_voltage_uv, usb_current_ua;
 	int32_t minutes_to_empty, minutes_to_full;      /* -1 not known or not what is happening, -2 not to be said */
+	int32_t cell_voltage_uv[2];
 };
 
 extern "C" void HakiosBatteryReport(const void * state, unsigned size);
@@ -58,6 +59,7 @@ public:
 	void report(const struct hakios_battery_state * b);
 
 private:
+	bool reportedCells = false;
 	void number(const char * key, long long value);
 	void flag(const char * key, bool value);
 	void object(const char * key, OSObject * value);
@@ -123,15 +125,25 @@ void
 HakiosBattery::report(const struct hakios_battery_state * b)
 {
 	int percent = (b->percent_hundredths + 50) / 100;
-	bool charging = b->external && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
+	bool external = b->external > 0;
+	bool charging = external && b->status == 1;            /* POWER_SUPPLY_STATUS_CHARGING */
+	bool cell_measurements = b->cell_voltage_uv[0] > 0 && b->cell_voltage_uv[1] > 0;
+	bool gauge_capacities = cell_measurements && b->full_uah > 0;
 
 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	setBatteryInstalled(b->present != 0);
-	setExternalConnected(b->external != 0);
-	setExternalChargeCapable(b->external != 0);
+	setExternalConnected(external);
+	setExternalChargeCapable(external);
 	setIsCharging(charging);
-	flag("FullyCharged", b->external && (b->status == 4 || percent == 100));    /* POWER_SUPPLY_STATUS_FULL */
-	flag("AppleRawExternalConnected", b->external != 0);
+	flag("FullyCharged", external && (b->status == 4 || (!cell_measurements && percent == 100)));
+	flag("AppleRawExternalConnected", external);
+	if (cell_measurements || reportedCells) {
+		number("Ace6Cell1Voltage", b->cell_voltage_uv[0] / 1000);
+		number("Ace6Cell2Voltage", b->cell_voltage_uv[1] / 1000);
+		flag("Ace6USBStateKnown", cell_measurements && b->external >= 0);
+		flag("Ace6ChargingStateKnown", cell_measurements && b->status != 0);
+	}
+	reportedCells = cell_measurements;
 	setCurrentCapacity((unsigned) percent);
 	setMaxCapacity(100);
 	/* (the DSP's numbers are signed: one below zero, as a gauge that has not settled may give, is none for powerd, not a
@@ -140,7 +152,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	setAmperage(b->current_ua / 1000);
 	number("InstantAmperage", b->current_ua / 1000);
 	number("Temperature", b->temperature_hundredths);
-	if (b->charge_uah > 0) {
+	if (gauge_capacities || b->charge_uah > 0) {
 		number("AppleRawCurrentCapacity", b->charge_uah / 1000);
 	}
 	if (b->full_uah > 0) {
@@ -150,7 +162,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	if (b->design_uah > 0) {
 		number("DesignCapacity", b->design_uah / 1000);
 	}
-	if (b->cycles > 0) {
+	if (gauge_capacities || b->cycles > 0) {
 		setCycleCount((unsigned) b->cycles);
 	}
 	if (b->minutes_to_empty >= -1 && b->minutes_to_full >= -1) {
@@ -160,7 +172,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		number("AvgTimeToFull", b->minutes_to_full >= 0 ? b->minutes_to_full : 65535);
 	}
 
-	if (b->external) {
+	if (external) {
 		OSDictionary * adapter = OSDictionary::withCapacity(6);
 		/* (as the battery's voltage: below zero is none, not a number near 2^64 once cast) */
 		long long mv = b->usb_voltage_uv > 0 ? b->usb_voltage_uv / 1000 : 0;
@@ -240,7 +252,8 @@ HakiosBatteryReport(const void * state, unsigned size)
 		made->registerService();
 		battery = made;
 		IOLog("HakiosBattery: the battery's power source is up: %d%%, %s\n", (b->percent_hundredths + 50) / 100,
-		    b->external ? (b->status == 1 ? "charging" : "on a charger, not charging") : "not on a charger");
+		    b->external < 0 ? "USB supply unknown" : !b->external ? "not on a charger" :
+		    b->status == 1 ? "charging" : b->status == 0 ? "charging state unknown" : "on a charger, not charging");
 		return;
 	}
 	battery->report(b);

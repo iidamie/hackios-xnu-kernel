@@ -1,19 +1,33 @@
 // SPDX-License-Identifier: MIT
-// Device-owned, fixed-address read-word protocol. No data/control writes,
-// unseal, manufacturer-access, authentication, calibration or charger commands.
+// Fixed-address gauge telemetry. The only extended command is DA_STATUS1.
 #ifndef ACE6_SN28_READ_H
 #define ACE6_SN28_READ_H
+#include <stdbool.h>
 #include <stdint.h>
-enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore,XgData,XgRegister};
+enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore,XgData,XgRegister,XgEcho};
 enum {XgSda,XgScl};
+enum {XgAddress = 0x55, XgWriteAddress = XgAddress << 1, XgReadAddress = XgWriteAddress | 1,
+ XgMac = 0x3e, XgDaStatus1 = 0x0071};
+enum { XgRemainingCapacity = 0x10, XgFullCapacity = 0x12, XgCycleCount = 0x2a };
 struct xg_bus {void *ctx;int (*low)(void *,unsigned,unsigned);int (*sample)(void *,unsigned);void (*delay)(void *,unsigned);};
-static int xg_register_allowed(unsigned r){return r==6||r==8||r==10||r==12||r==44;}
+struct xg_gauge_io {
+ void *ctx;
+ enum xg_result (*read)(void *, unsigned, uint8_t *, unsigned);
+ enum xg_result (*write_mac)(void *);
+ void (*delay)(void *, unsigned);
+};
+static int xg_register_allowed(unsigned r){
+ return r==6||r==8||r==10||r==12||r==44||r==XgRemainingCapacity||r==XgFullCapacity||r==XgCycleCount;
+}
 static enum xg_result xg_clock_high(struct xg_bus *b){
  if(!b->low(b->ctx,XgScl,0))return XgIo;
  for(unsigned n=0;n<1000;n++){int v=b->sample(b->ctx,XgScl);if(v<0)return XgIo;if(v)return XgOk;b->delay(b->ctx,1);}return XgClock;
 }
-static enum xg_result xg_start(struct xg_bus *b){
- if(!b->low(b->ctx,XgSda,0))return XgIo;enum xg_result r=xg_clock_high(b);if(r)return r;
+static enum xg_result xg_start(struct xg_bus *b, bool repeated){
+ if(!b->low(b->ctx,XgSda,0))return XgIo;
+ // After the register ACK, keep SCL low for Standard-mode tLOW before releasing it.
+ if(repeated)b->delay(b->ctx,5);
+ enum xg_result r=xg_clock_high(b);if(r)return r;
  int v=b->sample(b->ctx,XgSda);if(v<0)return XgIo;if(!v)return XgBusy;
  b->delay(b->ctx,5);if(!b->low(b->ctx,XgSda,1))return XgIo;b->delay(b->ctx,5);
  return b->low(b->ctx,XgScl,1)?XgOk:XgIo;
@@ -48,19 +62,154 @@ static enum xg_result xg_receive(struct xg_bus *b,unsigned nack,uint8_t *out){
  if(!b->low(b->ctx,XgScl,1)||!b->low(b->ctx,XgSda,0))return XgIo;
  *out=(uint8_t)value;return XgOk;
 }
-static enum xg_result xg_read_word(struct xg_bus *b,unsigned reg,uint16_t *out){
- if(!b||!out||!b->low||!b->sample||!b->delay)return XgIo;
- if(!xg_register_allowed(reg))return XgRegister;
- enum xg_result r=xg_start(b);if(r)return r;
- uint8_t lo=0,hi=0;
- if(!(r=xg_send(b,0xaa))&&!(r=xg_send(b,reg))&&!(r=xg_start(b))&&
-    !(r=xg_send(b,0xab))&&!(r=xg_receive(b,0,&lo)))r=xg_receive(b,1,&hi);
- // Never generate STOP after losing arbitration to another master.
- if(r!=XgArbitration&&r!=XgBusy){enum xg_result stop=xg_stop(b);if(!r)r=stop;}
- if(!r)*out=(uint16_t)(lo|((uint16_t)hi<<8));return r;
+static inline enum xg_result
+xg_finish(struct xg_bus *bus, enum xg_result result)
+{
+ // Never generate STOP if the bus belongs to another master.
+ if (result == XgArbitration || result == XgBusy) return result;
+ enum xg_result stopped = xg_stop(bus);
+ return result ? result : stopped;
+}
+
+// SMBus I2C block reads have a fixed byte count and no prefixed length byte.
+static inline enum xg_result
+xg_read_bytes(struct xg_bus *bus, unsigned reg, uint8_t *data, unsigned count)
+{
+ enum xg_result result = xg_start(bus, false);
+ if (result) return result;
+ if (!(result = xg_send(bus, XgWriteAddress)) && !(result = xg_send(bus, reg)) &&
+     !(result = xg_start(bus, true)) && !(result = xg_send(bus, XgReadAddress))) {
+  for (unsigned index = 0; index < count && !result; index++) {
+   result = xg_receive(bus, index == count - 1, &data[index]);
+  }
+ }
+ return xg_finish(bus, result);
+}
+
+static inline uint16_t
+xg_le16(const uint8_t *data)
+{
+ return (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
+}
+
+static inline enum xg_result
+xg_gauge_read_word(const struct xg_gauge_io *io, unsigned reg, uint16_t *out)
+{
+ if (!xg_register_allowed(reg)) return XgRegister;
+ uint8_t data[2];
+ enum xg_result result = io->read(io->ctx, reg, data, sizeof(data));
+ if (!result) *out = xg_le16(data);
+ return result;
+}
+
+static inline enum xg_result
+xg_gpio_read(void *ctx, unsigned reg, uint8_t *data, unsigned count)
+{
+ return xg_read_bytes(ctx, reg, data, count);
+}
+
+static inline enum xg_result
+xg_gpio_write_mac(void *ctx)
+{
+ struct xg_bus *bus = ctx;
+ enum xg_result result = xg_start(bus, false);
+ if (result) return result;
+ if (!(result = xg_send(bus, XgWriteAddress)) && !(result = xg_send(bus, XgMac)) &&
+     !(result = xg_send(bus, XgDaStatus1 & 0xff))) {
+  result = xg_send(bus, XgDaStatus1 >> 8);
+ }
+ return xg_finish(bus, result);
+}
+
+static inline void
+xg_gpio_delay(void *ctx, unsigned usec)
+{
+ struct xg_bus *bus = ctx;
+ bus->delay(bus->ctx, usec);
+}
+
+static inline enum xg_result
+xg_gauge_read_cells(const struct xg_gauge_io *io, uint16_t cells[2])
+{
+ // OnePlus's extended command uses Write Word, STOP, 1 ms, then a six-byte read.
+ for (unsigned attempt = 0; attempt < 4; attempt++) {
+  if (attempt) io->delay(io->ctx, 2000);
+  enum xg_result result = io->write_mac(io->ctx);
+  if (result) return result;
+
+  io->delay(io->ctx, 1000);
+  uint8_t data[6];
+  result = io->read(io->ctx, XgMac, data, sizeof(data));
+  if (result) return result;
+  if (xg_le16(data) != XgDaStatus1) continue;
+  cells[0] = xg_le16(data + 2);
+  cells[1] = xg_le16(data + 4);
+  return XgOk;
+ }
+ return XgEcho;
+}
+
+static inline enum xg_result
+xg_read_word(struct xg_bus *bus, unsigned reg, uint16_t *out)
+{
+ if (!bus || !out || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ const struct xg_gauge_io io = {bus, xg_gpio_read, xg_gpio_write_mac, xg_gpio_delay};
+ return xg_gauge_read_word(&io, reg, out);
+}
+
+static inline enum xg_result
+xg_read_cells(struct xg_bus *bus, uint16_t cells[2])
+{
+ if (!bus || !cells || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ const struct xg_gauge_io io = {bus, xg_gpio_read, xg_gpio_write_mac, xg_gpio_delay};
+ return xg_gauge_read_cells(&io, cells);
 }
 struct xg_raw {uint16_t temperature,voltage,flags,current,soc;};
-static int xg_raw_valid(const struct xg_raw *r){
+static inline int xg_raw_valid(const struct xg_raw *r){
  return r->temperature>=2331&&r->temperature<=3731&&r->voltage>=4000&&r->voltage<=10000&&r->soc<=100;
+}
+
+struct xg_pack {
+ uint16_t cell_mv[2], pack_mv, soc;
+ uint16_t remaining_mah, full_mah, cycles;
+ int32_t temperature_centi, current_ua;
+};
+
+static inline enum xg_result
+xg_gauge_read_pack(const struct xg_gauge_io *io, struct xg_pack *out)
+{
+ struct xg_raw raw = {0};
+ struct xg_pack pack = {0};
+ enum xg_result result = xg_gauge_read_cells(io, pack.cell_mv);
+ if (!result) result = xg_gauge_read_word(io, 0x08, &raw.voltage);
+ if (!result) result = xg_gauge_read_word(io, 0x2c, &raw.soc);
+ if (!result) result = xg_gauge_read_word(io, 0x06, &raw.temperature);
+ if (!result) result = xg_gauge_read_word(io, 0x0c, &raw.current);
+ if (result) return result;
+ if (!xg_raw_valid(&raw) || pack.cell_mv[0] < 1000 || pack.cell_mv[0] > 5000 ||
+     pack.cell_mv[1] < 1000 || pack.cell_mv[1] > 5000) return XgData;
+
+ // SN28 thresholds from the OnePlus gauge HAL. Zero RM and cycle count are valid.
+ result = xg_gauge_read_word(io, XgRemainingCapacity, &pack.remaining_mah);
+ if (!result) result = xg_gauge_read_word(io, XgFullCapacity, &pack.full_mah);
+ if (!result) result = xg_gauge_read_word(io, XgCycleCount, &pack.cycles);
+ if (result) return result;
+ if (pack.remaining_mah > 12000 || pack.full_mah < 10 || pack.full_mah > 12000 ||
+     pack.cycles > 5000) return XgData;
+
+ pack.pack_mv = raw.voltage;
+ pack.soc = raw.soc;
+ pack.temperature_centi = ((int32_t)raw.temperature - 2731) * 10;
+ pack.current_ua = (raw.current & 0x8000 ? (int32_t)raw.current - 0x10000 : raw.current) * 1000;
+ *out = pack;
+ return XgOk;
+}
+
+static inline enum xg_result
+xg_read_pack(struct xg_bus *bus, struct xg_pack *out)
+{
+ if (!bus || !out || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ const struct xg_gauge_io io = {bus, xg_gpio_read, xg_gpio_write_mac, xg_gpio_delay};
+ return xg_gauge_read_pack(&io, out);
 }
 #endif

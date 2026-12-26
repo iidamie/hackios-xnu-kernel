@@ -1,0 +1,177 @@
+/* SPDX-License-Identifier: MIT */
+/* Host regression for the PLQ110 wire codec and GLINK channel. */
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include "../../xnu26/files/bsd/dev/ace6/adsp/ace6_adsp_pmic.h"
+
+enum { GLINK_CLOSE = 3, GLINK_INTENT = 5, GLINK_RX_INTENT_REQ = 7,
+	GLINK_RX_INTENT_REQ_ACK = 8, GLINK_TX_DATA = 9, GLINK_TX_DATA_CONT = 12, GLINK_DONE_REUSE = 14 };
+struct glink_remote_intent { uint32_t id; };
+struct glink_intent_pool { struct glink_remote_intent *head; };
+static struct glink_remote_intent peer = { 42 };
+static bool adsp_hw_up, blocked, available, reused;
+static int glink_rx_lock;
+static uint32_t glink_our_q, glink_our_q_size = 1024, glink_tx_write_pos;
+static uint32_t glink_their_q, glink_their_q_size = 64;
+static uint8_t incoming[64], outgoing[64];
+static unsigned sent_count;
+static uint64_t clock_us;
+
+static uint64_t now_us(void) { return clock_us; }
+static void lck_mtx_lock(int *lock) { assert(!(*lock)++); }
+static void lck_mtx_unlock(int *lock) { assert(--(*lock) == 0); }
+static void
+smem_peek(uint32_t offset, void *data, uint32_t bytes)
+{
+	assert(offset + bytes <= sizeof(incoming));
+	memcpy(data, incoming + offset, bytes);
+}
+
+static bool
+glink_q_write(uint32_t queue, uint32_t size, uint32_t *position, const void *data, uint32_t bytes)
+{
+	assert(queue == glink_our_q && size == glink_our_q_size && position == &glink_tx_write_pos);
+	assert(bytes <= sizeof(outgoing));
+	if (blocked) return false;
+	sent_count++;
+	memcpy(outgoing, data, bytes);
+	return true;
+}
+
+static bool
+glink_send_cmd2(uint16_t cmd, uint16_t cid, uint32_t value)
+{
+	uint32_t words[] = { cmd | (uint32_t)cid << 16, value };
+	return glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, words, sizeof(words));
+}
+
+static bool
+glink_send_open(uint16_t cid, const char *name)
+{
+	assert(cid == 3 && strcmp(name, "PMIC_RTR_ADSP_APPS") == 0);
+	return !blocked;
+}
+
+static void
+glink_complete_their_intent(struct glink_intent_pool *pool, uint32_t id, bool reuse)
+{
+	assert(pool->head == &peer && id == peer.id);
+	available = reused = reuse;
+	if (!reuse) pool->head = NULL;
+}
+
+static bool
+glink_try_take_their_intent(struct glink_intent_pool *pool, uint32_t size, uint32_t *id)
+{
+	assert(size == ACE6_BATT_BYTES);
+	if (!pool->head || !available) return false;
+	available = false;
+	*id = peer.id;
+	return true;
+}
+
+#include "../../xnu26/files/bsd/dev/ace6/adsp/ace6_adsp_pmic.inc"
+
+static void
+make_reply(unsigned query, uint32_t value, uint32_t result, uint8_t *frame)
+{
+	assert(ace6_battery_encode(query, frame, ACE6_BATT_BYTES));
+	ace6_battery_put(frame + 12, ace6_battery_properties[query].property);
+	ace6_battery_put(frame + 16, value);
+	ace6_battery_put(frame + 20, result);
+}
+
+static void
+test_codec(void)
+{
+	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 6 };
+	const int32_t samples[] = { 1, 1, 4750, 3880000, -212000, -125, 1, 5000000, 500000, 1 };
+	for (unsigned query = 0; query < ACE6_BATT_QUERY_COUNT; query++) {
+		uint8_t frame[ACE6_BATT_BYTES];
+		assert(ace6_battery_encode(query, frame, sizeof(frame)));
+		assert(ace6_battery_word(frame) == 32778 && ace6_battery_word(frame + 4) == 1);
+		assert(ace6_battery_word(frame + 8) == (query < ACE6_USB_ONLINE ? 0x30u : 0x32u));
+		assert(ace6_battery_word(frame + 12) == 0 && ace6_battery_word(frame + 16) == ids[query]);
+		assert(ace6_battery_word(frame + 20) == 0);
+		int32_t value = INT32_MIN;
+		make_reply(query, (uint32_t)samples[query], 0, frame);
+		assert(ace6_battery_decode(query, frame, sizeof(frame) - 1, &value) == ACE6_BATT_UNMATCHED);
+		assert(value == INT32_MIN);
+		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+		assert(value == (query == ACE6_BATT_CURRENT ? -samples[query] : samples[query]));
+		make_reply(query, (uint32_t)samples[query], 9, frame);
+		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
+		make_reply(query, (uint32_t)INT32_MIN, 0, frame);
+		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
+	}
+	assert(ace6_battery_coherent(0, 0, 2, 1));
+	assert(ace6_battery_coherent(1, 1, 1, 1));
+	assert(!ace6_battery_coherent(1, 0, 2, 1));
+	assert(!ace6_battery_coherent(0, 0, 1, 1));
+}
+
+static void
+test_channel(void)
+{
+	int32_t value = 0;
+	assert(!ace6_adsp_pmic_start());
+	assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == ENXIO);
+	adsp_hw_up = true;
+	assert(ace6_adsp_pmic_start());
+	assert(ace6_adsp_pmic_send(ACE6_BATT_QUERY_COUNT) == EINVAL);
+	assert(ace6_adsp_pmic_send(ACE6_BATT_CAPACITY) == EAGAIN && pmic.open_sent);
+	pmic.opened = true;
+	pmic.remote = 17;
+	assert(ace6_adsp_pmic_send(ACE6_BATT_CAPACITY) == EAGAIN);
+	assert(pmic.advertised == PMIC_INITIAL_INTENTS && sent_count == PMIC_INITIAL_INTENTS + 1);
+	assert(ace6_battery_word(outgoing) == (GLINK_RX_INTENT_REQ | (PMIC_CID << 16)));
+	assert(ace6_adsp_pmic_send(ACE6_BATT_CAPACITY) == EAGAIN && sent_count == PMIC_INITIAL_INTENTS + 1);
+	assert(pmic_intent_request(PMIC_INTENT_BYTES + 1) && ace6_battery_word(outgoing + 4) == 0);
+	assert(pmic_intent_request(PMIC_INTENT_BYTES) && ace6_battery_word(outgoing + 4) == 1);
+	pmic.intents.head = &peer;
+	available = true;
+	blocked = true;
+	assert(ace6_adsp_pmic_send(ACE6_BATT_CAPACITY) == EAGAIN && available && reused);
+	blocked = false;
+	assert(!ace6_adsp_pmic_send(ACE6_BATT_CAPACITY));
+	assert(ace6_battery_word(outgoing + 4) == peer.id);
+	assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == EAGAIN && pmic.pending);
+	make_reply(ACE6_BATT_PRESENT, 1, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 24, 0));
+	assert(ace6_adsp_pmic_result(&value) == EAGAIN);
+	make_reply(ACE6_BATT_CAPACITY, 4750, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 12, 12));
+	memcpy(incoming + 16, incoming + 28, 12);
+	blocked = true;
+	assert(!pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 12, 0));
+	assert(ace6_adsp_pmic_result(&value) == EAGAIN);
+	blocked = false;
+	assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 12, 0));
+	assert(!ace6_adsp_pmic_result(&value) && value == 4750);
+	available = true;
+	assert(!ace6_adsp_pmic_send(ACE6_BATT_STATUS));
+	ace6_adsp_pmic_reconnect();
+	assert(pmic.closing && pmic.close_sent && ace6_adsp_pmic_result(&value) == ENOTCONN);
+	make_reply(ACE6_BATT_STATUS, 1, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 24, 0));
+	pmic.close_ack = true;
+	pmic_finish_close();
+	assert(pmic.closing);
+	pmic.remote = 0;
+	pmic_finish_close();
+	assert(pmic.wanted && !pmic.opened && !pmic.intents.head && !pmic.pending);
+	assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == EAGAIN && pmic.open_sent);
+	ace6_adsp_pmic_stop();
+	assert(!pmic.wanted && ace6_adsp_pmic_send(ACE6_BATT_STATUS) == ENXIO);
+}
+
+int
+main(void)
+{
+	test_codec();
+	test_channel();
+	puts("PLQ110 PMIC GET codec, GLINK intents, fragmented replies, late replies, and channel close passed");
+	return 0;
+}

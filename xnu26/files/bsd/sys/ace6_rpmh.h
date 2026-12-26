@@ -52,13 +52,15 @@ bool ace6_rpmh_bcm_vote(const char *name, uint64_t bw_bytes_per_sec, uint32_t ra
 #define ACE6_RPMH_CLIENT_UFS        2u
 #define ACE6_RPMH_CLIENT_ADSP       3u
 #define ACE6_RPMH_CLIENT_ADSP_CRYPTO 4u
-#define ACE6_RPMH_CLIENTS           5u
+#define ACE6_RPMH_CLIENT_SN28       5u
+#define ACE6_RPMH_CLIENTS           6u
 bool ace6_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level);
 bool ace6_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive);
 struct ace6_rpmh_bcm_vote {
  const char *name;
  uint32_t x, y;
  bool keepalive;
+ uint32_t keepalive_mask;  /* BCMs with an enable mask keep this floor in Y only. */
 };
 enum ace6_rpmh_bcm_result {
  ACE6_RPMH_BCM_NOT_SUBMITTED,

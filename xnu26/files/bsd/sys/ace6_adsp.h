@@ -20,6 +20,7 @@ struct ace6_adsp_client {
 
 extern const struct ace6_adsp_client ace6_adsp_audio_client;
 extern const struct ace6_adsp_client ace6_adsp_motion_client;
+extern const struct ace6_adsp_client ace6_adsp_battery_client;
 
 void ace6_adsp_init(const struct ace6_adsp_client *const *clients, unsigned count);
 void ace6_adsp_stop(void);

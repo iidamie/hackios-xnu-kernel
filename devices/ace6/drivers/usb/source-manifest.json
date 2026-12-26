@@ -1,6 +1,6 @@
 {
   "output": "drivers/usb/hakios.ace6_usb.c",
-  "output_sha256": "3d15d650582d0a35527ed7c4408445a802e1c35e6ce984f0d781c4a28a7e5d66",
+  "output_sha256": "b1f178cd0f732bb800fa5a7b2ecbae208df5abb4716f2c30025381c6c718d8af",
   "inputs": {
     "usb/UefiShim.h": "9a5fb23f94772bee0d7943ef79123f821255e58b138e68cbba845a222c94f24f",
     "usb/UsbDmaPool.h": "24c60c5675555a97d81bf058d559c1d9e8384d429c889f55adc093c25eaa1c3b",
@@ -10,7 +10,7 @@
     "uefi/files/ace6UsbPkg/Include/UsbWrapper.h": "4714476f2b2796a1cad48a75bc6b7fc1a575082da7979ae9c7a31d5c822a5139",
     "uefi/files/ace6UsbPkg/Include/UsbCoreReset.h": "397f8489892be92c32ed84b70c05eb89c110246334bdfd8d638ab51643aa201b",
     "uefi/files/ace6UsbPkg/Include/UsbRamContract.h": "e24fd7200acab82bc2f595177f57b33a9039302eb683a4baa405a7810c8aaa14",
-    "power/Sn28Read.h": "5e2dbeaa1aeddba999ac50126294e43559f1d2feb06f7addba3f17cbcb88ac6c",
+    "power/Sn28Read.h": "e6fcd020aecf34f26a7a6f0c841250f396002c3c3e9b0541308aac758e33476a",
     "power/Sn28Gpio.h": "35f9587a08285a5ef632cfac879a26a38d335bf9b58868593f65528ae2800b7c",
     "power/PowerSourceContract.h": "2d9053edf8c907d4909f868e21462f290fd624800ddc82d44e383f6a67cc87e1",
     "power/ThermalLayout.h": "b1404d235281b992b96a926c065562505584edea7cb5772cdffb882ede2e915f",
@@ -27,7 +27,7 @@
     "power/XnuThermal.inc": "e05834089bbf67d034b1a6dd2a7195395def8267701cc6544ad943fa2bf82589",
     "power/XnuAdspObserve.inc": "2874add28efce3a6221ac569ed14f76d63ee97eaacaab73763edb75e5eb15058",
     "power/XnuAdspFirmware.inc": "1007f2e59455356a65e8d565265e1baaf0a0880194eb76ca341fbfe22e3144e5",
-    "power/XnuAdspMetadata.inc": "05faf4bb9f095c5fe94072a2ef12669e8286c9305059944d2e91063c3f969896",
+    "power/XnuAdspMetadata.inc": "9c1fe2fd31e6e6cfc6cfe73d5849ba430377496f633ce79b0f953d092bd0c559",
     "power/AdspPower.h": "0caa77c9ad3533795b3e7986b784ae470c342cb13c4789202789c3ada9a677a1",
     "power/AdspQmp.h": "4f3e74b35e90f1bdb07551dc1732c2ccaa21f1f4783c293bc3893272e2dbe472",
     "power/AdspDtbAuth.h": "0d5dfd021d41febbd63e85f642e7aa8a843c526bc692fab2ec2e3bc53ada119b",
