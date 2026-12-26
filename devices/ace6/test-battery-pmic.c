@@ -344,11 +344,16 @@ test_set_requests(void)
 		{ ACE6_PMIC_SET_CHARGE_ENABLED, 0x31, 0x18, 1 },
 		{ ACE6_PMIC_SET_FCC_UA, 0x31, 10, 600000 },
 		{ ACE6_PMIC_SET_FV_MV, 0x31, 8, 4490 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 0 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 1 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 2 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 3 },
 	};
 	memset(&pmic, 0, sizeof(pmic));
 	assert(ace6_adsp_pmic_start(true));
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_CONTROL_COUNT, 0) == EINVAL);
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 2) == EINVAL);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_TYPEC_MODE, 4) == EINVAL);
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == EAGAIN);
 	pmic.opened = pmic.subscribed = true;
 	pmic.remote = 17;

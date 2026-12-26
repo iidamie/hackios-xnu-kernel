@@ -12,6 +12,7 @@ enum ace6_pmic_control {
 	ACE6_PMIC_SET_CHARGE_ENABLED,
 	ACE6_PMIC_SET_FCC_UA,
 	ACE6_PMIC_SET_FV_MV,
+	ACE6_PMIC_SET_TYPEC_MODE,
 	ACE6_PMIC_CONTROL_COUNT,
 };
 
@@ -20,13 +21,16 @@ static const struct { uint32_t opcode, property; } ace6_pmic_controls[] = {
 	[ACE6_PMIC_SET_CHARGE_ENABLED] = { 0x31, 0x18 },
 	[ACE6_PMIC_SET_FCC_UA] = { 0x31, 10 },
 	[ACE6_PMIC_SET_FV_MV] = { 0x31, 8 },
+	/* USB_TYPEC_MODE. DRP=0, SNK=1, SRC=2, DISABLE=3. */
+	[ACE6_PMIC_SET_TYPEC_MODE] = { 0x33, 0x16 },
 };
 
 static inline bool
 ace6_pmic_encode_control(unsigned control, uint32_t value, uint8_t out[ACE6_BATT_BYTES])
 {
 	if (control >= ACE6_PMIC_CONTROL_COUNT ||
-	    (control == ACE6_PMIC_SET_CHARGE_ENABLED && value > 1)) return false;
+	    (control == ACE6_PMIC_SET_CHARGE_ENABLED && value > 1) ||
+	    (control == ACE6_PMIC_SET_TYPEC_MODE && value > 3)) return false;
 	ace6_battery_put(out, ACE6_BATT_OWNER);
 	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);
 	ace6_battery_put(out + 8, ace6_pmic_controls[control].opcode);

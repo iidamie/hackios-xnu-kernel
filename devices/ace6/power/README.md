@@ -214,3 +214,20 @@ recovery depends on Type-C detection and then changes discharge and suspend
 state. Those hardware actions and their positive readback are still required
 before enabling SDP charging. The ADC currently uses the stock EOC status
 fallback. Mode 3 remains the routine telemetry profile.
+
+### Protected SDP actuation plan
+
+The `battery-34` development snapshot adds the verified non-SOCCP Type-C mode
+control encoding. The stock values are DRP `0`, sink `1`, source `2`, and CC
+disable `3`, carried by USB property `0x33/0x16`. Host tests cover all four
+values and reject values outside the stock range.
+
+The new action planner models the stock USB temperature order without issuing
+hardware writes. Overheat protection requires an attached SDP sink with a
+positive Type-C detection result, then orders CC disable, a 15 ms settle,
+input ICL `0`, a 20 ms settle, and discharge enable. Recovery requires a new
+attachment generation, a separate cool and valid readback result, pack and
+policy checks, and an active discharge readback. It orders discharge release,
+DRP, and a bounded ICL. It never uses `UINT32_MAX` as a recovery shortcut.
+The plan is not connected to the runtime battery worker until Type-C,
+discharge GPIO, input suspend, and output state readback are available.

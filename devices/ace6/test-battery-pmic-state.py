@@ -20,6 +20,7 @@ preamble = r'''
 #include "sys/ace6_battery.h"
 #include "dev/ace6/adsp/ace6_adsp_pmic.h"
 #include "dev/ace6/power/Ace6SdpPolicy.h"
+#include "dev/ace6/power/Ace6SdpActuation.h"
 #include "dev/ace6/power/ace6_usbtemp.h"
 #define LCK_GRP_DECLARE(name, label) int name
 #define LCK_MTX_DECLARE(name, group) int name
@@ -442,6 +443,34 @@ test_sdp_plan(void)
 }
 
 static void
+test_sdp_actions(void)
+{
+    struct ace6_sdp_action plan[3];
+    struct ace6_sdp_action_guard guard = {
+        .attachment_generation = 7, .attached = true, .sdp = true, .sink = true,
+        .connector_safe = true, .thermal_recovered = false, .gauge_fresh = true,
+        .pack_verified = true, .votes_allow = true, .typec_detected = true,
+        .discharge_active = false, .charger_status = ACE6_BATT_STATUS_NOT_CHARGING,
+    };
+    assert(ace6_sdp_overheat_plan(&guard, plan) == 3);
+    assert(plan[0].op == ACE6_SDP_ACTION_TYPEC_MODE && plan[0].value == 3 && plan[0].wait_ms == 15);
+    assert(plan[1].op == ACE6_SDP_ACTION_INPUT_LIMIT && plan[1].value == 0 && plan[1].wait_ms == 20);
+    assert(plan[2].op == ACE6_SDP_ACTION_DISCHARGE && plan[2].value == 1 && plan[2].wait_ms == 0);
+    guard.discharge_active = true;
+    assert(ace6_sdp_overheat_plan(&guard, plan) == 0);
+    guard.thermal_recovered = true;
+    assert(ace6_sdp_recover_plan(&guard, 500000, plan) == 3);
+    assert(plan[0].op == ACE6_SDP_ACTION_DISCHARGE && plan[0].value == 0);
+    assert(plan[1].op == ACE6_SDP_ACTION_TYPEC_MODE && plan[1].value == 0);
+    assert(plan[2].op == ACE6_SDP_ACTION_INPUT_LIMIT && plan[2].value == 500000);
+    assert(ace6_sdp_recover_plan(&guard, 0, plan) == 0);
+    assert(ace6_sdp_recover_plan(&guard, UINT32_MAX, plan) == 0);
+    guard.attachment_generation = 0;
+    assert(ace6_sdp_recover_plan(&guard, 500000, plan) == 0);
+    puts("SDP actuation: guarded CC disable, suspend, discharge and bounded recovery order passed");
+}
+
+static void
 test_sdp_poll(void)
 {
     mode = ACE6_BATTERY_SN28_SDP_QUALIFY;
@@ -520,6 +549,7 @@ int main(void)
     test_policy();
     test_optional_usb_details();
     test_sdp_plan();
+    test_sdp_actions();
     test_sdp_poll();
 }
 '''
