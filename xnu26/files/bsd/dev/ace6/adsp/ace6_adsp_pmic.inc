@@ -20,6 +20,7 @@ static struct {
 	unsigned advertised, pending_query;
 	uint16_t remote;
 	bool wanted, open_sent, opened, closing, close_sent, close_ack, pending;
+	bool subscribe_usb, subscribed, usb_notice;
 	enum ace6_battery_reply reply;
 	int32_t value;
 } pmic;
@@ -47,8 +48,10 @@ pmic_reset_channel(void)
 	while (pmic.intents.head)
 		glink_complete_their_intent(&pmic.intents, pmic.intents.head->id, false);
 	bool wanted = pmic.wanted;
+	bool subscribe_usb = pmic.subscribe_usb;
 	memset(&pmic, 0, sizeof(pmic));
 	pmic.wanted = wanted;
+	pmic.subscribe_usb = subscribe_usb;
 }
 
 static void
@@ -86,7 +89,9 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 	if (!left) {
 		/* If the TX ring is full, let the receiver revisit this fragment. */
 		if (!glink_send_cmd2(GLINK_DONE_REUSE, PMIC_CID, id)) return false;
-		if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
+		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame.data, frame.total)) {
+			pmic.usb_notice = true;
+		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
 			pmic.reply = ace6_battery_decode(pmic.pending_query, frame.data, frame.total, &pmic.value);
 		}
 		frame.total = 0;
@@ -96,10 +101,11 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 }
 
 bool
-ace6_adsp_pmic_start(void)
+ace6_adsp_pmic_start(bool subscribe_usb)
 {
 	lck_mtx_lock(&glink_rx_lock);
 	pmic.wanted = adsp_hw_up;
+	pmic.subscribe_usb = subscribe_usb;
 	bool started = pmic.wanted;
 	lck_mtx_unlock(&glink_rx_lock);
 	return started;
@@ -123,14 +129,36 @@ ace6_adsp_pmic_reconnect(void)
 	lck_mtx_unlock(&glink_rx_lock);
 }
 
-int
-ace6_adsp_pmic_send(unsigned query)
+bool
+ace6_adsp_pmic_take_usb_notice(void)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	bool notice = pmic.usb_notice;
+	pmic.usb_notice = false;
+	lck_mtx_unlock(&glink_rx_lock);
+	return notice;
+}
+
+static bool
+pmic_send_payload(const uint8_t *data, unsigned bytes)
 {
 	struct {
 		uint32_t header[4];
-		uint8_t data[ACE6_BATT_BYTES];
-	} frame = { .header = { GLINK_TX_DATA | (PMIC_CID << 16), 0, ACE6_BATT_BYTES, 0 } };
-	if (!ace6_battery_encode(query, frame.data, sizeof(frame.data))) return EINVAL;
+		uint8_t data[ACE6_PMIC_SUBSCRIBE_BYTES];
+	} frame = { .header = { GLINK_TX_DATA | (PMIC_CID << 16), 0, bytes, 0 } };
+	if (!glink_try_take_their_intent(&pmic.intents, bytes, &frame.header[1])) return false;
+	memcpy(frame.data, data, bytes);
+	if (glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, &frame,
+	    sizeof(frame.header) + bytes)) return true;
+	glink_complete_their_intent(&pmic.intents, frame.header[1], true);
+	return false;
+}
+
+int
+ace6_adsp_pmic_send(unsigned query)
+{
+	uint8_t data[ACE6_BATT_BYTES];
+	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
 
 	int error = EAGAIN;
 	lck_mtx_lock(&glink_rx_lock);
@@ -142,19 +170,21 @@ ace6_adsp_pmic_send(unsigned query)
 		pmic.open_sent = glink_send_open(PMIC_CID, PMIC_CHANNEL);
 	} else if (pmic.opened && pmic.remote && !pmic.pending) {
 		while (pmic.advertised < PMIC_INITIAL_INTENTS && pmic_advertise_intent()) {}
-		if (pmic.advertised && glink_try_take_their_intent(&pmic.intents, sizeof(frame.data), &frame.header[1])) {
-			if (glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, &frame, sizeof(frame))) {
-				pmic.pending = true;
-				pmic.pending_query = query;
-				pmic.reply = ACE6_BATT_UNMATCHED;
-				error = 0;
-			} else {
-				glink_complete_their_intent(&pmic.intents, frame.header[1], true);
-			}
+		if (pmic.advertised && pmic.subscribe_usb && !pmic.subscribed) {
+			uint8_t subscription[ACE6_PMIC_SUBSCRIBE_BYTES];
+			ace6_pmic_encode_subscribe(subscription);
+			pmic.subscribed = pmic_send_payload(subscription, sizeof(subscription));
+		}
+		if (pmic.advertised && pmic_send_payload(data, sizeof(data))) {
+			pmic.pending = true;
+			pmic.pending_query = query;
+			pmic.reply = ACE6_BATT_UNMATCHED;
+			error = 0;
 		} else if (pmic.advertised) {
 			uint64_t now = now_us();
 			if (now >= pmic.intent_retry_at &&
-			    glink_send_cmd2(GLINK_RX_INTENT_REQ, PMIC_CID, sizeof(frame.data)))
+			    glink_send_cmd2(GLINK_RX_INTENT_REQ, PMIC_CID,
+			    pmic.subscribe_usb && !pmic.subscribed ? ACE6_PMIC_SUBSCRIBE_BYTES : ACE6_BATT_BYTES))
 				pmic.intent_retry_at = now + 1000000;
 		}
 	}

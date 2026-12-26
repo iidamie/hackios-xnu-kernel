@@ -21,6 +21,10 @@ enum ace6_battery_reply {
 };
 
 enum { ACE6_BATT_BYTES = 24, ACE6_BATT_OWNER = 32778, ACE6_BATT_REQ_RESP = 1 };
+enum {
+	ACE6_PMIC_NOTIFY = 2, ACE6_PMIC_SUBSCRIBE = 0x04, ACE6_PMIC_NOTIFY_IND = 0x07,
+	ACE6_PMIC_SUBSCRIBE_BYTES = 28, ACE6_PMIC_NOTIFY_BYTES = 16,
+};
 static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_BATT_STATUS] = { 0x30, 0 },
 	[ACE6_BATT_PRESENT] = { 0x30, 2 },
@@ -44,6 +48,28 @@ static inline void
 ace6_battery_put(uint8_t *p, uint32_t word)
 {
 	for (unsigned i = 0; i < 4; i++) p[i] = (uint8_t)(word >> (i * 8));
+}
+
+/* OnePlus battery_charger_set_notify_msg. The notification subscription
+ * has a separate opcode from charger control and from the telemetry GETs. */
+static inline void
+ace6_pmic_encode_subscribe(uint8_t out[ACE6_PMIC_SUBSCRIBE_BYTES])
+{
+	ace6_battery_put(out, ACE6_BATT_OWNER);
+	ace6_battery_put(out + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(out + 8, ACE6_PMIC_SUBSCRIBE);
+	for (unsigned offset = 12; offset < ACE6_PMIC_SUBSCRIBE_BYTES; offset += 4)
+		ace6_battery_put(out + offset, 0);
+}
+
+static inline bool
+ace6_pmic_usb_notice(const uint8_t *data, size_t size)
+{
+	if (size != ACE6_PMIC_NOTIFY_BYTES || ace6_battery_word(data) != ACE6_BATT_OWNER ||
+	    ace6_battery_word(data + 4) != ACE6_PMIC_NOTIFY ||
+	    ace6_battery_word(data + 8) != ACE6_PMIC_NOTIFY_IND) return false;
+	uint32_t notice = ace6_battery_word(data + 12);
+	return notice == 0x32 || notice == 0x55 || notice == 0x57 || notice == 0x58;
 }
 
 static inline bool

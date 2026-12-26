@@ -24,6 +24,7 @@ static LCK_GRP_DECLARE(usb_lock_group, "ace6-battery-usb");
 static LCK_MTX_DECLARE(usb_lock, &usb_lock_group);
 static struct ace6_battery_usb usb_sample = { .online = -1 };
 static uint64_t usb_updated_ms;
+static uint32_t usb_generation;
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
 static struct {
@@ -31,7 +32,7 @@ static struct {
 	int32_t first_online, last_external, last_status;
 	unsigned step;
 	uint64_t due_ms, deadline_ms, initial_ms;
-	bool waiting, confirmed, initial_warned, usb_only;
+	bool waiting, confirmed, initial_warned, usb_only, usb_dirty;
 } battery;
 
 static uint64_t
@@ -62,7 +63,13 @@ battery_start(void)
 {
 	battery.initial_ms = battery_now_ms() + BATT_INITIAL_MS;
 	battery.usb_only = ace6_battery_is_sn28(ace6_battery_mode());
-	return ace6_adsp_pmic_start();
+	return ace6_adsp_pmic_start(battery.usb_only);
+}
+
+uint32_t
+ace6_battery_usb_generation(void)
+{
+	return __atomic_load_n(&usb_generation, __ATOMIC_ACQUIRE);
 }
 
 struct ace6_battery_usb
@@ -73,6 +80,7 @@ ace6_battery_usb_snapshot(void)
 	if (usb_sample.online >= 0 && battery_now_ms() - usb_updated_ms < BATT_USB_FRESH_MS) {
 		sample = usb_sample;
 	}
+	sample.generation = ace6_battery_usb_generation();
 	lck_mtx_unlock(&usb_lock);
 	return sample;
 }
@@ -87,12 +95,15 @@ battery_publish(uint64_t now)
 			.current_ua = value[ACE6_USB_CURRENT], .type = value[ACE6_USB_TYPE],
 		};
 		lck_mtx_lock(&usb_lock);
+		bool changed = sample.online != usb_sample.online || now - usb_updated_ms >= BATT_USB_FRESH_MS;
 		usb_sample = sample;
 		usb_updated_ms = now;
+		if (changed) __atomic_add_fetch(&usb_generation, 1, __ATOMIC_RELEASE);
 		lck_mtx_unlock(&usb_lock);
-		if (!battery.confirmed || sample.online != battery.last_external) {
+		if (changed) {
 			hakios_tl("ace6-battery: PMIC USB online=%d type=%d voltage_uV=%d current_uA=%d\n",
 			    sample.online, sample.type, sample.voltage_uv, sample.current_ua);
+			ace6_sn28_usb_changed();
 		}
 		battery.confirmed = true;
 		battery.last_external = sample.online;
@@ -144,12 +155,15 @@ static unsigned
 battery_poll(void)
 {
 	uint64_t now = battery_now_ms();
+	if (battery.usb_only && ace6_adsp_pmic_take_usb_notice()) {
+		battery.usb_dirty = true;
+	}
 	if (!battery.confirmed && !battery.initial_warned && now >= battery.initial_ms) {
 		hakios_tl("ace6-battery: no complete PMIC sample within %u ms (step %u)\n",
 		    BATT_INITIAL_MS, battery.step);
 		battery.initial_warned = true;
 	}
-	if (now < battery.due_ms) return 25;
+	if (now < battery.due_ms && !battery.usb_dirty) return 25;
 
 	const unsigned *round = battery.usb_only ? usb_round : battery_round;
 	unsigned count = battery.usb_only ? sizeof(usb_round) / sizeof(usb_round[0]) :
@@ -195,6 +209,8 @@ battery_poll(void)
 	}
 	int error = ace6_adsp_pmic_send(query);
 	if (!error) {
+		/* If an edge arrives during a round, keep it pending until a new round starts. */
+		if (battery.step == 0) battery.usb_dirty = false;
 		battery.waiting = true;
 		battery.deadline_ms = now + BATT_RESPONSE_MS;
 	}
@@ -207,8 +223,11 @@ battery_stop(void)
 	ace6_adsp_pmic_stop();
 	if (battery.usb_only) {
 		lck_mtx_lock(&usb_lock);
+		bool changed = usb_sample.online >= 0;
 		usb_sample.online = -1;
+		if (changed) __atomic_add_fetch(&usb_generation, 1, __ATOMIC_RELEASE);
 		lck_mtx_unlock(&usb_lock);
+		if (changed) ace6_sn28_usb_changed();
 	}
 }
 
