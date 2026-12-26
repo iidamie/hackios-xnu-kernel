@@ -14,7 +14,8 @@
 enum ace6_battery_query {
 	ACE6_BATT_STATUS, ACE6_BATT_PRESENT, ACE6_BATT_CAPACITY, ACE6_BATT_VOLTAGE,
 	ACE6_BATT_CURRENT, ACE6_BATT_TEMP, ACE6_USB_ONLINE, ACE6_USB_VOLTAGE,
-	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_CHG_EN, ACE6_BATT_QUERY_COUNT,
+	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_CHG_EN,
+	ACE6_BATT_CHARGER_STATE, ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
@@ -27,6 +28,10 @@ enum ace6_battery_status {
 };
 
 enum { ACE6_BATT_BYTES = 24, ACE6_BATT_OWNER = 32778, ACE6_BATT_REQ_RESP = 1 };
+enum {
+	ACE6_OEM_READ_BUFFER = 0x10000, ACE6_OEM_REQ_BYTES = 16, ACE6_OEM_DATA_BYTES = 512,
+	ACE6_OEM_REPLY_BYTES = 12 + ACE6_OEM_DATA_BYTES + 4,
+};
 enum {
 	ACE6_PMIC_NOTIFY = 2, ACE6_PMIC_SUBSCRIBE = 0x04, ACE6_PMIC_NOTIFY_IND = 0x07,
 	ACE6_PMIC_SUBSCRIBE_BYTES = 28, ACE6_PMIC_NOTIFY_BYTES = 16,
@@ -83,12 +88,23 @@ ace6_pmic_usb_notice(const uint8_t *data, size_t size)
 	return notice == 0x32 || notice == 0x55 || notice == 0x57 || notice == 0x58;
 }
 
+static inline unsigned
+ace6_battery_request_bytes(unsigned query)
+{
+	return query == ACE6_BATT_CHARGER_STATE ? ACE6_OEM_REQ_BYTES : ACE6_BATT_BYTES;
+}
+
 static inline bool
 ace6_battery_encode(unsigned query, uint8_t *out, size_t size)
 {
-	if (query >= ACE6_BATT_QUERY_COUNT || !out || size < ACE6_BATT_BYTES) return false;
+	if (query >= ACE6_BATT_QUERY_COUNT || !out || size < ace6_battery_request_bytes(query)) return false;
 	ace6_battery_put(out, ACE6_BATT_OWNER);
 	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);
+	if (query == ACE6_BATT_CHARGER_STATE) {
+		ace6_battery_put(out + 8, ACE6_OEM_READ_BUFFER);
+		ace6_battery_put(out + 12, ACE6_OEM_DATA_BYTES);
+		return true;
+	}
 	ace6_battery_put(out + 8, ace6_battery_properties[query].opcode);
 	ace6_battery_put(out + 12, 0); /* battery ID */
 	ace6_battery_put(out + 16, ace6_battery_properties[query].property);
@@ -96,12 +112,49 @@ ace6_battery_encode(unsigned query, uint8_t *out, size_t size)
 	return true;
 }
 
+/* The PLQ110 stock HAL's register dump stores address/value word pairs.
+ * Use the actual CHGR phase and mode bits from one firmware snapshot. */
+static inline enum ace6_battery_reply
+ace6_battery_decode_charger(const uint8_t *data, size_t size, int32_t *value)
+{
+	enum {
+		CHGR_STATUS_1 = 0x2606, CHGR_STATUS_5 = 0x260b,
+		CHGR_STATUS_1_WORD = 15, CHGR_STATUS_5_WORD = 25,
+		CHGR_PHASE_MASK = 7, CHGR_CHARGE_MODES = 7,
+		CHGR_TRICKLE = 1, CHGR_TAPER = 4, CHGR_TERMINATE = 5,
+	};
+	if (size != ACE6_OEM_REPLY_BYTES) return ACE6_BATT_REJECTED;
+	const uint8_t *registers = data + 12;
+	uint32_t bytes = ace6_battery_word(registers + ACE6_OEM_DATA_BYTES);
+	if (bytes < (CHGR_STATUS_5_WORD + 2) * 4 || bytes > ACE6_OEM_DATA_BYTES ||
+	    ace6_battery_word(registers + CHGR_STATUS_1_WORD * 4) != CHGR_STATUS_1 ||
+	    ace6_battery_word(registers + CHGR_STATUS_5_WORD * 4) != CHGR_STATUS_5) {
+		return ACE6_BATT_REJECTED;
+	}
+	uint32_t status = ace6_battery_word(registers + (CHGR_STATUS_1_WORD + 1) * 4);
+	uint32_t modes = ace6_battery_word(registers + (CHGR_STATUS_5_WORD + 1) * 4);
+	if (status > UINT8_MAX || modes > UINT8_MAX) return ACE6_BATT_REJECTED;
+
+	uint32_t phase = status & CHGR_PHASE_MASK;
+	*value = ACE6_BATT_STATUS_NOT_CHARGING;
+	if (phase >= CHGR_TRICKLE && phase <= CHGR_TAPER && (modes & CHGR_CHARGE_MODES)) {
+		*value = ACE6_BATT_STATUS_CHARGING;
+	} else if (phase == CHGR_TERMINATE) {
+		/* The gauge publisher also requires a full SOC. */
+		*value = ACE6_BATT_STATUS_FULL;
+	}
+	return ACE6_BATT_VALUE;
+}
+
 static inline enum ace6_battery_reply
 ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *value)
 {
-	if (query >= ACE6_BATT_QUERY_COUNT || !data || !value || size != ACE6_BATT_BYTES ||
+	if (query >= ACE6_BATT_QUERY_COUNT || !data || !value || size < 12 ||
 	    ace6_battery_word(data) != ACE6_BATT_OWNER || ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
-	    ace6_battery_word(data + 8) != ace6_battery_properties[query].opcode ||
+	    ace6_battery_word(data + 8) != (query == ACE6_BATT_CHARGER_STATE ?
+	    ACE6_OEM_READ_BUFFER : ace6_battery_properties[query].opcode)) return ACE6_BATT_UNMATCHED;
+	if (query == ACE6_BATT_CHARGER_STATE) return ace6_battery_decode_charger(data, size, value);
+	if (size != ACE6_BATT_BYTES ||
 	    ace6_battery_word(data + 12) != ace6_battery_properties[query].property) return ACE6_BATT_UNMATCHED;
 	if (ace6_battery_word(data + 20)) return ACE6_BATT_REJECTED;
 	int32_t raw = (int32_t)ace6_battery_word(data + 16);

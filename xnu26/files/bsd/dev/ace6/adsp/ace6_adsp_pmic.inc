@@ -4,13 +4,13 @@
  */
 #define PMIC_CHANNEL "PMIC_RTR_ADSP_APPS"
 #define PMIC_CID 3u
-#define PMIC_INTENT_BYTES 0x200u
+#define PMIC_INTENT_BYTES ACE6_OEM_REPLY_BYTES
 #define PMIC_INITIAL_INTENTS 4u
 #define PMIC_MAX_INTENTS 8u
 
 struct pmic_fragment {
 	uint32_t used, total;
-	uint8_t data[ACE6_BATT_BYTES];
+	uint8_t data[PMIC_INTENT_BYTES];
 };
 
 static struct {
@@ -73,30 +73,37 @@ static bool
 pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, uint32_t left)
 {
 	if (!id || id > pmic.advertised) return true;
-	struct pmic_fragment frame = pmic.fragment[id - 1];
+	struct pmic_fragment *frame = &pmic.fragment[id - 1];
+	uint32_t used = frame->used, total = frame->total;
 	if (command == GLINK_TX_DATA) {
-		frame.used = 0;
-		frame.total = chunk <= sizeof(frame.data) && left <= sizeof(frame.data) - chunk ? chunk + left : 0;
+		used = 0;
+		total = chunk <= sizeof(frame->data) && left <= sizeof(frame->data) - chunk ? chunk + left : 0;
 	}
-	if (frame.total && chunk <= frame.total - frame.used && left == frame.total - frame.used - chunk) {
-		for (uint32_t i = 0; i < chunk; i++)
-			smem_peek(glink_their_q + ((position + 16 + i) % glink_their_q_size),
-			    &frame.data[frame.used + i], 1);
-		frame.used += chunk;
+	if (total && used <= total && chunk <= total - used && left == total - used - chunk) {
+		uint32_t offset = (position + 16) % glink_their_q_size;
+		uint32_t contiguous = glink_their_q_size - offset;
+		if (contiguous > chunk) contiguous = chunk;
+		if (!smem_peek(glink_their_q + offset, frame->data + used, contiguous) ||
+		    (contiguous < chunk && !smem_peek(glink_their_q, frame->data + used + contiguous,
+		    chunk - contiguous))) {
+			total = 0;
+		}
+		used += chunk;
 	} else {
-		frame.total = 0;
+		total = 0;
 	}
 	if (!left) {
-		/* If the TX ring is full, let the receiver revisit this fragment. */
+		/* On retry the same bytes are written again at the uncommitted offset. */
 		if (!glink_send_cmd2(GLINK_DONE_REUSE, PMIC_CID, id)) return false;
-		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame.data, frame.total)) {
+		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
-			pmic.reply = ace6_battery_decode(pmic.pending_query, frame.data, frame.total, &pmic.value);
+			pmic.reply = ace6_battery_decode(pmic.pending_query, frame->data, total, &pmic.value);
 		}
-		frame.total = 0;
+		total = 0;
 	}
-	pmic.fragment[id - 1] = frame;
+	frame->used = used;
+	frame->total = total;
 	return true;
 }
 
@@ -162,6 +169,7 @@ ace6_adsp_pmic_send(unsigned query)
 {
 	uint8_t data[ACE6_BATT_BYTES];
 	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
+	unsigned bytes = ace6_battery_request_bytes(query);
 
 	int error = EAGAIN;
 	lck_mtx_lock(&glink_rx_lock);
@@ -178,7 +186,7 @@ ace6_adsp_pmic_send(unsigned query)
 			ace6_pmic_encode_subscribe(subscription);
 			pmic.subscribed = pmic_send_payload(subscription, sizeof(subscription));
 		}
-		if (pmic.advertised && pmic_send_payload(data, sizeof(data))) {
+		if (pmic.advertised && pmic_send_payload(data, bytes)) {
 			pmic.pending = true;
 			pmic.pending_query = query;
 			pmic.reply = ACE6_BATT_UNMATCHED;
@@ -187,7 +195,7 @@ ace6_adsp_pmic_send(unsigned query)
 			uint64_t now = now_us();
 			if (now >= pmic.intent_retry_at &&
 			    glink_send_cmd2(GLINK_RX_INTENT_REQ, PMIC_CID,
-			    pmic.subscribe_usb && !pmic.subscribed ? ACE6_PMIC_SUBSCRIBE_BYTES : ACE6_BATT_BYTES))
+			    pmic.subscribe_usb && !pmic.subscribed ? ACE6_PMIC_SUBSCRIBE_BYTES : bytes))
 				pmic.intent_retry_at = now + 1000000;
 		}
 	}

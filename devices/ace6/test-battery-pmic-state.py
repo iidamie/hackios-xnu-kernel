@@ -212,15 +212,13 @@ policy_begin(void)
 }
 
 static void
-policy_end(int status, int enabled, int expected)
+policy_end(int status)
 {
     int before = ace6_battery_usb_snapshot().status;
-    respond(ACE6_BATT_STATUS, status);
-    respond(ACE6_BATT_CHG_EN, enabled);
-    respond(ACE6_BATT_STATUS, status);
+    respond(ACE6_BATT_CHARGER_STATE, status);
     assert(ace6_battery_usb_snapshot().status == before);
     respond(ACE6_USB_IN_STATUS, 1);
-    assert(ace6_battery_usb_snapshot().status == expected);
+    assert(ace6_battery_usb_snapshot().status == status);
 }
 
 static void
@@ -232,54 +230,36 @@ test_policy(void)
     poll();
     input_round(1);
     assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_UNKNOWN);
-    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+    policy_end(ACE6_BATT_STATUS_CHARGING);
 
     uint32_t generation = ace6_battery_usb_generation();
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_NOT_CHARGING, 0, ACE6_BATT_STATUS_NOT_CHARGING);
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     assert(ace6_battery_usb_generation() == generation + 1);
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_FULL, 0, ACE6_BATT_STATUS_FULL);
+    policy_end(ACE6_BATT_STATUS_FULL);
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_DISCHARGING, 1, ACE6_BATT_STATUS_DISCHARGING);
-    policy_begin();
-    policy_end(ACE6_BATT_STATUS_CHARGING, 0, ACE6_BATT_STATUS_UNKNOWN);
-    policy_begin();
-    policy_end(ACE6_BATT_STATUS_UNKNOWN, 1, ACE6_BATT_STATUS_UNKNOWN);
-
-    policy_begin();
-    policy_end(ACE6_BATT_STATUS_FULL, 1, ACE6_BATT_STATUS_FULL);
-    policy_begin();
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
-    respond(ACE6_BATT_CHG_EN, 1);
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_CHARGING);
-    assert(ace6_battery_usb_snapshot().online == 1 && ace6_battery_usb_snapshot().status == 0);
-    respond(ACE6_USB_IN_STATUS, 1);
-    assert(ace6_battery_usb_snapshot().status == 0);
-    policy_begin();
-    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
-    policy_begin();
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
+    assert(query == ACE6_BATT_CHARGER_STATE);
     reply_error = EPROTO;
     poll();
     assert(ace6_battery_usb_snapshot().online == 1 && ace6_battery_usb_snapshot().status == 0);
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
     respond(ACE6_USB_IN_STATUS, 1);
     assert(ace6_battery_usb_snapshot().status == 0);
 
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_FULL, 1, ACE6_BATT_STATUS_FULL);
+    policy_end(ACE6_BATT_STATUS_FULL);
     policy_begin();
+    assert(query == ACE6_BATT_CHARGER_STATE);
     now += BATT_RESPONSE_MS;
     poll();
     assert(!pending && ace6_battery_usb_snapshot().status == 0);
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+    respond(ACE6_USB_IN_STATUS, 1);
+    assert(ace6_battery_usb_snapshot().online == 1 && ace6_battery_usb_snapshot().status == 0);
 
+    now += BATT_USB_DETAIL_RETRY_MS;
     policy_begin();
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
-    respond(ACE6_BATT_CHG_EN, 1);
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
+    respond(ACE6_BATT_CHARGER_STATE, ACE6_BATT_STATUS_FULL);
     notice_on_reply = true;
     respond(ACE6_USB_IN_STATUS, 1);
     assert(!pending && ace6_battery_usb_snapshot().status == 0);
@@ -289,24 +269,22 @@ test_policy(void)
     assert(ace6_battery_usb_snapshot().online == 0 && ace6_battery_usb_snapshot().status == 0);
 
     policy_begin();
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
-    respond(ACE6_BATT_CHG_EN, 0);
-    respond(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL);
+    respond(ACE6_BATT_CHARGER_STATE, ACE6_BATT_STATUS_FULL);
     respond(ACE6_USB_IN_STATUS, 0);
     assert(!pending && ace6_battery_usb_snapshot().online == 0 && ace6_battery_usb_snapshot().status == 0);
 
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_FULL, 0, ACE6_BATT_STATUS_FULL);
+    policy_end(ACE6_BATT_STATUS_FULL);
     now += BATT_USB_FRESH_MS;
     assert(ace6_battery_usb_snapshot().online == -1 && ace6_battery_usb_snapshot().status == 0);
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+    policy_end(ACE6_BATT_STATUS_CHARGING);
     peer_closed = true;
     poll();
     assert(!pending && ace6_battery_usb_snapshot().status == 0);
     peer_closed = false;
     policy_begin();
-    policy_end(ACE6_BATT_STATUS_CHARGING, 1, ACE6_BATT_STATUS_CHARGING);
+    policy_end(ACE6_BATT_STATUS_CHARGING);
     disconnected = true;
     now += BATT_PERIOD_MS;
     assert(battery_poll() == 0);
@@ -314,7 +292,7 @@ test_policy(void)
     disconnected = false;
     battery_stop();
     assert(ace6_battery_usb_snapshot().online == -1 && ace6_battery_usb_snapshot().status == 0);
-    puts("Charge policy: coherent state, missing and contradictory replies, unplug, expiry and channel loss passed");
+    puts("CHGR state: coherent input, malformed replies, timeout isolation, unplug, expiry and channel loss passed");
 }
 
 static void test_optional_usb_details(void)
@@ -339,7 +317,7 @@ static void test_optional_usb_details(void)
     reply_error = EPROTO;
     poll();
     respond(ACE6_USB_CURRENT, 0);
-    policy_end(ACE6_BATT_STATUS_NOT_CHARGING, 0, ACE6_BATT_STATUS_NOT_CHARGING);
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     struct ace6_battery_usb sample = ace6_battery_usb_snapshot();
     assert(sample.online == 1 && sample.voltage_uv == -1 && sample.current_ua == 0 && sample.type == -1);
 
@@ -352,7 +330,7 @@ static void test_optional_usb_details(void)
         respond(ACE6_USB_CURRENT, 500000);
         respond(ACE6_USB_TYPE, adapter_types[i]);
         uint32_t generation = ace6_battery_usb_generation();
-        policy_end(ACE6_BATT_STATUS_NOT_CHARGING, 0, ACE6_BATT_STATUS_NOT_CHARGING);
+        policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
         assert(ace6_battery_usb_snapshot().type == adapter_types[i]);
         assert(ace6_battery_usb_generation() == generation + 1);
     }

@@ -125,13 +125,15 @@ probe. It logs the stock `BATT_STATUS`, `BATT_CHG_EN`, and `BATT_CAPACITY`
 between two confirmations of USB input presence. Those fields are for
 qualification and are not published to the system power source.
 
-`ace6_battmgr=5` enables experimental system publication of the PMIC
-`BATT_STATUS` candidate. An attached input must be confirmed around the
-round, and the status must match on either side of the output-enable GET.
-A charging report requires the output to be enabled. Paused, discharging
-and full reports use the explicit status. USB notifications, transport
-errors, inconsistent replies and expired samples invalidate the candidate.
-The usual `--battery-telemetry` profile still selects mode 3.
+`ace6_battmgr=5` enables experimental publication of the charger hardware
+state. The stock `OEM_OPCODE_READ_BUFFER` reply supplies the CHGR phase and
+enabled charging modes from one snapshot. Trickle, precharge, constant
+current and taper report charging when a charge mode is enabled. Inhibit,
+pause and disable report not charging. Termination reports full only when
+the gauge also reports 100%. An attached input must be confirmed around
+the round. USB notifications, transport errors, malformed replies and
+expired samples invalidate the charge state. The usual
+`--battery-telemetry` profile still selects mode 3.
 
 `HakiosBattery` publishes `Voltage` for the pack and `Ace6Cell1Voltage` and
 `Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
