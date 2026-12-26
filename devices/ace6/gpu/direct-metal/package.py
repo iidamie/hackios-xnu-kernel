@@ -51,6 +51,22 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def battery_usage_boot_args(cmdline, kernel):
+    require(b'ace6-smc: registered read-only empty key catalogue' in kernel,
+            '--battery-usage requires a kernel with finite SMC enumeration')
+    require(b'exec_deny\0' in kernel,
+            '--battery-usage requires a kernel with the exec_deny tunable')
+    args = cmdline.split()
+    require(not any(arg.partition('=')[0] == 'exec_deny' for arg in args),
+            '--battery-usage conflicts with an explicit exec_deny argument')
+    # These consumers use XNU's numeric boot-arg parser, where a bare name is 1.
+    # Keep their values while making space for the stock PowerLog launch policy.
+    one = {'cpufreq=1', 'ace6_nvram=1', 'ace6_ufs_mutex=1', 'speaker=1', 'ace6_panel_sleep=1'}
+    args = [arg[:-2] if arg in one else arg for arg in args]
+    # The common kernel otherwise refuses the Lite executable before it can listen.
+    return ' '.join([*args, 'exec_deny='])
+
+
 def sha(path):
     with path.open('rb') as fp:
         return hashlib.file_digest(fp, 'sha256').hexdigest()
@@ -902,9 +918,6 @@ def main():
                     'System does not match its resource audit')
     kernel = args.kernel or args.build / 'kernel/mach.development.bcm2837'
     raw = kernel.read_bytes()
-    if args.battery_usage:
-        require(b'ace6-smc: registered read-only empty key catalogue' in raw,
-                '--battery-usage requires a kernel with finite SMC enumeration')
     for marker in (b'AnnibaleMetalDevice', b'AnnibaleGPU registered with A830 BOs', b'oem stop',
                    b'ace6_direct_capture', b'ace6_sched', b'direct: cores at', b'direct: cpu %u at'):
         require(marker in raw, f'missing {marker}')
@@ -1055,6 +1068,8 @@ def main():
     if torch:
         require(has_torch, 'kernel lacks the PLQ110 flashlight driver')
         cmd += ' torch=3'
+    if args.battery_usage:
+        cmd = battery_usage_boot_args(cmd, raw)
     limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
     if wifi:
         limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')
