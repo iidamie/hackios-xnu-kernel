@@ -65,7 +65,7 @@ glink_complete_their_intent(struct glink_intent_pool *pool, uint32_t id, bool re
 static bool
 glink_try_take_their_intent(struct glink_intent_pool *pool, uint32_t size, uint32_t *id)
 {
-	assert(size == ACE6_BATT_BYTES);
+	assert(size == ACE6_BATT_BYTES || size == ACE6_PMIC_SUBSCRIBE_BYTES);
 	if (!pool->head || !available) return false;
 	available = false;
 	*id = peer.id;
@@ -86,8 +86,9 @@ make_reply(unsigned query, uint32_t value, uint32_t result, uint8_t *frame)
 static void
 test_codec(void)
 {
-	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 6 };
-	const int32_t samples[] = { 1, 1, 4750, 3880000, -212000, -125, 1, 5000000, 500000, 1 };
+	const uint32_t ids[] = { 0, 2, 4, 7, 9, 12, 0, 1, 3, 6, 0x32 };
+	const int32_t samples[] = { 1, 1, 4750, 3880000, -212000, -125, 1, 5000000, 500000, 1, 0x101 };
+	const int32_t decoded[] = { 1, 1, 4750, 3880000, 212000, -125, 1, 5000000, 500000, 1, 1 };
 	for (unsigned query = 0; query < ACE6_BATT_QUERY_COUNT; query++) {
 		uint8_t frame[ACE6_BATT_BYTES];
 		assert(ace6_battery_encode(query, frame, sizeof(frame)));
@@ -100,12 +101,18 @@ test_codec(void)
 		assert(ace6_battery_decode(query, frame, sizeof(frame) - 1, &value) == ACE6_BATT_UNMATCHED);
 		assert(value == INT32_MIN);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-		assert(value == (query == ACE6_BATT_CURRENT ? -samples[query] : samples[query]));
+		assert(value == decoded[query]);
 		make_reply(query, (uint32_t)samples[query], 9, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 		make_reply(query, (uint32_t)INT32_MIN, 0, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 	}
+	uint8_t no_input[ACE6_BATT_BYTES];
+	make_reply(ACE6_USB_IN_STATUS, 0, 0, no_input);
+	int32_t present = 1;
+	assert(ace6_battery_decode(ACE6_USB_ONLINE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
+	assert(ace6_battery_decode(ACE6_USB_IN_STATUS, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present == 0);
 	assert(ace6_battery_coherent(0, 0, 2, 1));
 	assert(ace6_battery_coherent(1, 1, 1, 1));
 	assert(!ace6_battery_coherent(1, 0, 2, 1));
@@ -116,10 +123,10 @@ static void
 test_channel(void)
 {
 	int32_t value = 0;
-	assert(!ace6_adsp_pmic_start());
+	assert(!ace6_adsp_pmic_start(false));
 	assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == ENXIO);
 	adsp_hw_up = true;
-	assert(ace6_adsp_pmic_start());
+	assert(ace6_adsp_pmic_start(false));
 	assert(ace6_adsp_pmic_send(ACE6_BATT_QUERY_COUNT) == EINVAL);
 	assert(ace6_adsp_pmic_send(ACE6_BATT_CAPACITY) == EAGAIN && pmic.open_sent);
 	pmic.opened = true;
@@ -167,11 +174,62 @@ test_channel(void)
 	assert(!pmic.wanted && ace6_adsp_pmic_send(ACE6_BATT_STATUS) == ENXIO);
 }
 
+static void
+test_usb_notification(void)
+{
+	memset(&pmic, 0, sizeof(pmic));
+	assert(ace6_adsp_pmic_start(true));
+	assert(ace6_adsp_pmic_send(ACE6_USB_ONLINE) == EAGAIN && pmic.open_sent);
+	pmic.opened = true;
+	pmic.remote = 17;
+	pmic.intents.head = &peer;
+	available = true;
+	assert(ace6_adsp_pmic_send(ACE6_USB_ONLINE) == EAGAIN);
+	assert(pmic.subscribed && !pmic.pending);
+	uint8_t expected[ACE6_PMIC_SUBSCRIBE_BYTES];
+	ace6_pmic_encode_subscribe(expected);
+	assert(ace6_battery_word(outgoing + 8) == sizeof(expected));
+	assert(ace6_battery_word(expected) == ACE6_BATT_OWNER);
+	assert(ace6_battery_word(expected + 4) == 2 && ace6_battery_word(expected + 8) == 4);
+	assert(!memcmp(outgoing + 16, expected, sizeof(expected)));
+	for (unsigned i = 12; i < sizeof(expected); i++) assert(!expected[i]);
+
+	available = true;
+	assert(!ace6_adsp_pmic_send(ACE6_USB_ONLINE) && pmic.pending);
+	uint8_t *message = incoming + 16;
+	ace6_battery_put(message, ACE6_BATT_OWNER);
+	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
+	ace6_battery_put(message + 12, 0x30);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 16, 0));
+	assert(!ace6_adsp_pmic_take_usb_notice());
+	ace6_battery_put(message + 12, 0x57);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, 8, 8));
+	memcpy(message, message + 8, 8);
+	blocked = true;
+	assert(!pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
+	assert(!ace6_adsp_pmic_take_usb_notice());
+	blocked = false;
+	assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
+	assert(ace6_adsp_pmic_take_usb_notice() && !ace6_adsp_pmic_take_usb_notice());
+	int32_t value = -1;
+	assert(ace6_adsp_pmic_result(&value) == EAGAIN && value == -1);
+	make_reply(ACE6_USB_ONLINE, 0, 0, message);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(!ace6_adsp_pmic_result(&value) && value == 0);
+	ace6_adsp_pmic_reconnect();
+	pmic.close_ack = true;
+	pmic.remote = 0;
+	pmic_finish_close();
+	assert(pmic.subscribe_usb && !pmic.subscribed && !ace6_adsp_pmic_take_usb_notice());
+}
+
 int
 main(void)
 {
 	test_codec();
 	test_channel();
-	puts("PLQ110 PMIC GET codec, GLINK intents, fragmented replies, late replies, and channel close passed");
+	test_usb_notification();
+	puts("PLQ110 PMIC GET codec, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;
 }

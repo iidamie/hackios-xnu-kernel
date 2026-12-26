@@ -152,11 +152,13 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		if (!mapped) hakios_tl("ace6-sn28: cannot map GENI or GCC\n");
 	}
 	while (mapped && !sn28_stop_requested) {
+		uint32_t usb_generation = ace6_battery_usb_generation();
 		struct xg_pack sample;
 		enum xg_result result = hardware ? sn28_sample_geni(&geni, &sample, !good && failures < 4) :
 		    sn28_sample_gpio(&gpio, &sample);
 		if (!result) {
 			struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
+			usb_generation = usb.generation;
 			sn28_publish(&sample, usb);
 			good++;
 			if (good <= 4 || good % 12 == 0 || last_online != usb.online) {
@@ -182,7 +184,8 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 			}
 		}
 		assert_wait_timeout((event_t)&sn28_stop_requested, THREAD_UNINT, 5, NSEC_PER_SEC);
-		if (!sn28_stop_requested) thread_block(THREAD_CONTINUE_NULL);
+		/* Check after arming the wait so an update concurrent with publication cannot be lost. */
+		if (!sn28_stop_requested && usb_generation == ace6_battery_usb_generation()) thread_block(THREAD_CONTINUE_NULL);
 		else clear_wait(current_thread(), THREAD_AWAKENED);
 	}
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
@@ -190,6 +193,12 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	if (gpio.mapping) ml_io_unmap(gpio.mapping, bytes);
 	sn28_live = false;
 	thread_terminate(current_thread());
+}
+
+void
+ace6_sn28_usb_changed(void)
+{
+	if (sn28_live && !sn28_stop_requested) thread_wakeup((event_t)&sn28_stop_requested);
 }
 
 void
