@@ -54,14 +54,14 @@ static bool
 battery_enabled(void)
 {
 	unsigned mode = ace6_battery_mode();
-	return mode == ACE6_BATTERY_PMIC || mode == ACE6_BATTERY_SN28;
+	return mode == ACE6_BATTERY_PMIC || ace6_battery_is_sn28(mode);
 }
 
 static bool
 battery_start(void)
 {
 	battery.initial_ms = battery_now_ms() + BATT_INITIAL_MS;
-	battery.usb_only = ace6_battery_mode() == ACE6_BATTERY_SN28;
+	battery.usb_only = ace6_battery_is_sn28(ace6_battery_mode());
 	return ace6_adsp_pmic_start();
 }
 

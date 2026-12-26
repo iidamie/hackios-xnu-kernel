@@ -6,8 +6,15 @@
 #include <stdint.h>
 enum xg_result {XgOk,XgIo,XgConfig,XgBusy,XgNack,XgArbitration,XgClock,XgRestore,XgData,XgRegister,XgEcho};
 enum {XgSda,XgScl};
-enum {XgWriteAddress = 0xaa, XgReadAddress = 0xab, XgMac = 0x3e, XgDaStatus1 = 0x0071};
+enum {XgAddress = 0x55, XgWriteAddress = XgAddress << 1, XgReadAddress = XgWriteAddress | 1,
+ XgMac = 0x3e, XgDaStatus1 = 0x0071};
 struct xg_bus {void *ctx;int (*low)(void *,unsigned,unsigned);int (*sample)(void *,unsigned);void (*delay)(void *,unsigned);};
+struct xg_gauge_io {
+ void *ctx;
+ enum xg_result (*read)(void *, unsigned, uint8_t *, unsigned);
+ enum xg_result (*write_mac)(void *);
+ void (*delay)(void *, unsigned);
+};
 static int xg_register_allowed(unsigned r){return r==6||r==8||r==10||r==12||r==44;}
 static enum xg_result xg_clock_high(struct xg_bus *b){
  if(!b->low(b->ctx,XgScl,0))return XgIo;
@@ -83,35 +90,53 @@ xg_le16(const uint8_t *data)
 }
 
 static inline enum xg_result
-xg_read_word(struct xg_bus *bus, unsigned reg, uint16_t *out)
+xg_gauge_read_word(const struct xg_gauge_io *io, unsigned reg, uint16_t *out)
 {
- if (!bus || !out || !bus->low || !bus->sample || !bus->delay) return XgIo;
  if (!xg_register_allowed(reg)) return XgRegister;
  uint8_t data[2];
- enum xg_result result = xg_read_bytes(bus, reg, data, sizeof(data));
+ enum xg_result result = io->read(io->ctx, reg, data, sizeof(data));
  if (!result) *out = xg_le16(data);
  return result;
 }
 
 static inline enum xg_result
-xg_read_cells(struct xg_bus *bus, uint16_t cells[2])
+xg_gpio_read(void *ctx, unsigned reg, uint8_t *data, unsigned count)
 {
- if (!bus || !cells || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ return xg_read_bytes(ctx, reg, data, count);
+}
+
+static inline enum xg_result
+xg_gpio_write_mac(void *ctx)
+{
+ struct xg_bus *bus = ctx;
+ enum xg_result result = xg_start(bus, false);
+ if (result) return result;
+ if (!(result = xg_send(bus, XgWriteAddress)) && !(result = xg_send(bus, XgMac)) &&
+     !(result = xg_send(bus, XgDaStatus1 & 0xff))) {
+  result = xg_send(bus, XgDaStatus1 >> 8);
+ }
+ return xg_finish(bus, result);
+}
+
+static inline void
+xg_gpio_delay(void *ctx, unsigned usec)
+{
+ struct xg_bus *bus = ctx;
+ bus->delay(bus->ctx, usec);
+}
+
+static inline enum xg_result
+xg_gauge_read_cells(const struct xg_gauge_io *io, uint16_t cells[2])
+{
  // OnePlus's extended command uses Write Word, STOP, 1 ms, then a six-byte read.
  for (unsigned attempt = 0; attempt < 4; attempt++) {
-  if (attempt) bus->delay(bus->ctx, 2000);
-  enum xg_result result = xg_start(bus, false);
-  if (result) return result;
-  if (!(result = xg_send(bus, XgWriteAddress)) && !(result = xg_send(bus, XgMac)) &&
-      !(result = xg_send(bus, XgDaStatus1 & 0xff))) {
-   result = xg_send(bus, XgDaStatus1 >> 8);
-  }
-  result = xg_finish(bus, result);
+  if (attempt) io->delay(io->ctx, 2000);
+  enum xg_result result = io->write_mac(io->ctx);
   if (result) return result;
 
-  bus->delay(bus->ctx, 1000);
+  io->delay(io->ctx, 1000);
   uint8_t data[6];
-  result = xg_read_bytes(bus, XgMac, data, sizeof(data));
+  result = io->read(io->ctx, XgMac, data, sizeof(data));
   if (result) return result;
   if (xg_le16(data) != XgDaStatus1) continue;
   cells[0] = xg_le16(data + 2);
@@ -119,6 +144,22 @@ xg_read_cells(struct xg_bus *bus, uint16_t cells[2])
   return XgOk;
  }
  return XgEcho;
+}
+
+static inline enum xg_result
+xg_read_word(struct xg_bus *bus, unsigned reg, uint16_t *out)
+{
+ if (!bus || !out || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ const struct xg_gauge_io io = {bus, xg_gpio_read, xg_gpio_write_mac, xg_gpio_delay};
+ return xg_gauge_read_word(&io, reg, out);
+}
+
+static inline enum xg_result
+xg_read_cells(struct xg_bus *bus, uint16_t cells[2])
+{
+ if (!bus || !cells || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ const struct xg_gauge_io io = {bus, xg_gpio_read, xg_gpio_write_mac, xg_gpio_delay};
+ return xg_gauge_read_cells(&io, cells);
 }
 struct xg_raw {uint16_t temperature,voltage,flags,current,soc;};
 static inline int xg_raw_valid(const struct xg_raw *r){
@@ -131,15 +172,15 @@ struct xg_pack {
 };
 
 static inline enum xg_result
-xg_read_pack(struct xg_bus *bus, struct xg_pack *out)
+xg_gauge_read_pack(const struct xg_gauge_io *io, struct xg_pack *out)
 {
  struct xg_raw raw = {0};
  struct xg_pack pack = {0};
- enum xg_result result = xg_read_cells(bus, pack.cell_mv);
- if (!result) result = xg_read_word(bus, 0x08, &raw.voltage);
- if (!result) result = xg_read_word(bus, 0x2c, &raw.soc);
- if (!result) result = xg_read_word(bus, 0x06, &raw.temperature);
- if (!result) result = xg_read_word(bus, 0x0c, &raw.current);
+ enum xg_result result = xg_gauge_read_cells(io, pack.cell_mv);
+ if (!result) result = xg_gauge_read_word(io, 0x08, &raw.voltage);
+ if (!result) result = xg_gauge_read_word(io, 0x2c, &raw.soc);
+ if (!result) result = xg_gauge_read_word(io, 0x06, &raw.temperature);
+ if (!result) result = xg_gauge_read_word(io, 0x0c, &raw.current);
  if (result) return result;
  if (!xg_raw_valid(&raw) || pack.cell_mv[0] < 1000 || pack.cell_mv[0] > 5000 ||
      pack.cell_mv[1] < 1000 || pack.cell_mv[1] > 5000) return XgData;
@@ -149,5 +190,13 @@ xg_read_pack(struct xg_bus *bus, struct xg_pack *out)
  pack.current_ua = (raw.current & 0x8000 ? (int32_t)raw.current - 0x10000 : raw.current) * 1000;
  *out = pack;
  return XgOk;
+}
+
+static inline enum xg_result
+xg_read_pack(struct xg_bus *bus, struct xg_pack *out)
+{
+ if (!bus || !out || !bus->low || !bus->sample || !bus->delay) return XgIo;
+ const struct xg_gauge_io io = {bus, xg_gpio_read, xg_gpio_write_mac, xg_gpio_delay};
+ return xg_gauge_read_pack(&io, out);
 }
 #endif

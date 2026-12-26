@@ -501,6 +501,7 @@ struct rpmh_ipa_vote {
 static struct rpmh_request {
 	uint32_t addr;                          /* 0: free */
 	bool     keepalive;
+	uint32_t keepalive_mask;
 	uint32_t level[ACE6_RPMH_CLIENTS];  /* ARC */
 	uint32_t x[ACE6_RPMH_CLIENTS], y[ACE6_RPMH_CLIENTS];    /* BCM */
 	struct rpmh_ipa_vote ipa;
@@ -610,8 +611,8 @@ ace6_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 static uint32_t
 rpmh_bcm_value(const struct rpmh_request *request)
 {
-	uint32_t x = 0, y = request->ipa.y;
-	bool mask = request->ipa.kind == RPMH_IPA_MASK || request->ipa.kind == RPMH_IPA_MASK_FLOOR;
+	uint32_t x = 0, y = request->ipa.y | request->keepalive_mask;
+	bool mask = request->keepalive_mask || request->ipa.kind == RPMH_IPA_MASK || request->ipa.kind == RPMH_IPA_MASK_FLOOR;
 
 	for (unsigned c = 0; c < ACE6_RPMH_CLIENTS; c++) {
 		x += request->x[c];
@@ -676,6 +677,7 @@ ace6_rpmh_bcm_batch(uint32_t client, const struct ace6_rpmh_bcm_vote *votes, uns
 		slot->x[client] = MIN(update->vote->x, BCM_VOTE_MASK);
 		slot->y[client] = MIN(update->vote->y, BCM_VOTE_MASK);
 		slot->keepalive |= update->vote->keepalive;
+		slot->keepalive_mask |= update->vote->keepalive_mask & BCM_VOTE_MASK;
 		values[staged] = rpmh_bcm_value(slot);
 		/* The final command in each virtual clock domain commits the group. */
 		if (staged + 1 == count || update->vcd != updates[staged + 1].vcd) {
@@ -699,7 +701,7 @@ ace6_rpmh_bcm_batch(uint32_t client, const struct ace6_rpmh_bcm_vote *votes, uns
 bool
 ace6_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint32_t vote_y, bool keepalive)
 {
-	const struct ace6_rpmh_bcm_vote vote = { name, vote_x, vote_y, keepalive };
+	const struct ace6_rpmh_bcm_vote vote = { .name = name, .x = vote_x, .y = vote_y, .keepalive = keepalive };
 	return ace6_rpmh_bcm_batch(client, &vote, 1) == ACE6_RPMH_BCM_COMPLETED;
 }
 

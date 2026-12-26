@@ -110,6 +110,7 @@ struct hakios_geni_se {
 	vm_offset_t     base;           /* mapped (GENI_SE_SIZE); 0: nothing is touched */
 	uint32_t        qup_version;    /* the wrapper's QUP_HW_VER (major [31:28], minor [27:16]); 0: not known, taken as older than 3.10 */
 	uint32_t        tx_depth, rx_depth, tx_width;   /* (hakios_geni_se_check() reads them) */
+	bool            i2c_hub;       /* fixed clock input and 16-word FIFOs on Qualcomm's dedicated I2C hub */
 	bool            saved;
 	uint32_t        kept[GENI_SE_KEPT];
 };
@@ -172,9 +173,9 @@ hakios_geni_se_check(struct hakios_geni_se *se, uint32_t protocol)
 		hakios_say("geni: %s: no FIFO interface\n", se->name);
 		return GENI_SE_SAYS_NO_FIFO;
 	}
-	se->tx_depth = hakios_geni_se_fifo_depth(se, false);
-	se->rx_depth = hakios_geni_se_fifo_depth(se, true);
-	se->tx_width = hakios_geni_se_fifo_width(se);
+	se->tx_depth = se->i2c_hub ? 16 : hakios_geni_se_fifo_depth(se, false);
+	se->rx_depth = se->i2c_hub ? 16 : hakios_geni_se_fifo_depth(se, true);
+	se->tx_width = se->i2c_hub ? 32 : hakios_geni_se_fifo_width(se);
 	if (se->tx_depth < 4 || se->rx_depth < 4 || se->tx_width != 32) {
 		hakios_say("geni: %s: FIFOs of %u and %u words of %u bits\n", se->name, se->tx_depth, se->rx_depth, se->tx_width);
 		return GENI_SE_SAYS_FIFO;
@@ -190,6 +191,10 @@ hakios_geni_se_save(struct hakios_geni_se *se)
 		return;
 	}
 	for (unsigned i = 0; i < GENI_SE_KEPT; i++) {
+		if (se->i2c_hub && (hakios_geni_se_kept[i] == GENI_SE_CLK_SEL ||
+		    hakios_geni_se_kept[i] == GENI_SE_S_CLK_CFG)) {
+			continue;
+		}
 		se->kept[i] = hakios_geni_se_rd(se, hakios_geni_se_kept[i]);
 	}
 	se->saved = true;
@@ -203,6 +208,10 @@ hakios_geni_se_restore(struct hakios_geni_se *se)
 		return;
 	}
 	for (unsigned i = 0; i < GENI_SE_KEPT; i++) {
+		if (se->i2c_hub && (hakios_geni_se_kept[i] == GENI_SE_CLK_SEL ||
+		    hakios_geni_se_kept[i] == GENI_SE_S_CLK_CFG)) {
+			continue;
+		}
 		hakios_geni_se_wr(se, hakios_geni_se_kept[i], se->kept[i]);
 	}
 	hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, 0xffffffff);
@@ -337,7 +346,9 @@ hakios_geni_se_clock(struct hakios_geni_se *se, unsigned select, uint32_t divide
 		return false;
 	}
 	hakios_geni_se_save(se);
-	hakios_geni_se_wr(se, GENI_SE_CLK_SEL, select);
+	if (!se->i2c_hub) {
+		hakios_geni_se_wr(se, GENI_SE_CLK_SEL, select);
+	}
 	hakios_geni_se_wr(se, GENI_SE_M_CLK_CFG, divider << 4 | 1);
 	if (secondary) {
 		hakios_geni_se_wr(se, GENI_SE_S_CLK_CFG, divider << 4 | 1);

@@ -108,15 +108,20 @@ tracking across SOC changes, charging/adapter status or long-run reliability.
 
 ## 23G90 dual-cell gauge
 
-`ace6_battmgr=2` starts a dedicated SN28Z729 worker. It samples every five
-seconds and restores GPIO66/67 before publishing. The fixed `DA_STATUS1`
+The dedicated SN28Z729 worker samples every five seconds and restores the
+bus resources before publishing. The fixed `DA_STATUS1`
 transaction selects `0x0071` at `0x3e`, waits 1 ms after STOP, then reads the
 two-byte echo and two little-endian cell voltages. An echo mismatch retries
 the transaction after 2 ms, up to three times. Pack voltage and SOC come
 from separate standard words. The earlier PMIC-only mode remains `ace6_battmgr=1`.
 
+`--battery-telemetry` selects `ace6_battmgr=3` and the PLQ110 QUP hub S1
+controller at `0x984000`. It applies the stock 100 kHz hub timing and GPIO66/67
+mux for each sample, then releases the controller and its resource votes.
+`--battery-gpio` explicitly selects `ace6_battmgr=2` for comparison.
+
 `HakiosBattery` publishes `Voltage` for the pack and `Ace6Cell1Voltage` and
 `Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
 `CurrentCapacity` out of 100. PMIC GLINK supplies USB telemetry only in
-mode 2. `Ace6USBStateKnown` indicates whether the USB snapshot is current,
+both SN28 modes. `Ace6USBStateKnown` indicates whether the USB snapshot is current,
 and `Ace6ChargingStateKnown` is false pending a verified charge-state source.

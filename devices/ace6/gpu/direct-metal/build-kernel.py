@@ -67,7 +67,7 @@ def compile_unit(unit, args, config, database):
         flags.extend(("-include", "stdbool.h", "-include", "sys/types.h",
                       "-include", str(COMMON / "include/board/input.h")))
     if path.name == "ace6_sn28.c":
-        flags.append(f"-I{BOARD / 'power'}")
+        flags.extend((f"-I{BOARD / 'power'}", "-iquote", str(COMMON / "drivers/board")))
     for option, name in (
         (args.full_performance, "ACE6_FULL_PERFORMANCE"),
         (args.wifi_source, "ACE6_WIFI"),

@@ -1,0 +1,193 @@
+/* SPDX-License-Identifier: MIT */
+#include "fakekernel.h"
+#include <assert.h>
+#include <stdint.h>
+#include "geni_model.h"
+
+static uint32_t rd(vm_offset_t address);
+static void wr(vm_offset_t address, uint32_t value);
+#define KERNEL 1
+#include "power/Sn28Geni.h"
+#undef KERNEL
+
+enum { TEST_PIN_SDA = 0x1000, TEST_PIN_SCL = 0x2000 };
+static uint32_t gcc_votes, rcg, pin_cfg[2];
+static unsigned no_clock, command_delays;
+static bool icc_active;
+static enum ace6_rpmh_bcm_result icc_acquire_result;
+
+uint32_t
+ace6_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
+{
+	assert(strcmp(name, "CN1") == 0 && kbps == 1 && divisor == 4);
+	return 1;
+}
+
+enum ace6_rpmh_bcm_result
+ace6_rpmh_bcm_batch(uint32_t client, const struct ace6_rpmh_bcm_vote *votes, unsigned count)
+{
+	assert(client == ACE6_RPMH_CLIENT_SN28 && count == 3);
+	assert(strcmp(votes[0].name, "QUP0") == 0 && votes[0].x == votes[0].y);
+	assert(strcmp(votes[1].name, "CN0") == 0 && votes[1].keepalive_mask == 1 && !votes[1].x);
+	assert(strcmp(votes[2].name, "CN1") == 0 && votes[2].x == votes[0].x && votes[2].y == votes[0].y);
+	assert((gcc_votes & ((1u << 8) | (1u << 11))) == 0);
+	if (votes[0].x && icc_acquire_result == ACE6_RPMH_BCM_NOT_SUBMITTED) return icc_acquire_result;
+	icc_active = votes[0].x != 0;
+	return icc_active ? icc_acquire_result : ACE6_RPMH_BCM_COMPLETED;
+}
+
+static uint32_t
+rd(vm_offset_t address)
+{
+	if (address >= GENI_MODEL_BASE) {
+		assert(icc_active);
+		assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
+		assert(address != GENI_MODEL_BASE + GENI_SE_CLK_SEL);
+		assert(address != GENI_MODEL_BASE + GENI_SE_S_CLK_CFG);
+		return geni_model_rd(address);
+	}
+	switch (address) {
+	case TEST_PIN_SDA: return pin_cfg[0];
+	case TEST_PIN_SCL: return pin_cfg[1];
+	case SN28_GCC_BASE + SN28_GCC_VOTE: return gcc_votes;
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_CFG: return rcg;
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG: return 0;
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_M:
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_N:
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_D: return 0;
+	case SN28_GCC_BASE + SN28_GCC_AHB: return CC_CBCR_OFF | CC_CBCR_HW_CTL;
+	case SN28_GCC_BASE + SN28_GCC_CORE: return no_clock == 8 ? CC_CBCR_OFF : 0;
+	case SN28_GCC_BASE + SN28_GCC_SE: return no_clock == 11 ? CC_CBCR_OFF : 0;
+	default: assert(false); return 0;
+	}
+}
+
+static void
+wr(vm_offset_t address, uint32_t value)
+{
+	if (address >= GENI_MODEL_BASE) {
+		assert(icc_active);
+		assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
+		assert(address != GENI_MODEL_BASE + GENI_SE_CLK_SEL);
+		assert(address != GENI_MODEL_BASE + GENI_SE_S_CLK_CFG);
+		geni_model_wr(address, value);
+		return;
+	}
+	switch (address) {
+	case TEST_PIN_SDA: pin_cfg[0] = value; break;
+	case TEST_PIN_SCL: pin_cfg[1] = value; break;
+	case SN28_GCC_BASE + SN28_GCC_VOTE: gcc_votes = value; break;
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_CFG: rcg = value; break;
+	case SN28_GCC_BASE + SN28_GCC_SE_RCG: break;
+	default: assert(false);
+	}
+}
+
+static struct xg_geni
+setup(void)
+{
+	geni_model_reset(GENI_SE_I2C);
+	geni.dev.addr = XgAddress;
+	*geni_reg(SN28_IO_STATUS) = 3;
+	*geni_reg(GENI_I2C_SCL_COUNTERS) = 0x123;
+	gcc_votes = (1u << 7) | 0x6f;
+	rcg = 0x105;
+	pin_cfg[0] = 0x44;
+	pin_cfg[1] = 0x01;
+	no_clock = command_delays = 0;
+	icc_active = false;
+	icc_acquire_result = ACE6_RPMH_BCM_COMPLETED;
+	return (struct xg_geni){
+		.gcc = { .name = "gcc", .base = SN28_GCC_BASE },
+		.i2c = { .se = { .name = "hub S1", .base = GENI_MODEL_BASE, .i2c_hub = true }, .source_hz = 19200000 },
+		.pins = { TEST_PIN_SDA, TEST_PIN_SCL },
+	};
+}
+
+static void
+delay_mac(void *ctx, unsigned usec)
+{
+	(void)ctx;
+	assert(usec == 1000 && geni.commands == 1 && geni.stops == 1);
+	assert(geni.dev.reg[XgMac] == 0x71 && geni.dev.reg[XgMac + 1] == 0);
+	command_delays++;
+}
+
+static void
+word(unsigned reg, uint16_t value)
+{
+	geni.dev.reg[reg] = (uint8_t)value;
+	geni.dev.reg[reg + 1] = (uint8_t)(value >> 8);
+}
+
+static void
+restored(void)
+{
+	assert(!icc_active);
+	assert(gcc_votes == ((1u << 7) | 0x6f) && rcg == 0x105);
+	assert(pin_cfg[0] == 0x44 && pin_cfg[1] == 0x01);
+	assert(*geni_reg(GENI_I2C_SCL_COUNTERS) == 0x123);
+}
+
+int
+main(void)
+{
+	struct xg_geni device = setup();
+	assert(xg_geni_begin(&device) == NULL);
+	assert(*geni_reg(GENI_I2C_SCL_COUNTERS) == ((10u << 20) | (11u << 10) | 26));
+	assert(*geni_reg(GENI_SE_M_CLK_CFG) == (7u << 4 | 1));
+	assert(pin_cfg[0] == SN28_PIN_I2C && pin_cfg[1] == SN28_PIN_I2C);
+	word(XgMac + 2, 3861);
+	word(XgMac + 4, 3856);
+	word(0x08, 7717);
+	word(0x2c, 49);
+	word(0x06, 3025);
+	word(0x0c, (uint16_t)-139);
+	struct xg_pack sample;
+	const struct xg_gauge_io io = { &device, xg_geni_read, xg_geni_write_mac, delay_mac };
+	assert(xg_gauge_read_pack(&io, &sample) == XgOk);
+	assert(sample.cell_mv[0] == 3861 && sample.cell_mv[1] == 3856 && sample.pack_mv == 7717);
+	assert(sample.soc == 49 && sample.temperature_centi == 2940 && sample.current_ua == -139000);
+	assert(command_delays == 1 && geni.commands == 11 && geni.stops == 6);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	icc_acquire_result = ACE6_RPMH_BCM_UNCONFIRMED;
+	assert(xg_geni_begin(&device) && icc_active && geni.reads == 0);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	icc_acquire_result = ACE6_RPMH_BCM_NOT_SUBMITTED;
+	assert(xg_geni_begin(&device) && !icc_active && geni.reads == 0);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	no_clock = 11;
+	assert(xg_geni_begin(&device) && geni.reads == 0);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	geni.protocol = GENI_SE_SPI;
+	assert(xg_geni_begin(&device) && geni.writes == 0);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	*geni_reg(SN28_IO_STATUS) = 1;
+	assert(xg_geni_begin(&device) && geni.commands == 0);
+	assert(xg_geni_end(&device));
+	restored();
+
+	device = setup();
+	assert(xg_geni_begin(&device) == NULL);
+	geni.dev.holds = geni.deaf = true;
+	assert(xg_gauge_read_pack(&io, &sample) == XgIo);
+	assert(geni.cancels == 1 && geni.aborts == 1 && !xg_geni_end(&device));
+	assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
+	puts("SN28 GENI register timing, full sample and resource lifecycle PASS");
+	return 0;
+}
