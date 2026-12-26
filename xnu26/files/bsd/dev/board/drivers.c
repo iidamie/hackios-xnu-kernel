@@ -34,6 +34,7 @@ extern void hakios_bt_uart_init(void);
 extern void hakios_bt_wcn6750_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void ace6_iris_init(void);
+extern void ace6_smc_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
@@ -92,6 +93,9 @@ hakios_drivers_init(void)
 		hakios_hid_init();     /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
 	}
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
+	if (hakios_board_has(HAKIOS_HAS_GPU_A830) && hakios_board_has(HAKIOS_HAS_TOUCH_S3910)) {
+		ace6_smc_init();
+	}
 
 	/* the processor */
 	if (CONFIG_QCOM_SCMI_PERF && !hakios_board_has(HAKIOS_HAS_GPU_A830)) {

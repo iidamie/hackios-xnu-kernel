@@ -51,6 +51,22 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def battery_usage_boot_args(cmdline, kernel):
+    require(b'ace6-smc: registered read-only empty key catalogue' in kernel,
+            '--battery-usage requires a kernel with finite SMC enumeration')
+    require(b'exec_deny\0' in kernel,
+            '--battery-usage requires a kernel with the exec_deny tunable')
+    args = cmdline.split()
+    require(not any(arg.partition('=')[0] == 'exec_deny' for arg in args),
+            '--battery-usage conflicts with an explicit exec_deny argument')
+    # These consumers use XNU's numeric boot-arg parser, where a bare name is 1.
+    # Keep their values while making space for the stock PowerLog launch policy.
+    one = {'cpufreq=1', 'ace6_nvram=1', 'ace6_ufs_mutex=1', 'speaker=1', 'ace6_panel_sleep=1'}
+    args = [arg[:-2] if arg in one else arg for arg in args]
+    # The common kernel otherwise refuses the Lite executable before it can listen.
+    return ' '.join([*args, 'exec_deny='])
+
+
 def sha(path):
     with path.open('rb') as fp:
         return hashlib.file_digest(fp, 'sha256').hexdigest()
@@ -303,7 +319,36 @@ def restore_resident_locationd(jobs, original, volume):
     jobs[path] = job
 
 
-def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None):
+def restore_resident_powerlog(jobs, original, volume):
+    services = {
+        'PerfPowerServices': {'com.apple.powerlog-GRRRR-Lite', 'com.apple.powerlog.plxpclogger.xpc',
+                              'com.apple.powerlog_mover'},
+        'PerfPowerServicesExtended': {'com.apple.powerlog-GRRRR-FULL', 'com.apple.powerlogd.XPCService.xpc'},
+    }
+    restored = {}
+    for name, endpoints in services.items():
+        label = f'com.apple.{name}'
+        path = f'/System/Library/LaunchDaemons/{label}.plist'
+        executable = f'/usr/libexec/{name}'
+        job = plistlib.loads((original / path.lstrip('/')).read_bytes())
+        require(job.get('Label') == label and job.get('ProgramArguments') == [executable] and
+                volume.lookup(executable), f'23G90 {name} job or executable missing')
+        require(all(job.get('MachServices', {}).get(endpoint) is True for endpoint in endpoints),
+                f'23G90 {name} Mach services missing')
+        for other_path, other in {**jobs, **restored}.items():
+            if other_path == path:
+                require(other.get('Label') == label, f'unexpected launchd job at {path}')
+            else:
+                require(other.get('Label') != label and
+                        not (job['MachServices'].keys() & other.get('MachServices', {}).keys()),
+                        f'conflicting launchd service for {label} at {other_path}')
+        # Lite records usage from startup. Extended follows the stock PathState handoff.
+        restored[path] = job
+    jobs.update(restored)
+
+
+def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None,
+                    battery_usage=False):
     # Existing UFS installations have the original job cache. Use common's
     # bindfs layout so the board job list can be updated with the RAM payload.
     container = P['Container'](system)
@@ -323,6 +368,8 @@ def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test
                 require(jobs and all(job.get('Label') != 'com.apple.nearbyd' for job in jobs.values()),
                         'unexpected UWB job alias')
                 restore_resident_locationd(jobs, original, volume)
+                if battery_usage:
+                    restore_resident_powerlog(jobs, original, volume)
                 if wifi:
                     labels = {job.get('Label') for job in jobs.values()}
                     for label in ('com.apple.wifid', 'com.apple.wifip2pd', 'com.apple.configd'):
@@ -621,7 +668,7 @@ def stage_wifi_test(tree, credentials):
 def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
               shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
               full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
-              vpu_firmware=None, torch=False, ssc_registry=None):
+              vpu_firmware=None, torch=False, ssc_registry=None, battery_usage=False):
     tree = tmp / 'aux'
     tree.mkdir()
     P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
@@ -639,7 +686,7 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
     if ufs_root:
         build_ufs_init(tmp, tree / 'sbin/init', shader_cache, extended_cache, presentation_perf, full_perf, bool(wifi))
         stage_job_cache(base / 'system-23g90.apfs', tree, original, tap_args, wifi,
-                        bool(wifi_test), ipa)
+                        bool(wifi_test), ipa, battery_usage)
     require(not any('vulkan' in p.name.lower() or 'HakiosMetal' in p.name or p.name == 'rc.gpu'
                     for p in tree.rglob('*')), 'legacy graphics in base auxiliary image')
     keyboard = runpy.run_path(str(BOARD / 'seed-keyboard-ios26.py'))['seed_keyboard'](tree)
@@ -732,6 +779,8 @@ def main():
                          help='Enable PLQ110 SN28Z729 hardware I2C and PMIC GLINK USB telemetry')
     battery.add_argument('--battery-gpio', action='store_true',
                          help='Use the PLQ110 GPIO gauge path for comparison')
+    parser.add_argument('--battery-usage', action='store_true',
+                        help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
                         help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
@@ -791,6 +840,7 @@ def main():
     parser.add_argument('--original', type=Path, default=Path('/root/hakios26-23g90/rootfs'))
     args = parser.parse_args()
     require(not args.ufs_data or args.ufs_root, '--ufs-data requires --ufs-root')
+    require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     require(not (args.battery_telemetry or args.battery_gpio) or args.speaker_firmware,
@@ -1018,6 +1068,8 @@ def main():
     if torch:
         require(has_torch, 'kernel lacks the PLQ110 flashlight driver')
         cmd += ' torch=3'
+    if args.battery_usage:
+        cmd = battery_usage_boot_args(cmd, raw)
     limit = 1023 - len('debug=0x8 ') if args.joint_perf_full else 1022
     if wifi:
         limit = 1023 - len('debug=0x8 serial=3 lowdma=0xffffffff lowdma_mb=128 hakios_bar_y=2800 ')
@@ -1049,7 +1101,7 @@ def main():
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
                                                 args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch,
-                                                registry)
+                                                registry, args.battery_usage)
         if AMBIENT_LIBRARY in graphics:
             require(b'TCS3720 HID registry binding' in raw, 'kernel lacks the PLQ110 environment driver')
         for ext in ('.img', '.json'):
