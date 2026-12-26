@@ -120,6 +120,11 @@ controller at `0x984000`. It applies the stock 100 kHz hub timing and GPIO66/67
 mux for each sample, then releases the controller and its resource votes.
 `--battery-gpio` explicitly selects `ace6_battmgr=2` for comparison.
 
+`ace6_battmgr=4` selects the same GENI gauge with the read-only PMIC charge
+probe. It logs the stock `BATT_STATUS`, `BATT_CHG_EN`, and `BATT_CAPACITY`
+between two confirmations of USB input presence. Those fields are for
+qualification and are not published to the system power source.
+
 `HakiosBattery` publishes `Voltage` for the pack and `Ace6Cell1Voltage` and
 `Ace6Cell2Voltage` for the cells, all in mV. SOC is published as
 `CurrentCapacity` out of 100. PMIC GLINK supplies USB telemetry only in

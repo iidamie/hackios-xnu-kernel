@@ -14,10 +14,16 @@
 enum ace6_battery_query {
 	ACE6_BATT_STATUS, ACE6_BATT_PRESENT, ACE6_BATT_CAPACITY, ACE6_BATT_VOLTAGE,
 	ACE6_BATT_CURRENT, ACE6_BATT_TEMP, ACE6_USB_ONLINE, ACE6_USB_VOLTAGE,
-	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_QUERY_COUNT,
+	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_CHG_EN, ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
+};
+
+/* Linux power_supply status values carried by the stock BATT_STATUS reply. */
+enum ace6_battery_status {
+	ACE6_BATT_STATUS_UNKNOWN = 0, ACE6_BATT_STATUS_CHARGING, ACE6_BATT_STATUS_DISCHARGING,
+	ACE6_BATT_STATUS_NOT_CHARGING, ACE6_BATT_STATUS_FULL,
 };
 
 enum { ACE6_BATT_BYTES = 24, ACE6_BATT_OWNER = 32778, ACE6_BATT_REQ_RESP = 1 };
@@ -38,6 +44,8 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_USB_TYPE] = { 0x32, 6 },
 	/* Stock PLQ110 USB_IN_STATUS on the non-SOCCP USB GET path. */
 	[ACE6_USB_IN_STATUS] = { 0x32, 0x32 },
+	/* Stock non-SOCCP oplus_chg_8350_output_is_suspend(). Read-only. */
+	[ACE6_BATT_CHG_EN] = { 0x30, 0x18 },
 };
 
 static inline uint32_t
@@ -98,11 +106,14 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, int32_t *v
 	int32_t raw = (int32_t)ace6_battery_word(data + 16);
 	switch (query) {
 	case ACE6_BATT_STATUS:
-		if (raw < 0 || raw > 4) return ACE6_BATT_REJECTED;
+		if (raw < ACE6_BATT_STATUS_UNKNOWN || raw > ACE6_BATT_STATUS_FULL) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_BATT_PRESENT:
 	case ACE6_USB_ONLINE:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
+		break;
+	case ACE6_BATT_CHG_EN:
+		raw = raw != 0; /* Matches the stock output-suspend read's boolean conversion. */
 		break;
 	case ACE6_USB_IN_STATUS:
 		if (raw < 0) return ACE6_BATT_REJECTED;
@@ -140,7 +151,7 @@ static inline bool
 ace6_battery_coherent(int32_t first_online, int32_t last_online, int32_t status, int32_t present)
 {
 	return first_online == last_online &&
-	    (status != 1 || (last_online && present));
+	    (status != ACE6_BATT_STATUS_CHARGING || (last_online && present));
 }
 
 #endif

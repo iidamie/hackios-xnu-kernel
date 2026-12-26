@@ -129,7 +129,7 @@ sn28_publish(const struct xg_pack *sample, struct ace6_battery_usb usb)
 static void
 sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 {
-	bool hardware = ace6_battery_mode() == ACE6_BATTERY_SN28_GENI;
+	bool hardware = ace6_battery_mode() != ACE6_BATTERY_SN28_GPIO;
 	struct xg_geni geni = {
 		.gcc = { .name = "gcc" },
 		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000 },

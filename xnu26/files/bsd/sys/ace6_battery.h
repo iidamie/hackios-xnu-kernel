@@ -5,12 +5,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { ACE6_BATTERY_PMIC = 1, ACE6_BATTERY_SN28_GPIO = 2, ACE6_BATTERY_SN28_GENI = 3 };
+enum {
+	ACE6_BATTERY_PMIC = 1, ACE6_BATTERY_SN28_GPIO = 2, ACE6_BATTERY_SN28_GENI = 3,
+	ACE6_BATTERY_SN28_CHARGE_PROBE = 4,
+};
 
 static inline bool
 ace6_battery_is_sn28(unsigned mode)
 {
-	return mode == ACE6_BATTERY_SN28_GPIO || mode == ACE6_BATTERY_SN28_GENI;
+	return mode == ACE6_BATTERY_SN28_GPIO || mode == ACE6_BATTERY_SN28_GENI ||
+	    mode == ACE6_BATTERY_SN28_CHARGE_PROBE;
 }
 
 struct ace6_battery_usb {
