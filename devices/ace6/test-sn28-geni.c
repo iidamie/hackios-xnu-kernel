@@ -13,6 +13,8 @@ static void wr(vm_offset_t address, uint32_t value);
 enum { TEST_PIN_SDA = 0x1000, TEST_PIN_SCL = 0x2000 };
 static uint32_t gcc_votes, rcg, pin_cfg[2];
 static unsigned no_clock, command_delays;
+static uint64_t wire_time;
+static bool stop_requested;
 static bool icc_active;
 static enum ace6_rpmh_bcm_result icc_acquire_result;
 
@@ -88,13 +90,15 @@ setup(void)
 {
 	geni_model_reset(GENI_SE_I2C);
 	geni.dev.addr = XgAddress;
-	*geni_reg(SN28_IO_STATUS) = 3;
+	*geni_reg(GENI_I2C_IO_STATUS) = 3;
 	*geni_reg(GENI_I2C_SCL_COUNTERS) = 0x123;
 	gcc_votes = (1u << 7) | 0x6f;
 	rcg = 0x105;
 	pin_cfg[0] = 0x44;
 	pin_cfg[1] = 0x01;
 	no_clock = command_delays = 0;
+	wire_time = 0;
+	stop_requested = false;
 	icc_active = false;
 	icc_acquire_result = ACE6_RPMH_BCM_COMPLETED;
 	return (struct xg_geni){
@@ -102,6 +106,22 @@ setup(void)
 		.i2c = { .se = { .name = "hub S1", .base = GENI_MODEL_BASE, .i2c_hub = true }, .source_hz = 19200000 },
 		.pins = { TEST_PIN_SDA, TEST_PIN_SCL },
 	};
+}
+
+static uint64_t
+test_now_us(void)
+{
+	wire_time += 10;
+	return wire_time;
+}
+
+static bool
+test_wait_us(unsigned delay)
+{
+	assert(delay && delay <= 1000);
+	wire_time += delay;
+	if (wire_time >= 3000 && !stop_requested) geni.dev.holds = false;
+	return !stop_requested;
 }
 
 static void
@@ -157,6 +177,30 @@ main(void)
 	assert(sample.remaining_mah == 2218 && sample.full_mah == 3191 && sample.cycles == 374);
 	assert(sample.soh_percent == 94);
 	assert(command_delays == 1 && geni.commands == 19 && geni.stops == 10);
+	assert(xg_geni_wait_complete(&device));
+	assert(xg_geni_end(&device));
+	restored();
+	/* The status left by the first sample must not veto the next transfer. */
+	*geni_reg(GENI_I2C_IO_STATUS) = 2;
+	assert(xg_geni_begin(&device) == NULL);
+	uint16_t capacity = 0;
+	assert(xg_gauge_read_word(&io, XgFullCapacity, &capacity) == XgOk && capacity == 3191);
+	assert(xg_geni_wait_complete(&device));
+	assert(xg_geni_end(&device));
+	restored();
+
+	/* A target completing beyond the former 1 ms margin is still within
+	 * the stock budget. A shutdown can interrupt the extended wait. */
+	device = setup();
+	device.i2c.now_us = test_now_us;
+	device.i2c.wait_us = test_wait_us;
+	assert(xg_geni_begin(&device) == NULL);
+	geni.dev.holds = true;
+	assert(xg_geni_select_mac(&device, XgDaStatus1) == XgOk);
+	assert(wire_time >= 3000 && geni.cancels == 0);
+	geni.dev.holds = stop_requested = true;
+	assert(xg_geni_select_mac(&device, XgDaStatus1) == XgIo);
+	assert(geni.cancels == 1 && xg_geni_wait_complete(&device));
 	assert(xg_geni_end(&device));
 	restored();
 
@@ -231,15 +275,10 @@ main(void)
 	restored();
 
 	device = setup();
-	*geni_reg(SN28_IO_STATUS) = 1;
-	assert(xg_geni_begin(&device) && geni.commands == 0);
-	assert(xg_geni_end(&device));
-	restored();
-
-	device = setup();
 	assert(xg_geni_begin(&device) == NULL);
 	geni.dev.holds = geni.deaf = true;
 	assert(xg_gauge_read_pack(&io, &sample) == XgIo);
+	assert(!xg_geni_wait_complete(&device));
 	assert(geni.cancels == 1 && geni.aborts == 1 && !xg_geni_end(&device));
 	assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
 	puts("SN28 GENI register timing, full sample and resource lifecycle PASS");
