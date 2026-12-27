@@ -143,6 +143,8 @@ test_codec(void)
 		{ ACE6_BATT_FCC, 0x30, 10, 6500000, 6500000 },
 		{ ACE6_BATT_FV_RAW, 0x30, 8, 8900000, 8900000 },
 		{ ACE6_USB_CID, 0x32, 0x15, 1, 1 },
+		{ ACE6_USB_MOISTURE, 0x32, 9, 0, 0 },
+		{ ACE6_USB_MOISTURE, 0x32, 9, 1, 1 },
 		{ ACE6_BATT_FW_AUTH, 0x30, 0x1e, 1, 1 },
 		{ ACE6_BATT_FW_HMAC, 0x30, 0x28, 0, 0 },
 	};
@@ -170,6 +172,9 @@ test_codec(void)
 	assert(ace6_battery_decode(ACE6_BATT_STATUS, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
 	make_reply(ACE6_BATT_CHG_EN, 0, 0, no_input);
 	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present.value == 0);
+	make_reply(ACE6_USB_MOISTURE, 2, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_MOISTURE, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
 	assert(present.value == 0);
 	make_reply(ACE6_BATT_CHG_EN, 2, 0, no_input);
 	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
@@ -244,8 +249,14 @@ test_charger_codec(void)
 	} cases[] = {
 		{ 0x63, 0x29, ACE6_TYPEC_SINK },
 		{ 0x63, 0x69, ACE6_TYPEC_SOURCE },
-		{ 0x63, 0xa9, ACE6_TYPEC_FAULT },
+		{ 0x63, 0xa9, ACE6_TYPEC_SINK },
+		/* PLQ110 stock snapshot with CHGR=0x83, output enabled and CID=1. */
+		{ 0xa3, 0xab, ACE6_TYPEC_SINK },
 		{ 0x63, 0x39, ACE6_TYPEC_FAULT },
+		{ 0xa3, 0xbb, ACE6_TYPEC_FAULT },
+		{ 0x43, 0x80, ACE6_TYPEC_FAULT },
+		{ 0x63, 0xa1, ACE6_TYPEC_FAULT },
+		{ 0x63, 0xe9, ACE6_TYPEC_SOURCE },
 		{ 0x63, 0x21, ACE6_TYPEC_UNKNOWN },
 		{ 0x43, 0x29, ACE6_TYPEC_UNKNOWN },
 		{ 0x43, 0x00, ACE6_TYPEC_DETACHED },
@@ -256,15 +267,18 @@ test_charger_codec(void)
 		ace6_battery_put(frame + (3 + 104) * 4, cases[i].misc);
 		assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
 		assert(value.typec == cases[i].expected && value.value == ACE6_BATT_STATUS_CHARGING);
+		assert(value.port.valid == (cases[i].misc <= UINT8_MAX));
+		if (value.port.valid)
+			assert(value.port.state == cases[i].state && value.port.misc == cases[i].misc);
 	}
 	ace6_battery_put(frame + (3 + 104) * 4, 0x29);
 	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, 104 * 4);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-	assert(value.typec == ACE6_TYPEC_UNKNOWN);
+	assert(value.typec == ACE6_TYPEC_UNKNOWN && !value.port.valid);
 	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, ACE6_OEM_DATA_BYTES);
 	ace6_battery_put(frame + (3 + 103) * 4, 0x2b0c);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-	assert(value.typec == ACE6_TYPEC_UNKNOWN);
+	assert(value.typec == ACE6_TYPEC_UNKNOWN && !value.port.valid);
 }
 
 static void

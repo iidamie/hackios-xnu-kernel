@@ -44,6 +44,7 @@ static int last_probe[4];
 static int reply_error = EAGAIN;
 static int32_t reply_value;
 static enum ace6_typec_attachment reply_typec;
+static struct ace6_pmic_typec reply_port;
 static bool pending, set_pending, notice, disconnected, notice_on_reply, peer_closed;
 static enum ace6_pmic_control set_control;
 static uint32_t set_value;
@@ -143,8 +144,10 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
     assert(pending || set_pending);
     if (reply_error == EAGAIN) return EAGAIN;
     int current_error = reply_error;
-    if (!current_error && pending) *sample = (struct ace6_pmic_sample){ .value = reply_value, .typec = reply_typec };
+    if (!current_error && pending)
+        *sample = (struct ace6_pmic_sample){ .value = reply_value, .typec = reply_typec, .port = reply_port };
     reply_typec = ACE6_TYPEC_UNKNOWN;
+    reply_port = (struct ace6_pmic_typec){ 0 };
     if (notice_on_reply) { notice = true; notice_on_reply = false; }
     reply_error = EAGAIN;
     pending = false;
@@ -598,6 +601,7 @@ static void complete_sdp_sets(void)
 static void sdp_pack_telemetry(int firmware_auth, int firmware_hmac)
 {
     respond(ACE6_USB_CID, 1);
+    respond(ACE6_USB_MOISTURE, 0);
     respond(ACE6_BATT_PRESENT, 1);
     respond(ACE6_BATT_FW_AUTH, firmware_auth);
     respond(ACE6_BATT_FW_HMAC, firmware_hmac);
@@ -640,6 +644,7 @@ test_sdp_poll(void)
     reply_error = EPROTO;
     poll();
     respond(ACE6_USB_CID, 1);
+    respond(ACE6_USB_MOISTURE, 0);
     respond(ACE6_BATT_PRESENT, 1);
     respond(ACE6_BATT_FW_AUTH, 0);
     assert(pending && query == ACE6_BATT_FW_HMAC);
@@ -675,6 +680,7 @@ test_sdp_poll(void)
     respond(ACE6_USB_PORT_LIMIT, 500000);
     respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
     respond(ACE6_USB_CID, 1);
+    respond(ACE6_USB_MOISTURE, 0);
     respond(ACE6_BATT_PRESENT, 1);
     respond(ACE6_BATT_FW_AUTH, 1);
     assert(pending && query == ACE6_BATT_FW_HMAC);
@@ -687,6 +693,7 @@ test_sdp_poll(void)
     respond(ACE6_USB_PORT_LIMIT, 500000);
     respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
     respond(ACE6_USB_CID, 1);
+    respond(ACE6_USB_MOISTURE, 0);
     respond(ACE6_BATT_PRESENT, 1);
     respond(ACE6_BATT_FW_AUTH, 1);
     sdp_readbacks(500000, 0, 600000, 8900000);
@@ -932,6 +939,73 @@ static void test_native_sdp(void)
     puts("Native SDP providers: boot authentication sequence, CV aging, torn or absent votes and unsafe limits passed");
 }
 
+static void test_sdp_moisture(void)
+{
+    mode = ACE6_BATTERY_SN28_SDP_POLICY;
+    memset(&battery, 0, sizeof(battery));
+    mock_gauge = (struct ace6_charge_gauge){
+        .temperature_centi = 2790, .cell_max_mv = 4340, .soc = 87, .cycles = 374, .pack_verified = true,
+    };
+    fresh_gauge = true;
+    connector = (struct ace6_usbtemp_status){ .fresh = true };
+    discharge_active = false;
+    assert(battery_start());
+    const struct { int moisture; unsigned misc; bool blocked; } cases[] = {
+        { 1, 0xab, true }, { -1, 0xab, true }, { 0, 0xbb, true },
+        { 0, 0xab, false }, { 1, 0x29, true }, { 0, 0x29, false },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        advance_period();
+        input_round(1);
+        respond(ACE6_USB_PORT_LIMIT, 500000);
+        respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+        respond(ACE6_USB_CID, 1);
+        if (cases[i].moisture < 0) {
+            assert(query == ACE6_USB_MOISTURE && pending);
+            reply_error = EPROTO;
+            poll();
+        } else respond(ACE6_USB_MOISTURE, cases[i].moisture);
+        respond(ACE6_BATT_PRESENT, 1);
+        respond(ACE6_BATT_FW_AUTH, 0);
+        respond(ACE6_BATT_FW_HMAC, 0);
+        sdp_readbacks(500000, 0, 6500000, 4510);
+        uint8_t registers[ACE6_OEM_DATA_BYTES] = { 0 };
+        ace6_battery_put(registers + 99 * 4, 0x2b09);
+        ace6_battery_put(registers + 100 * 4, 0xa3);
+        ace6_battery_put(registers + 103 * 4, 0x2b0b);
+        ace6_battery_put(registers + 104 * 4, cases[i].misc);
+        reply_typec = ace6_battery_decode_typec(registers, sizeof(registers), &reply_port);
+        policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
+        assert(battery.last_readback.moisture == cases[i].moisture);
+        assert(battery.last_readback.port.valid && battery.last_readback.port.misc == cases[i].misc);
+        assert((battery.last_sdp.blocked != 0) == cases[i].blocked);
+        assert(battery.policy_stopped == cases[i].blocked);
+        if (!cases[i].blocked) assert(battery.setting);
+        assert(battery.value[ACE6_USB_MOISTURE] == -1 && !battery.port.valid);
+        complete_sdp_sets();
+    }
+    advance_period();
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+    respond(ACE6_USB_CID, 1);
+    notice_on_reply = true;
+    respond(ACE6_USB_MOISTURE, 0);
+    assert(!pending && battery.value[ACE6_USB_MOISTURE] == -1 && !battery.port.valid);
+    poll();
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+    respond(ACE6_USB_CID, 1);
+    assert(pending && query == ACE6_USB_MOISTURE);
+    now += BATT_RESPONSE_MS;
+    poll();
+    assert(!pending && battery.value[ACE6_USB_MOISTURE] == -1 && !battery.port.valid);
+    assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_UNKNOWN);
+    battery_stop();
+    puts("SDP Type-C: stock attached water candidate, firmware moisture, VBUS error, unknown verdict and edge isolation passed");
+}
+
 static void test_sdp_start_guard(void)
 {
     memset(&battery, 0, sizeof(battery));
@@ -1082,6 +1156,7 @@ int main(void)
     test_auth_smem();
     test_cv_and_votes();
     test_native_sdp();
+    test_sdp_moisture();
     test_sdp_start_guard();
     test_sdp_set_failure();
 }

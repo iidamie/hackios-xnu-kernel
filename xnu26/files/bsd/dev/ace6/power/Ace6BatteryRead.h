@@ -17,7 +17,7 @@ enum ace6_battery_query {
 	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_CHG_EN,
 	ACE6_BATT_CHARGER_STATE, ACE6_USB_PORT_LIMIT, ACE6_USB_POWER_ROLE,
 	ACE6_USB_INPUT_LIMIT, ACE6_BATT_FCC, ACE6_BATT_FV_RAW, ACE6_USB_CID,
-	ACE6_BATT_FW_AUTH, ACE6_BATT_FW_HMAC, ACE6_BATT_QUERY_COUNT,
+	ACE6_BATT_FW_AUTH, ACE6_BATT_FW_HMAC, ACE6_USB_MOISTURE, ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
@@ -43,6 +43,10 @@ enum ace6_typec_attachment {
 struct ace6_pmic_sample {
 	int32_t value;
 	enum ace6_typec_attachment typec;
+	struct ace6_pmic_typec {
+		bool valid;
+		uint8_t state, misc;
+	} port;
 	struct ace6_pmic_chgr {
 		bool valid;
 		uint8_t status, reg260c, reg260e, reg2642;
@@ -86,6 +90,8 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	/* These are firmware verdicts, not the AP-side SN28 authentication. */
 	[ACE6_BATT_FW_AUTH] = { 0x30, 0x1e },
 	[ACE6_BATT_FW_HMAC] = { 0x30, 0x28 },
+	/* Stock USB_MOISTURE_DET_STS is the firmware's evaluated LPD verdict. */
+	[ACE6_USB_MOISTURE] = { 0x32, 9 },
 };
 
 static inline uint32_t
@@ -150,7 +156,7 @@ ace6_battery_encode(unsigned query, uint8_t *out, size_t size)
  * alongside CHGR. Use the electrical role and CC attach state, not the
  * configured port mode or the vendor reverse-charge property. */
 static inline enum ace6_typec_attachment
-ace6_battery_decode_typec(const uint8_t *registers, uint32_t bytes)
+ace6_battery_decode_typec(const uint8_t *registers, uint32_t bytes, struct ace6_pmic_typec *port)
 {
 	enum {
 		TYPEC_STATE_REG = 0x2b09, TYPEC_MISC_REG = 0x2b0b,
@@ -158,6 +164,7 @@ ace6_battery_decode_typec(const uint8_t *registers, uint32_t bytes)
 		ATTACH_STATE = 0x20, WATER = 0x80, SOURCE = 0x40,
 		VBUS_ERROR = 0x10, CC_DEBOUNCED = 0x08, CC_ATTACHED = 0x01,
 	};
+	*port = (struct ace6_pmic_typec){ 0 };
 	if (bytes < (TYPEC_MISC_WORD + 2) * 4 ||
 	    ace6_battery_word(registers + TYPEC_STATE_WORD * 4) != TYPEC_STATE_REG ||
 	    ace6_battery_word(registers + TYPEC_MISC_WORD * 4) != TYPEC_MISC_REG) return ACE6_TYPEC_UNKNOWN;
@@ -165,7 +172,11 @@ ace6_battery_decode_typec(const uint8_t *registers, uint32_t bytes)
 	uint32_t state = ace6_battery_word(registers + (TYPEC_STATE_WORD + 1) * 4);
 	uint32_t misc = ace6_battery_word(registers + (TYPEC_MISC_WORD + 1) * 4);
 	if (state > UINT8_MAX || misc > UINT8_MAX) return ACE6_TYPEC_UNKNOWN;
-	if (misc & (WATER | VBUS_ERROR)) return ACE6_TYPEC_FAULT;
+	*port = (struct ace6_pmic_typec){ true, state, misc };
+	/* Qualcomm LPD excludes a debounced attachment from the raw water
+	 * candidate path. Stock PLQ110 charges with 0xa3/0xab. Keep VBUS errors
+	 * blocking, and qualify moisture separately with USB_MOISTURE_DET_STS. */
+	if ((misc & VBUS_ERROR) || ((misc & WATER) && !(misc & CC_DEBOUNCED))) return ACE6_TYPEC_FAULT;
 	if (!(state & ATTACH_STATE) && !(misc & CC_ATTACHED)) return ACE6_TYPEC_DETACHED;
 	if (!(state & ATTACH_STATE) || (misc & (CC_DEBOUNCED | CC_ATTACHED)) != (CC_DEBOUNCED | CC_ATTACHED))
 		return ACE6_TYPEC_UNKNOWN;
@@ -210,7 +221,7 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_s
 	}
 
 	uint32_t phase = status & CHGR_PHASE_MASK;
-	sample->typec = ace6_battery_decode_typec(registers, bytes);
+	sample->typec = ace6_battery_decode_typec(registers, bytes, &sample->port);
 	sample->value = ACE6_BATT_STATUS_NOT_CHARGING;
 	if (phase >= CHGR_TRICKLE && phase <= CHGR_TAPER && (modes & CHGR_CHARGE_MODES)) {
 		sample->value = ACE6_BATT_STATUS_CHARGING;
@@ -243,6 +254,7 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace
 	case ACE6_USB_CID:
 	case ACE6_BATT_FW_AUTH:
 	case ACE6_BATT_FW_HMAC:
+	case ACE6_USB_MOISTURE:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_POWER_ROLE:
