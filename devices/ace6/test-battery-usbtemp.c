@@ -9,7 +9,7 @@
 
 struct fake_sdam {
 	uint8_t reg[256];
-	unsigned starts, acknowledgments, disables;
+	unsigned starts, acknowledgments, disables, hs_reads;
 	uint64_t conversion_at, disable_at, ack_at;
 	unsigned conversion_us, disable_us, ack_us;
 	bool fault, ignore_ack, slot_eoc_only, drop_config_tail, ignore_disable, late_eoc;
@@ -20,6 +20,7 @@ struct fake_sdam {
 static uint64_t elapsed;
 static uint64_t interrupt_at;
 static unsigned interrupts, completion_waits;
+static unsigned short_wait_overhead_us;
 static bool interrupt_during_poll;
 
 static uint64_t
@@ -31,7 +32,7 @@ clock_us(void)
 static void
 wait_us(unsigned us)
 {
-	elapsed += us;
+	elapsed += us + (us == 100 ? short_wait_overhead_us : 0);
 }
 
 static unsigned
@@ -70,6 +71,7 @@ read_sdam(void *ctx, uint8_t reg, uint8_t *bytes, unsigned count)
 {
 	struct fake_sdam *sdam = ctx;
 	if (reg == sdam->fail_read) return false;
+	if (reg == ACE6_ADC_HS) sdam->hs_reads++;
 	if (sdam->ack_at && elapsed >= sdam->ack_at) ack_sdam(sdam);
 	if (sdam->disable_at && elapsed >= sdam->disable_at) {
 		sdam->disable_at = 0;
@@ -134,7 +136,7 @@ write_sdam(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 			sdam->reg[ACE6_ADC_EOC_CLR] = 0;
 			sdam->reg[ACE6_ADC_ERR_CLR] = 0;
 		} else if (sdam->ack_us) {
-			sdam->reg[ACE6_ADC_HS] = 0x80;
+			/* PLQ110 can leave HS ready while CONV_REQ is still set. */
 			sdam->reg[ACE6_ADC_REQUEST] = ACE6_ADC_START;
 			sdam->ack_at = elapsed + sdam->ack_us;
 		} else {
@@ -156,6 +158,7 @@ adc_io(struct fake_sdam *sdam)
 	elapsed = 0;
 	interrupt_at = 0;
 	interrupts = completion_waits = 0;
+	short_wait_overhead_us = 0;
 	interrupt_during_poll = false;
 	return (struct ace6_adc_io){ .ctx = sdam, .read = read_sdam, .write = write_sdam,
 	    .now_us = clock_us, .wait_us = wait_us };
@@ -177,7 +180,7 @@ test_adc(void)
 	io = adc_io(&sdam);
 	sdam.slot_eoc_only = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
-	assert(!io.pending && sdam.starts == 1 && sdam.acknowledgments == 1);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.starts == 1 && sdam.acknowledgments == 1);
 
 	io = adc_io(&sdam);
 	io.irq_sequence = irq_sequence;
@@ -201,38 +204,41 @@ test_adc(void)
 	io = adc_io(&sdam);
 	sdam.drop_config_tail = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_CONFIG_MISMATCH);
-	assert(!io.pending && !sdam.starts);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && !sdam.starts);
 	sdam.drop_config_tail = false;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
 
 	io = adc_io(&sdam);
 	sdam.reg[ACE6_ADC_HS] = 0x80;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT);
-	assert(elapsed == 15000 && !sdam.starts);
+	assert(!sdam.starts);
 
 	io = adc_io(&sdam);
 	sdam.conversion_us = 521000;
-	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT && io.pending);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED);
 	wait_us(1000);
 	sdam.conversion_us = 500;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK);
-	assert(code == 0x355e && !io.pending && sdam.starts == 2 && sdam.acknowledgments == 2);
+	assert(code == 0x355e && io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.starts == 2 && sdam.acknowledgments == 2);
 
 	io = adc_io(&sdam);
 	sdam.fault = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_CONVERSION_FAULT);
-	assert(!io.pending && !sdam.reg[ACE6_ADC_ERRORS] && sdam.acknowledgments == 1);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && !sdam.reg[ACE6_ADC_ERRORS] && sdam.acknowledgments == 1);
 	io = adc_io(&sdam);
 	sdam.fail_read = ACE6_ADC_DATA;
-	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_IO && !io.pending);
-	assert(sdam.acknowledgments == 1);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_IO);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.acknowledgments == 1);
 	io = adc_io(&sdam);
 	sdam.fail_write = ACE6_ADC_REQUEST;
-	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_IO && io.pending);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_IO);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_IO && !sdam.starts);
 	io = adc_io(&sdam);
 	sdam.ignore_ack = true;
-	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_CONVERSION_FAULT && io.pending);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_CONVERSION_FAULT);
+	assert(io.slot_state == ACE6_ADC_SLOT_CLEARING);
 
 	for (unsigned i = 0; i < sizeof(ace6_ntc_855_mv) / sizeof(ace6_ntc_855_mv[0]); i++) {
 		assert(ace6_ntc_celsius(ace6_ntc_855_mv[i]) == (int)i - 20);
@@ -262,7 +268,7 @@ test_adc_deadline(void)
 	sdam.slot_eoc_only = true;
 	sdam.conversion_us = deadline_us;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
-	assert(!io.pending && sdam.starts == 1 && sdam.acknowledgments == 1 && elapsed == deadline_us);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.starts == 1 && sdam.acknowledgments == 1 && elapsed == deadline_us);
 
 	io = adc_io(&sdam);
 	io.irq_sequence = irq_sequence;
@@ -270,7 +276,7 @@ test_adc_deadline(void)
 	sdam.slot_eoc_only = true;
 	sdam.conversion_us = deadline_us;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
-	assert(!io.pending && elapsed == deadline_us && completion_waits == 10);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && elapsed == deadline_us && completion_waits == 10);
 
 	io = adc_io(&sdam);
 	io.irq_sequence = irq_sequence;
@@ -278,25 +284,71 @@ test_adc_deadline(void)
 	sdam.drop_conversion = true;
 	code = 0xbeef;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
-	assert(io.wait_stage == ACE6_ADC_WAIT_EOC && io.pending && code == 0xbeef);
+	assert(io.wait_stage == ACE6_ADC_WAIT_EOC && io.slot_state == ACE6_ADC_SLOT_UNRESOLVED && code == 0xbeef);
 	assert(completion_waits == 10 && elapsed == deadline_us && sdam.acknowledgments == 0);
 	assert(sdam.reg[ACE6_ADC_HS] == ACE6_ADC_READY && sdam.reg[ACE6_ADC_REQUEST] == 0);
 	assert(sdam.reg[ACE6_ADC_EOC] == 0 && sdam.reg[ACE6_ADC_ERRORS] == 0);
 
 	io = adc_io(&sdam);
-	sdam.ack_us = 15100;
+	sdam.ack_us = 20000;
 	sdam.slot_eoc_only = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
-	assert(io.wait_stage == ACE6_ADC_WAIT_ACK && io.pending && code == 0xbeef);
+	assert(io.wait_stage == ACE6_ADC_WAIT_ACK && io.slot_state == ACE6_ADC_SLOT_CLEARING && code == 0xbeef);
 	assert(sdam.acknowledgments == 1 && sdam.reg[ACE6_ADC_EOC] == 1);
 	/* A late clear gives the same post-timeout register snapshot as a
 	 * missing conversion. The wait stage is needed to distinguish them. */
-	wait_us(100);
+	wait_us(20000);
 	uint8_t eoc;
 	assert(read_sdam(&sdam, ACE6_ADC_EOC, &eoc, 1) && eoc == 0);
 	assert(sdam.reg[ACE6_ADC_HS] == ACE6_ADC_READY && sdam.reg[ACE6_ADC_REQUEST] == 0);
 	assert(sdam.reg[ACE6_ADC_STATUS] == 0 && sdam.reg[ACE6_ADC_ERRORS] == 0);
 	puts("ADC completion: IRQ before wait, ten stock windows, final EOC and conversion versus acknowledgment timeout passed");
+}
+
+static void
+test_adc_mailbox_polling(void)
+{
+	struct fake_sdam sdam;
+	struct ace6_adc_io io = adc_io(&sdam);
+	uint16_t code = 0xbeef;
+	/* With 150 us effective spacing, the host can resume past the old
+	 * 15 ms deadline before checking a clear that just completed. */
+	short_wait_overhead_us = 50;
+	sdam.ack_us = 15000;
+	sdam.reg[ACE6_ADC_EOC] = 4;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+	assert(sdam.hs_reads == 102 && sdam.reg[ACE6_ADC_EOC] == 4);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.acknowledgments == 1 && sdam.disables == 0);
+
+	io = adc_io(&sdam);
+	short_wait_overhead_us = 50;
+	sdam.reg[ACE6_ADC_REQUEST] = ACE6_ADC_START;
+	code = 0xbeef;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT);
+	assert(sdam.hs_reads == 150 && !sdam.starts && code == 0xbeef);
+	puts("ADC mailbox: delayed wake and stock poll-count limit passed");
+}
+
+static void
+test_adc_late_ack_recovery(void)
+{
+	struct fake_sdam sdam;
+	struct ace6_adc_io io = adc_io(&sdam);
+	uint16_t code = 0xbeef;
+	sdam.ack_us = 20000;
+	sdam.reg[ACE6_ADC_EOC] = 4;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
+	assert(io.wait_stage == ACE6_ADC_WAIT_ACK && io.slot_state == ACE6_ADC_SLOT_CLEARING && code == 0xbeef);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT);
+	assert(io.wait_stage == ACE6_ADC_WAIT_ACK && io.slot_state == ACE6_ADC_SLOT_CLEARING && code == 0xbeef);
+	assert(sdam.starts == 2 && sdam.acknowledgments == 2 && sdam.disables == 0);
+
+	wait_us(20000);
+	sdam.ack_us = 0;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
+	assert(sdam.starts == 3 && sdam.acknowledgments == 3 && sdam.disables == 0);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.reg[ACE6_ADC_EOC] == 4);
+	puts("ADC mailbox: late status clear recovery without slot disable passed");
 }
 
 static void
@@ -306,24 +358,24 @@ test_adc_recovery(void)
 	struct ace6_adc_io io = adc_io(&sdam);
 	uint16_t code = 0xbeef;
 	sdam.conversion_us = 521000;
-	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT && io.pending);
-	assert(code == 0xbeef);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED && code == 0xbeef);
 	sdam.reg[ACE6_ADC_EOC] = 4; /* Preserve another slot through disable and clear. */
 	sdam.late_eoc = true;
 	sdam.conversion_us = 500;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK);
-	assert(code == 0x355e && !io.pending && sdam.disables == 1 && sdam.starts == 2);
+	assert(code == 0x355e && io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.disables == 1 && sdam.starts == 2);
 	assert(sdam.reg[ACE6_ADC_EOC] == 4 && sdam.acknowledgments == 2);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 
 	io = adc_io(&sdam);
-	io.pending = true;
+	io.slot_state = ACE6_ADC_SLOT_UNRESOLVED;
 	sdam.ignore_disable = true;
 	code = 0xbeef;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
-	assert(io.pending && code == 0xbeef && !sdam.starts && sdam.disables == 1);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED && code == 0xbeef && !sdam.starts && sdam.disables == 1);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT);
-	assert(io.pending && !sdam.starts && sdam.disables == 1);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED && !sdam.starts && sdam.disables == 1);
 	/* The firmware eventually acknowledges the old disable request. */
 	sdam.reg[ACE6_ADC_HS] = ACE6_ADC_READY;
 	sdam.reg[ACE6_ADC_REQUEST] = 0;
@@ -331,21 +383,21 @@ test_adc_recovery(void)
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
 
 	io = adc_io(&sdam);
-	io.pending = true;
+	io.slot_state = ACE6_ADC_SLOT_UNRESOLVED;
 	sdam.late_eoc = true;
 	sdam.ignore_ack = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_CONVERSION_FAULT);
-	assert(io.pending && !sdam.starts);
+	assert(io.slot_state == ACE6_ADC_SLOT_CLEARING && !sdam.starts);
 	sdam.ignore_ack = false;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 
 	const int writes[] = { ACE6_ADC_TIMER, ACE6_ADC_SLOT, ACE6_ADC_REQUEST };
 	for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
 		io = adc_io(&sdam);
-		io.pending = true;
+		io.slot_state = ACE6_ADC_SLOT_UNRESOLVED;
 		sdam.fail_write = writes[i];
 		assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_IO);
-		assert(io.pending && !sdam.starts);
+		assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED && !sdam.starts);
 		sdam.fail_write = -1;
 		assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 	}
@@ -482,6 +534,8 @@ main(void)
 {
 	test_adc();
 	test_adc_deadline();
+	test_adc_mailbox_polling();
+	test_adc_late_ack_recovery();
 	test_adc_recovery();
 	test_cooldown();
 	test_trip();

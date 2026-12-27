@@ -353,8 +353,8 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 	lck_mtx_lock(&usbtemp_lock);
 	if (active && (uintptr_t)tag == generation) {
 		if (result != previous_result && result != ACE6_ADC_OK) {
-			hakios_tl("ace6-usbtemp: ADC5 channel=%#x result=%d pending=%d raw=%#x/%#x\n",
-			    channel, result, adc.pending, left, right);
+			hakios_tl("ace6-usbtemp: ADC5 channel=%#x result=%d slot_state=%d raw=%#x/%#x\n",
+			    channel, result, adc.slot_state, left, right);
 			if (result == ACE6_ADC_TIMEOUT || result == ACE6_ADC_CONFIG_MISMATCH)
 				usbtemp_log_adc_failure(result, irq_at_end, irq_at_end - irq_at_start);
 		}
@@ -461,10 +461,11 @@ ace6_usbtemp_stop(void)
 		thread_call_cancel_wait(call);
 		thread_call_free(call);
 	}
-	if (adc.pending && sdam.writer) {
-		enum ace6_adc_result result = ace6_adc_disable_slot(&adc);
+	if (adc.slot_state != ACE6_ADC_SLOT_IDLE && sdam.writer) {
+		enum ace6_adc_result result = adc.slot_state == ACE6_ADC_SLOT_CLEARING ?
+		    ace6_adc_prepare_slot(&adc) : ace6_adc_disable_slot(&adc);
 		if (result != ACE6_ADC_OK)
-			hakios_tl("ace6-usbtemp: slot 0 disable failed result=%u\n", result);
+			hakios_tl("ace6-usbtemp: slot 0 cleanup failed result=%u state=%u\n", result, adc.slot_state);
 	}
 	if (adc_irq.attached)
 		hakios_tl("ace6-usbtemp: SDAM0 delivered=%u masked=%u\n",
