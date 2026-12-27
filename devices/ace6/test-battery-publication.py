@@ -121,7 +121,7 @@ public:
     void setCurrentCapacity(unsigned value) { staged.numbers["CurrentCapacity"] = value; }
     void setMaxCapacity(unsigned) {}
     void setVoltage(unsigned) {}
-    void setAmperage(int) {}
+    void setAmperage(int value) { staged.numbers["Amperage"] = value; }
     void setCycleCount(unsigned value) { staged.numbers["CycleCount"] = value; }
     void setTimeRemaining(int value) { staged.numbers["TimeRemaining"] = value; }
     void removeProperty(const OSSymbol *key) { published_properties.removeObject(key); }
@@ -225,6 +225,26 @@ int main()
         assert(dicts.at("ChargerData").numbers.empty());
         assert(service.updates == ++count);
     }
+    /* A stock SDP port can supply less than the active system consumes.
+     * Publish the controller status and signed pack current independently. */
+    const auto previous_state = state;
+    state.external = 1;
+    state.percent_hundredths = 7100;
+    state.minutes_to_full = -1;
+    for (int status : { 1, 3 }) {
+        state.status = status;
+        for (int current : { -894000, -146000, 0, 100000 }) {
+            state.current_ua = current;
+            service.report(&state);
+            const auto &ps = service.published_properties.numbers;
+            assert(ps.at("IsCharging") == (status == 1));
+            assert(ps.at("Ace6ChargingState") == status);
+            assert(ps.at("Amperage") == current / 1000);
+            assert(static_cast<int32_t>(ps.at("InstantAmperage")) == current / 1000);
+            assert(ps.at("ExternalConnected") == 1 && ps.at("Ace6USBInputCurrent") == 500);
+        }
+    }
+    state = previous_state;
     state.external = 1;
     state.status = 4;
     service.report(&state);

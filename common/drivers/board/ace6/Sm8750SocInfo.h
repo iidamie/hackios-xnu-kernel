@@ -71,6 +71,10 @@ typedef struct {
     uint32_t last_offset;                      /* last offset read or refused */
 } Sm8750SocInfo;
 
+/* Global partition only. On error discard the output, which may be partial. */
+Sm8750SocInfoStatus Sm8750SmemReadItemPrefix(const Sm8750SocInfoIo *smem, uint16_t item,
+                                           uint32_t *words, uint32_t bytes);
+
 /* Fills *info (also on failure, as far as the walk got). */
 Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo *info);
 

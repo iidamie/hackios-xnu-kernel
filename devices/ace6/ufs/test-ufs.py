@@ -103,6 +103,30 @@ def fixture(count, case):
     return data
 
 
+def charge_fixture(case):
+    table = bytearray(BLOCK)
+    name = 'oplusreserve1' if case != 'charge_missing' else 'other'
+    kind = bytes.fromhex('f06050cc8160cc4ab5ae12ce5e5fd82a')
+    if case == 'charge_wrong_type':
+        kind = b'invalid-type-GPT'
+    end = 1023 if case == 'charge_short' else 1535
+    struct.pack_into('<16s16sQQQ72s', table, 0, kind, b'test-partitionID',
+                     32, end, 0, name.encode('utf-16le'))
+    pieces = []
+    for current, other, entries in ((1, 2047, 2), (2047, 1, 2043)):
+        header = bytearray(struct.pack('<8sIIIIQQQQ16sQIII', b'EFI PART', 65536, 92, 0, 0,
+                                       current, other, 6, 2042, b'test-charge-disk',
+                                       entries, 32, 128, zlib.crc32(table)))
+        struct.pack_into('<I', header, 16, zlib.crc32(header))
+        pieces.append(header.ljust(BLOCK, b'\0'))
+    backup = bytearray(table)
+    if case == 'charge_bad_backup':
+        backup[0] ^= 1
+    record = bytearray(BLOCK)
+    struct.pack_into('<16sIII', record, 0x48a51f % BLOCK, b'cycle_cv_down', 200, 20, 120)
+    return fixture(32, 'root') + pieces[0] + table + bytes(BLOCK) + backup + pieces[1] + record
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -127,5 +151,10 @@ if __name__ == '__main__':
         for count, layout, case in product((32, 128), (['wide'], ['wide-scatter']),
                                           ('data_async', 'data_async_fence', 'data_async_timeout', 'data_async_upl')):
             subprocess.run([binary, case, 'mutex', *layout], input=fixture(count, case), cwd=tmp, timeout=5, check=True)
+            n += 1
+        for case in ('charge_ok', 'charge_badcap', 'charge_wrong_lun', 'charge_bad_backup',
+                     'charge_wrong_type', 'charge_missing', 'charge_short'):
+            subprocess.run([binary, case, 'mutex', 'wide'], input=charge_fixture(case),
+                           cwd=tmp, timeout=5, check=True)
             n += 1
         print(f'{n} simulated PLQ110 UFS tests passed')

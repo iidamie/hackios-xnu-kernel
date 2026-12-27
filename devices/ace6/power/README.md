@@ -1,4 +1,8 @@
-# Ace6 battery bring-up (V52 / V53)
+# Ace 6 battery and SDP charging
+
+The current System03 charging profile is described under
+[SDP charging](#sdp-charging). The V52/V53 sections below record the initial
+read-only GPIO prototype. Current builds use the GENI hardware controller.
 
 Android's actual driver binding is `sn28z729-battery` at `5-0055`, under the
 GENI I2C controller at `0x984000`. The runtime FDT resolves its active pin state
@@ -175,3 +179,56 @@ A failed refresh retains the last complete pair from this boot. Both fields
 are omitted before the first complete pair. In the PLQ110 battery-27 run,
 the two cells reported 3603 and 3610 mAh, and Darwin's 3603 mAh series-pack
 Qmax matched the stock Android benchmark.
+
+### SDP charging
+
+`--battery-sdp-policy` selects `ace6_battmgr=7` for UFS builds with the local
+ADSP firmware. This is the profile accepted on PLQ110 with System03 23G90
+through battery-53. Keep this argument in the routine payload. The kernel's
+unspecified mode remains disabled, while explicit telemetry and qualification
+profiles retain their separate behavior.
+
+Mode 7 reads the SN28 gauge through GENI, authenticates the pack with the
+stock AP provider, and reads the CV reduction record from `oplusreserve1`
+without writing the partition. A coherent attachment, sink role, dry connector,
+fresh gauge, two fresh thermistor readings and an inactive GPIO6 output are
+required before the stock ICL/FCC/FV votes can authorize charging.
+
+Startup disables output, releases input suspend, applies bounded ICL, per-cell
+FV and FCC, enables output, and reapplies the effective FCC and ICL votes.
+Each SET requires its own acknowledgment. Active changes update the affected
+limit independently. A USB event invalidates the plan after draining the
+in-flight response. Protection failures disable output before suspending input.
+The stock temperature-region hysteresis, voltage gear, CV aging and three-sample
+over-FV reduction remain active. Hardware readbacks are kept separate from AP
+requests and independent user policy inputs.
+
+The normal SDP budget is 500 mA ICL, further bounded by port capability.
+The tested temperature and voltage region selected 600 mA FCC and 4510 mV
+per-cell FV. FCC property 10 GET is an aggregate firmware value; the hardware
+FCC register at SID7 `0x2656` confirmed `0x0c`, or 600 mA. The charger can
+operate in constant current while the complete device has net battery discharge.
+
+The two connector thermistors use PMK8550 ADC5 SDAM0 with the stock mailbox,
+completion windows, status acknowledgment and slot recovery. A serialized
+normal-kernel-priority callout maintains the 50 ms sampling cadence, 50 ms
+pair validity and 100 ms freshness checks. PM8550VS GPIO6 uses PPID `0x98d`
+and the measured stock electrical configuration. The CC-disable/discharge
+overheat and recovery planner has host coverage. Its full hardware executor
+and physical overheat/recovery acceptance remain pending.
+
+`--battery-sdp-qualify` selects mode 6 for GET-only charger qualification.
+`--battery-telemetry` selects mode 3 for the existing gauge and USB telemetry.
+Neither profile enables mode 7 charger SETs.
+
+Clang and GCC ASan/UBSan cover GENI, PMIC request/reply and timeout handling,
+ADC5, GPIO6, policy votes, startup failures, active limit updates and IOKit
+publication. The stable composition also compiles and links all 104 kernel
+units. Hardware evidence covers cold-start and replug charging, both NTCs,
+500 mA ICL, 600 mA hardware FCC, USB 64 KiB each way and return to Android.
+The battery-53 retained snapshots span about 231 seconds of continuous
+attachment without the prior sampler-induced stop. Final sampler totals and
+gesture/flush lines were outside that run's retained USB windows.
+
+Battery health details, full-charge and user-pause UI acceptance, extreme
+thermal scenarios and additional charging protocols remain pending.

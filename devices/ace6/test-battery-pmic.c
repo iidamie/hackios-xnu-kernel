@@ -98,42 +98,87 @@ test_codec(void)
 		assert(ace6_battery_word(frame + 8) == (usb ? 0x32u : 0x30u));
 		assert(ace6_battery_word(frame + 12) == 0 && ace6_battery_word(frame + 16) == ids[query]);
 		assert(ace6_battery_word(frame + 20) == 0);
-		int32_t value = INT32_MIN;
+		struct ace6_pmic_sample value = { .value = INT32_MIN };
 		make_reply(query, (uint32_t)samples[query], 0, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame) - 1, &value) == ACE6_BATT_UNMATCHED);
-		assert(value == INT32_MIN);
+		assert(value.value == INT32_MIN);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-		assert(value == decoded[query]);
+		assert(value.value == decoded[query]);
 		make_reply(query, (uint32_t)samples[query], 9, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 		make_reply(query, (uint32_t)INT32_MIN, 0, frame);
 		assert(ace6_battery_decode(query, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 	}
 	uint8_t no_input[ACE6_BATT_BYTES];
-	int32_t present = 1;
+	struct ace6_pmic_sample present = { .value = 1 };
+	assert(ace6_battery_encode(ACE6_USB_PORT_LIMIT, no_input, sizeof(no_input)));
+	assert(ace6_battery_word(no_input + 8) == 0x32 && ace6_battery_word(no_input + 16) == 4);
+	make_reply(ACE6_USB_PORT_LIMIT, 500000, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_PORT_LIMIT, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present.value == 500000);
+	assert(ace6_battery_encode(ACE6_USB_POWER_ROLE, no_input, sizeof(no_input)));
+	assert(ace6_battery_word(no_input + 8) == 0x32 && ace6_battery_word(no_input + 16) == 0x47);
+	make_reply(ACE6_USB_POWER_ROLE, ACE6_USB_REVERSE, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_POWER_ROLE, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
+	assert(present.value == ACE6_USB_REVERSE);
+	make_reply(ACE6_USB_POWER_ROLE, 2, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_POWER_ROLE, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
+	present.value = 1;
 	make_reply(ACE6_USB_TYPE, 3, 0, no_input);
 	ace6_battery_put(no_input + 12, 6);
 	assert(ace6_battery_decode(ACE6_USB_TYPE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
-	assert(present == 1);
+	assert(present.value == 1);
 	make_reply(ACE6_USB_IN_STATUS, 0, 0, no_input);
 	assert(ace6_battery_decode(ACE6_USB_ONLINE, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
 	assert(ace6_battery_decode(ACE6_USB_IN_STATUS, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
-	assert(present == 0);
+	assert(present.value == 0);
+	const struct {
+		unsigned query;
+		uint32_t opcode, property, raw;
+		int32_t value;
+	} readbacks[] = {
+		{ ACE6_USB_INPUT_LIMIT, 0x32, 5, 1500000, 1500000 },
+		{ ACE6_USB_INPUT_LIMIT, 0x32, 5, 0, 0 },
+		{ ACE6_USB_INPUT_LIMIT, 0x32, 5, UINT32_MAX, ACE6_USB_ICL_RELEASED },
+		{ ACE6_BATT_FCC, 0x30, 10, 6500000, 6500000 },
+		{ ACE6_BATT_FV_RAW, 0x30, 8, 8900000, 8900000 },
+		{ ACE6_USB_CID, 0x32, 0x15, 1, 1 },
+		{ ACE6_USB_MOISTURE, 0x32, 9, 0, 0 },
+		{ ACE6_USB_MOISTURE, 0x32, 9, 1, 1 },
+		{ ACE6_BATT_FW_AUTH, 0x30, 0x1e, 1, 1 },
+		{ ACE6_BATT_FW_HMAC, 0x30, 0x28, 0, 0 },
+	};
+	for (unsigned i = 0; i < sizeof(readbacks) / sizeof(readbacks[0]); i++) {
+		unsigned query = readbacks[i].query;
+		assert(ace6_battery_encode(query, no_input, sizeof(no_input)));
+		assert(ace6_battery_word(no_input + 8) == readbacks[i].opcode);
+		assert(ace6_battery_word(no_input + 16) == readbacks[i].property);
+		struct ace6_pmic_sample value = { .value = -1 };
+		make_reply(query, readbacks[i].raw, 0, no_input);
+		assert(ace6_battery_decode(query, no_input, sizeof(no_input), &value) == ACE6_BATT_VALUE);
+		assert(value.value == readbacks[i].value);
+		make_reply(query, UINT32_MAX - 1, 0, no_input);
+		assert(ace6_battery_decode(query, no_input, sizeof(no_input), &value) == ACE6_BATT_REJECTED);
+		assert(value.value == readbacks[i].value);
+	}
 	for (int32_t status = ACE6_BATT_STATUS_UNKNOWN; status <= ACE6_BATT_STATUS_FULL; status++) {
-		int32_t actual = -1;
+		struct ace6_pmic_sample actual = { .value = -1 };
 		make_reply(ACE6_BATT_STATUS, (uint32_t)status, 0, no_input);
 		assert(ace6_battery_decode(ACE6_BATT_STATUS, no_input, sizeof(no_input), &actual) == ACE6_BATT_VALUE);
-		assert(actual == status);
+		assert(actual.value == status);
 		assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &actual) == ACE6_BATT_UNMATCHED);
 	}
 	make_reply(ACE6_BATT_STATUS, ACE6_BATT_STATUS_FULL + 1, 0, no_input);
 	assert(ace6_battery_decode(ACE6_BATT_STATUS, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
 	make_reply(ACE6_BATT_CHG_EN, 0, 0, no_input);
 	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_VALUE);
-	assert(present == 0);
+	assert(present.value == 0);
+	make_reply(ACE6_USB_MOISTURE, 2, 0, no_input);
+	assert(ace6_battery_decode(ACE6_USB_MOISTURE, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
+	assert(present.value == 0);
 	make_reply(ACE6_BATT_CHG_EN, 2, 0, no_input);
 	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
-	assert(present == 0);
+	assert(present.value == 0);
 	assert(ace6_battery_coherent(0, 0, 2, 1));
 	assert(ace6_battery_coherent(1, 1, 1, 1));
 	assert(!ace6_battery_coherent(1, 0, 2, 1));
@@ -151,6 +196,18 @@ make_charger_reply(uint8_t frame[ACE6_OEM_REPLY_BYTES], uint32_t phase, uint32_t
 	ace6_battery_put(frame + (3 + 16) * 4, phase);
 	ace6_battery_put(frame + (3 + 25) * 4, 0x260b);
 	ace6_battery_put(frame + (3 + 26) * 4, modes);
+	ace6_battery_put(frame + (3 + 27) * 4, 0x260c);
+	ace6_battery_put(frame + (3 + 28) * 4, 0x0c);
+	ace6_battery_put(frame + (3 + 31) * 4, 0x260e);
+	ace6_battery_put(frame + (3 + 32) * 4, 0x0c);
+	ace6_battery_put(frame + (3 + 41) * 4, 0x2642);
+	ace6_battery_put(frame + (3 + 42) * 4, 0x05);
+	ace6_battery_put(frame + (3 + 43) * 4, 0x2646);
+	ace6_battery_put(frame + (3 + 44) * 4, 1);
+	ace6_battery_put(frame + (3 + 99) * 4, 0x2b09);
+	ace6_battery_put(frame + (3 + 100) * 4, 0x63);
+	ace6_battery_put(frame + (3 + 103) * 4, 0x2b0b);
+	ace6_battery_put(frame + (3 + 104) * 4, 0x29);
 	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, ACE6_OEM_DATA_BYTES);
 }
 
@@ -164,15 +221,29 @@ test_charger_codec(void)
 	assert(ace6_battery_word(request + 8) == 0x10000 && ace6_battery_word(request + 12) == 512);
 	const int32_t expected[] = { 3, 1, 1, 1, 1, 4, 3, 3 };
 	uint8_t frame[ACE6_OEM_REPLY_BYTES];
-	int32_t value = -1;
+	struct ace6_pmic_sample value = { .value = -1 };
 	for (unsigned phase = 0; phase < 8; phase++) {
 		make_charger_reply(frame, 0x80 | phase, 0xb2);
 		assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-		assert(value == expected[phase]);
+		assert(value.value == expected[phase]);
+		assert(value.typec == ACE6_TYPEC_SINK);
+		assert(value.chgr.valid && value.chgr.status == (0x80 | phase) &&
+		    value.chgr.reg260c == 0x0c && value.chgr.reg260e == 0x0c && value.chgr.reg2642 == 0x05);
+		assert(value.chgr.enable_valid && value.chgr.reg2646 == 1);
 	}
+	make_charger_reply(frame, 0x83, 0xb2);
+	ace6_battery_put(frame + (3 + 44) * 4, 0);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(value.chgr.enable_valid && value.chgr.reg2646 == 0 && value.value == ACE6_BATT_STATUS_CHARGING);
+	ace6_battery_put(frame + (3 + 44) * 4, 0x100);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(!value.chgr.enable_valid && value.chgr.valid);
+	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, 42 * 4);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(!value.chgr.valid);
 	make_charger_reply(frame, 0x83, 0xb0);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
-	assert(value == ACE6_BATT_STATUS_NOT_CHARGING);
+	assert(value.value == ACE6_BATT_STATUS_NOT_CHARGING);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame) - 1, &value) == ACE6_BATT_REJECTED);
 	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, 26 * 4);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
@@ -180,12 +251,50 @@ test_charger_codec(void)
 	ace6_battery_put(frame + (3 + 25) * 4, 0x260a);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_REJECTED);
 	assert(ace6_battery_decode(ACE6_BATT_STATUS, frame, sizeof(frame), &value) == ACE6_BATT_UNMATCHED);
+
+	make_charger_reply(frame, 0x83, 0xb2);
+	const struct {
+		uint32_t state, misc;
+		enum ace6_typec_attachment expected;
+	} cases[] = {
+		{ 0x63, 0x29, ACE6_TYPEC_SINK },
+		{ 0x63, 0x69, ACE6_TYPEC_SOURCE },
+		{ 0x63, 0xa9, ACE6_TYPEC_SINK },
+		/* PLQ110 stock snapshot with CHGR=0x83, output enabled and CID=1. */
+		{ 0xa3, 0xab, ACE6_TYPEC_SINK },
+		{ 0x63, 0x39, ACE6_TYPEC_FAULT },
+		{ 0xa3, 0xbb, ACE6_TYPEC_FAULT },
+		{ 0x43, 0x80, ACE6_TYPEC_FAULT },
+		{ 0x63, 0xa1, ACE6_TYPEC_FAULT },
+		{ 0x63, 0xe9, ACE6_TYPEC_SOURCE },
+		{ 0x63, 0x21, ACE6_TYPEC_UNKNOWN },
+		{ 0x43, 0x29, ACE6_TYPEC_UNKNOWN },
+		{ 0x43, 0x00, ACE6_TYPEC_DETACHED },
+		{ 0x63, 0x129, ACE6_TYPEC_UNKNOWN },
+	};
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		ace6_battery_put(frame + (3 + 100) * 4, cases[i].state);
+		ace6_battery_put(frame + (3 + 104) * 4, cases[i].misc);
+		assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+		assert(value.typec == cases[i].expected && value.value == ACE6_BATT_STATUS_CHARGING);
+		assert(value.port.valid == (cases[i].misc <= UINT8_MAX));
+		if (value.port.valid)
+			assert(value.port.state == cases[i].state && value.port.misc == cases[i].misc);
+	}
+	ace6_battery_put(frame + (3 + 104) * 4, 0x29);
+	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, 104 * 4);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(value.typec == ACE6_TYPEC_UNKNOWN && !value.port.valid);
+	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, ACE6_OEM_DATA_BYTES);
+	ace6_battery_put(frame + (3 + 103) * 4, 0x2b0c);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(value.typec == ACE6_TYPEC_UNKNOWN && !value.port.valid);
 }
 
 static void
 test_channel(void)
 {
-	int32_t value = 0;
+	struct ace6_pmic_sample value = { .value = 0 };
 	assert(!ace6_adsp_pmic_start(false));
 	assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == ENXIO);
 	adsp_hw_up = true;
@@ -219,7 +328,7 @@ test_channel(void)
 	assert(ace6_adsp_pmic_result(&value) == EAGAIN);
 	blocked = false;
 	assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 12, 0));
-	assert(!ace6_adsp_pmic_result(&value) && value == 4750);
+	assert(!ace6_adsp_pmic_result(&value) && value.value == 4750);
 
 	uint8_t reply[ACE6_OEM_REPLY_BYTES];
 	make_charger_reply(reply, 0x83, 0xb2);
@@ -240,7 +349,8 @@ test_channel(void)
 		}
 		assert(pmic_receive(command, 1, 40, 16, remaining));
 	}
-	assert(!ace6_adsp_pmic_result(&value) && value == ACE6_BATT_STATUS_CHARGING);
+	assert(!ace6_adsp_pmic_result(&value) && value.value == ACE6_BATT_STATUS_CHARGING);
+	assert(value.typec == ACE6_TYPEC_SINK);
 	available = true;
 	assert(!ace6_adsp_pmic_send(ACE6_BATT_STATUS));
 	ace6_adsp_pmic_reconnect();
@@ -297,16 +407,105 @@ test_usb_notification(void)
 	blocked = false;
 	assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
 	assert(ace6_adsp_pmic_take_usb_notice(NULL) && !ace6_adsp_pmic_take_usb_notice(NULL));
-	int32_t value = -1;
-	assert(ace6_adsp_pmic_result(&value) == EAGAIN && value == -1);
+	struct ace6_pmic_sample value = { .value = -1 };
+	assert(ace6_adsp_pmic_result(&value) == EAGAIN && value.value == -1);
 	make_reply(ACE6_USB_ONLINE, 0, 0, message);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
-	assert(!ace6_adsp_pmic_result(&value) && value == 0);
+	assert(!ace6_adsp_pmic_result(&value) && value.value == 0);
 	ace6_adsp_pmic_reconnect();
 	pmic.close_ack = true;
 	pmic.remote = 0;
 	pmic_finish_close();
 	assert(pmic.subscribe_usb && !pmic.subscribed && !ace6_adsp_pmic_take_usb_notice(&connected) && !connected);
+}
+
+static void
+make_set_reply(uint8_t frame[ACE6_BATT_BYTES], uint32_t opcode, uint32_t property, uint32_t result)
+{
+	ace6_battery_put(frame, 32778);
+	ace6_battery_put(frame + 4, 1);
+	ace6_battery_put(frame + 8, opcode);
+	ace6_battery_put(frame + 12, property);
+	ace6_battery_put(frame + 16, 0); /* ACK has no authoritative readback. */
+	ace6_battery_put(frame + 20, result);
+}
+
+static void
+test_set_requests(void)
+{
+	const struct { enum ace6_pmic_control control; uint32_t opcode, property, value; } requests[] = {
+		{ ACE6_PMIC_SET_ICL_UA, 0x33, 5, 0 },
+		{ ACE6_PMIC_SET_ICL_UA, 0x33, 5, UINT32_MAX },
+		{ ACE6_PMIC_SET_ICL_UA, 0x33, 5, 500000 },
+		{ ACE6_PMIC_SET_CHARGE_ENABLED, 0x31, 0x18, 0 },
+		{ ACE6_PMIC_SET_CHARGE_ENABLED, 0x31, 0x18, 1 },
+		{ ACE6_PMIC_SET_FCC_UA, 0x31, 10, 600000 },
+		{ ACE6_PMIC_SET_FV_MV, 0x31, 8, 4490 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 0 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 1 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 2 },
+		{ ACE6_PMIC_SET_TYPEC_MODE, 0x33, 0x16, 3 },
+	};
+	memset(&pmic, 0, sizeof(pmic));
+	assert(ace6_adsp_pmic_start(true));
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_CONTROL_COUNT, 0) == EINVAL);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 2) == EINVAL);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_TYPEC_MODE, 4) == EINVAL);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == EAGAIN);
+	pmic.opened = pmic.subscribed = true;
+	pmic.remote = 17;
+	pmic.intents.head = &peer;
+
+	uint8_t *frame = incoming + 16;
+	for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); i++) {
+		available = true;
+		assert(!ace6_adsp_pmic_set(requests[i].control, requests[i].value));
+		assert(ace6_battery_word(outgoing + 8) == ACE6_BATT_BYTES);
+		assert(ace6_battery_word(outgoing + 16) == 32778 && ace6_battery_word(outgoing + 20) == 1);
+		assert(ace6_battery_word(outgoing + 24) == requests[i].opcode);
+		assert(ace6_battery_word(outgoing + 28) == 0);
+		assert(ace6_battery_word(outgoing + 32) == requests[i].property);
+		assert(ace6_battery_word(outgoing + 36) == requests[i].value);
+		assert(ace6_adsp_pmic_send(ACE6_BATT_STATUS) == EAGAIN);
+		assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_ICL_UA, 0) == EAGAIN);
+
+		struct ace6_pmic_sample value = { .value = -1 };
+		assert(ace6_adsp_pmic_result(&value) == EINVAL && value.value == -1);
+		make_set_reply(frame, requests[i].opcode - 1, requests[i].property, 0);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+		make_set_reply(frame, requests[i].opcode, requests[i].property + 1, 0);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+		make_set_reply(frame, requests[i].opcode, requests[i].property, 0);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES - 1, 0));
+		assert(ace6_adsp_pmic_result(NULL) == EAGAIN);
+
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, 16, 8));
+		memmove(frame, frame + 16, 8);
+		assert(pmic_receive(GLINK_TX_DATA_CONT, 1, 0, 8, 0));
+		assert(!ace6_adsp_pmic_result(NULL));
+	}
+
+	available = true;
+	assert(!ace6_adsp_pmic_set(ACE6_PMIC_SET_FCC_UA, 0));
+	make_set_reply(frame, 0x31, 10, 9);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(ace6_adsp_pmic_result(NULL) == EPROTO);
+
+	available = true;
+	assert(!ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0));
+	clock_us += PMIC_SET_TIMEOUT_US;
+	make_set_reply(frame, 0x31, 0x18, 0);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(ace6_adsp_pmic_result(NULL) == ETIMEDOUT);
+	assert(pmic.closing && pmic.close_sent && !pmic.pending);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == EAGAIN);
+	assert(ace6_adsp_pmic_result(NULL) == ENOTCONN);
+	pmic.close_ack = true;
+	pmic.remote = 0;
+	pmic_finish_close();
+	assert(!pmic.set_deadline && !pmic.pending && pmic.wanted);
+	ace6_adsp_pmic_stop();
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == ENXIO);
 }
 
 int
@@ -316,6 +515,7 @@ main(void)
 	test_charger_codec();
 	test_channel();
 	test_usb_notification();
-	puts("PLQ110 PMIC GET codec, USB notifications, GLINK intents, fragmented replies, and channel close passed");
+	test_set_requests();
+	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;
 }

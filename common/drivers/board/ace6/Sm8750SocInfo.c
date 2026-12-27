@@ -111,10 +111,10 @@ static Sm8750SocInfoStatus note_item(Ctx *c, uint32_t data, uint32_t bytes, uint
 }
 
 /* Linux qcom_smem_get_private(): the uncached list first, the cached list only if the item is not there,
- * each walk stopping at the first item 137. Reading no more than that keeps away from the end of the
+ * each walk stopping at the requested item. Reading no more than that keeps away from the end of the
  * partition unless it is needed; every read still goes through rd(). Offsets are relative to the
  * partition; every entry and item must lie between its list's ends. */
-static Sm8750SocInfoStatus find_item(Ctx *c)
+static Sm8750SocInfoStatus find_item(Ctx *c, uint16_t item)
 {
     Sm8750SocInfo *info = c->info;
     const uint32_t base = info->partition_offset, size = info->partition_bytes;
@@ -139,7 +139,7 @@ static Sm8750SocInfoStatus find_item(Ctx *c)
         uint64_t data = (uint64_t)at + ItemHeader + (w2 >> 16), end = data + w1;
         if ((w0 & 0xffff) != ItemCanary || (w2 & 0xffff) > w1 || end > free_uncached)
             return Sm8750SocInfoCorrupt;
-        if ((w0 >> 16) == Sm8750SmemSocInfoItem)
+        if ((w0 >> 16) == item)
             return note_item(c, (uint32_t)data, w1 - (w2 & 0xffff), Sm8750SocInfoFlagUncached);
         at = (uint32_t)end;
     }
@@ -153,13 +153,33 @@ static Sm8750SocInfoStatus find_item(Ctx *c)
         if ((w0 & 0xffff) != ItemCanary || (w2 & 0xffff) > w1 || w1 > e - free_cached)
             return Sm8750SocInfoCorrupt;
         const uint32_t data = e - w1;
-        if ((w0 >> 16) == Sm8750SmemSocInfoItem)
+        if ((w0 >> 16) == item)
             return note_item(c, data, w1 - (w2 & 0xffff), 0);
         if (data <= free_cached + stride)
             break;
         e = data - stride;
     }
     return Sm8750SocInfoMissing;
+}
+
+Sm8750SocInfoStatus
+Sm8750SmemReadItemPrefix(const Sm8750SocInfoIo *smem, uint16_t item, uint32_t *words, uint32_t bytes)
+{
+    if (!smem || !smem->read32 || !words || !bytes || (bytes & 3))
+        return Sm8750SocInfoArgument;
+    Sm8750SocInfo info = {0};
+    Ctx ctx = {smem, &info, 0, 0};
+    Sm8750SocInfoStatus status = global_entry(&ctx);
+    if (!status) status = find_item(&ctx, item);
+    if (status) return status;
+    if (info.item_bytes < bytes) return Sm8750SocInfoShort;
+    if (!inside_readable(info.item_offset, (uint64_t)info.item_offset + bytes)) return Sm8750SocInfoOutOfBounds;
+    bound(&ctx, info.item_offset, info.item_offset + bytes);
+    for (uint32_t off = 0; off < bytes; off += sizeof(*words)) {
+        status = rd(&ctx, info.item_offset + off, &words[off / sizeof(*words)]);
+        if (status) return status;
+    }
+    return Sm8750SocInfoOk;
 }
 
 uint32_t Sm8750SocCode(uint32_t fmt, uint32_t feature_code, uint32_t pcode)
@@ -180,7 +200,7 @@ Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo
     *info = (Sm8750SocInfo){0};
     Ctx ctx = {smem, info, 0, 0}, *c = &ctx;
 
-    if ((s = global_entry(c)) || (s = find_item(c)))
+    if ((s = global_entry(c)) || (s = find_item(c, Sm8750SmemSocInfoItem)))
         return s;
 
     const uint32_t item = info->item_offset, bytes = info->item_bytes;

@@ -135,6 +135,7 @@ static void *devfs_make_node(dev_t dev,int type,int uid,int gid,int perm,const c
     ++nodes; return &nodes;
 }
 static bool PE_parse_boot_argn(const char *name,uint32_t *out,unsigned sz) {
+    if (!strcmp(name, "ace6_battmgr") && !strncmp(scenario, "charge_", 7)) { *out = 7; return true; }
     if (!strcmp(name,"ace6_ufs_mutex")) { *out=use_mutex;return true; }
     if (!strcmp(name,"ace6_ufs_dma_batch")) { *out=use_dma_batch;return true; }
     if (!strcmp(name,"ace6_ufs_async") && !strncmp(scenario, "data_async", 10)) { *out=4;return true; }
@@ -158,7 +159,9 @@ static bool PE_parse_boot_argn(const char *name,uint32_t *out,unsigned sz) {
 }
 static uint32_t regs[0x3000 / 4];
 static bool h8_asleep;
-static uint8_t disk[256*4096];
+/* Keep only the blocks exercised by the second LUN's mock. */
+static uint8_t disk[256*4096], charge_gpt[5][4096], charge_block[4096];
+static unsigned charge_requests;
 static uint32_t plq_hc_rd(uint32_t off) {return regs[off/4];}
 static void plq_hc_wr(uint32_t off,uint32_t value);
 static vm_offset_t plq_probe(void) {return 1;}
@@ -200,7 +203,7 @@ static kern_return_t gic_v3_spi_restore(const struct gic_v3_spi_state *state)
     return KERN_SUCCESS;
 }
 static uintptr_t mock_physical(uintptr_t address);
-#include "Ace6Ufs.c"
+#include <Ace6Ufs.c>
 
 static void mock_biodone(buf_t bp)
 {
@@ -344,7 +347,13 @@ static void plq_hc_wr(uint32_t off,uint32_t value) {
         if (write) assert(plq110_ufs_be32(c+18) == nvram_target + (step == 1));
     }
     if (flush) assert(!slot && !plq110_ufs_be32(c+12) && !(utrd[7]&65535));
-    assert(c[2]==(c[16]==0x1b?0xd0:0));
+    bool charge_lun = c[2] == PLQ_CHARGE_LUN;
+    if (charge_lun) {
+        assert(!strncmp(scenario, "charge_", 7) && !parallel && (c[16] == 0x25 || c[16] == 0x28));
+        ++charge_requests;
+    } else {
+        assert(c[2] == (c[16] == 0x1b ? 0xd0 : 0));
+    }
     if (IS("timeout")) return;
     if (slot) {
         uint32_t *prd=(uint32_t *)(void *)(c+1024);
@@ -353,7 +362,19 @@ static void plq_hc_wr(uint32_t off,uint32_t value) {
         const uint8_t *src;
         uint8_t capacity[8]={0,0,0,255,0,0,16,0};
         if (c[16]==0x25) {
-            assert(n==8); if (IS("badcap")) capacity[6]=2; src=capacity;
+            assert(n==8);
+            if (charge_lun) { capacity[2] = 7; capacity[3] = 0xff; }
+            if (IS("badcap") || (charge_lun && IS("charge_badcap"))) capacity[6]=2;
+            src=capacity;
+        } else if (charge_lun) {
+            assert(n == 4096);
+            switch (lba) {
+            case 1: src = charge_gpt[0]; break;
+            case 2: src = charge_gpt[1]; break;
+            case 2043: src = charge_gpt[3]; break;
+            case 2047: src = charge_gpt[4]; break;
+            default: assert(lba == 32 + PLQ_CHARGE_CV_OFFSET / PLQ_UFS_BLOCK); src = charge_block; break;
+            }
         } else {
             assert((write || c[16]==0x28) && n==4096u*c[24] && n &&
                    n<=transfer_blocks(plq)*4096 && lba<256 && lba+n/4096<=256);
@@ -399,7 +420,9 @@ static void plq_hc_wr(uint32_t off,uint32_t value) {
         assert(total==n);
         if (h8_probe && IS("h8_bad_gpt")) plq->data_va[7] ^= 1;
     }
-    c[512]=0x21;c[515]=IS("invalidtag")?3:slot;c[527]=IS("residual");utrd[2]=0;
+    c[512] = 0x21;
+    c[514] = charge_lun && !IS("charge_wrong_lun") ? PLQ_CHARGE_LUN : 0;
+    c[515]=IS("invalidtag")?3:slot;c[527]=IS("residual");utrd[2]=0;
     if (IS("probe_error") && reads==6) c[527]=1;
     if ((IS("data_nvram_read_error") && c[16] == 0x28 && last_read == 226) ||
         (nvram_io && ((nvram_commands == 1 && IS("data_nvram_tail_error")) ||
@@ -560,7 +583,12 @@ int main(int argc,char **argv) {
             use_dma_batch = !strcmp(argv[i], "wide-scatter") ? 2 : 1;
         }
     }
-    scenario=argv[1]; mode=IS("scan") || IS("stock") || IS("wake") || IS("entry") ? 1:2;
+    scenario=argv[1];
+    if (!strncmp(scenario, "charge_", 7)) {
+        assert(fread(charge_gpt, 1, sizeof(charge_gpt), stdin) == sizeof(charge_gpt));
+        assert(fread(charge_block, 1, sizeof(charge_block), stdin) == sizeof(charge_block));
+    }
+    mode=IS("scan") || IS("stock") || IS("wake") || IS("entry") ? 1:2;
     if (!strncmp(scenario,"probe",5)) mode=3;
     if(IS("off")) mode=0;
     if(IS("wrongboard")) board.name="other";
@@ -574,6 +602,23 @@ int main(int argc,char **argv) {
     var_crc=plq_gpt_crc(disk+160*4096+72,16,false);
     if (NVRAM_CASE) { test_nvram(); return 0; }
     ace6_ufs_init();
+    if (!strncmp(scenario, "charge_", 7)) {
+        uint8_t record[ACE6_CHARGE_CV_RECORD_SIZE] = { 0 };
+        bool available = ace6_ufs_charge_cv_record(record);
+        assert(available == IS("charge_ok"));
+        assert(lun_blocks == 256 && nodes == 1 && plq->ready && list_base() == plq->dma_pa);
+        if (available) {
+            assert(charge_requests == 6);
+            assert(!memcmp(record, "cycle_cv_down", sizeof("cycle_cv_down")));
+            assert(plq_gpt_u32(record + 16) == 200);
+        } else {
+            assert(charge_requests == (IS("charge_badcap") || IS("charge_wrong_lun") ? 1 : 5));
+        }
+        assert(plq_ufs_issue(0x2a, PLQ_CHARGE_LUN, 2048, 32, 1) == EPERM);
+        assert(plq_ufs_issue(0x28, PLQ_CHARGE_LUN, 2048, 2048, 1) == EINVAL);
+        assert(ace6_ufs_finish() && list_base() == saved_base);
+        return 0;
+    }
     if (IS("data_async_upl")) { test_async_upl(); return 0; }
     if (!strncmp(scenario, "data_async", 10)) { test_async(); return 0; }
     if (H8_CASE) {

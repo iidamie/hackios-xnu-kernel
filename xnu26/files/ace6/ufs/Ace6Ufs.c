@@ -267,31 +267,34 @@ static const uint8_t nvram_type[16] = {
     0x2d, 0x47, 0xf9, 0x7b, 0x95, 0x0d, 0x78, 0x5e, 0x92, 0x1b, 0x9d, 0xcd, 0x5f, 0x9c, 0x61, 0xfa
 };
 
-/* Only LUN 0 GPT metadata is read during discovery. Its last LBA comes from
- * READ CAPACITY, never a possibly stale primary GPT. */
-static bool discover(uint8_t *scratch, struct partition_range parts[PART_COUNT])
+/* Use the device's reported last LBA to locate the backup GPT. */
+static bool
+plq_read_gpt(uint8_t lun, uint64_t capacity, uint8_t *scratch)
 {
     uint8_t *primary = scratch, *backup = primary + PLQ_UFS_BLOCK;
     uint8_t *table = backup + PLQ_UFS_BLOCK;
-    if (lun_blocks < 5 || lun_blocks > UINT32_MAX ||
-        !read_blocks(1, 1, primary) || !read_blocks((uint32_t)(lun_blocks - 1), 1, backup) ||
-        !plq_gpt_header_ok(primary) || !plq_gpt_header_ok(backup)) return false;
+    if (capacity < 5 || capacity > UINT32_MAX ||
+        plq_ufs_issue(0x28, lun, capacity, 1, 1)) return false;
+    memcpy(primary, plq->data_va, PLQ_UFS_BLOCK);
+    if (plq_ufs_issue(0x28, lun, capacity, (uint32_t)(capacity - 1), 1)) return false;
+    memcpy(backup, plq->data_va, PLQ_UFS_BLOCK);
+    if (!plq_gpt_header_ok(primary) || !plq_gpt_header_ok(backup)) return false;
     uint32_t count = plq_gpt_u32(primary + 80), blocks = count / 32u;
     uint64_t first = plq_gpt_u64(primary + 40), last = plq_gpt_u64(primary + 48);
     /* PLQ110 reserves four blocks for a 32-entry array occupying only one.
      * Use the backup header's pointer, bounded to the reserved GPT area. */
     uint64_t backup_table = plq_gpt_u64(backup + 72);
-    if (lun_blocks < 3u + blocks * 2u || plq_gpt_u64(primary + 24) != 1 ||
-        plq_gpt_u64(primary + 32) != lun_blocks - 1 || plq_gpt_u64(backup + 24) != lun_blocks - 1 ||
+    if (capacity < 3u + blocks * 2u || plq_gpt_u64(primary + 24) != 1 ||
+        plq_gpt_u64(primary + 32) != capacity - 1 || plq_gpt_u64(backup + 24) != capacity - 1 ||
         plq_gpt_u64(backup + 32) != 1 || first < 2u + blocks || first > last ||
-        backup_table <= last || backup_table < lun_blocks - 5 ||
-        backup_table > lun_blocks - 1 - blocks || plq_gpt_u64(primary + 72) != 2 ||
+        backup_table <= last || backup_table < capacity - 5 ||
+        backup_table > capacity - 1 - blocks || plq_gpt_u64(primary + 72) != 2 ||
         !plq_gpt_equal(primary + 40, backup + 40, 32) || !plq_gpt_equal(primary + 80, backup + 80, 12) ||
-        !read_blocks(2, blocks, table) || plq_gpt_crc(table, count * 128u, false) != plq_gpt_u32(primary + 88) ||
-        plq_ufs_exec_ro(0x28, (uint32_t)backup_table, blocks) ||
+        plq_ufs_issue(0x28, lun, capacity, 2, blocks)) return false;
+    memcpy(table, plq->data_va, count * 128u);
+    if (plq_gpt_crc(table, count * 128u, false) != plq_gpt_u32(primary + 88) ||
+        plq_ufs_issue(0x28, lun, capacity, (uint32_t)backup_table, blocks) ||
         !plq_gpt_equal(table, plq->data_va, count * 128u)) return false;
-    table_crc = plq_gpt_u32(primary + 88);
-    unsigned used = 0;
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t *e = table + 128u * i;
         if (plq_gpt_zero(e, 16)) continue;
@@ -303,6 +306,21 @@ static bool discover(uint8_t *scratch, struct partition_range parts[PART_COUNT])
             if (plq_gpt_equal(e + 16, other + 16, 16) ||
                 (lo <= plq_gpt_u64(other + 40) && plq_gpt_u64(other + 32) <= hi)) return false;
         }
+    }
+    return true;
+}
+
+static bool discover(uint8_t *scratch, struct partition_range parts[PART_COUNT])
+{
+    if (!plq_read_gpt(0, lun_blocks, scratch)) return false;
+    uint32_t count = plq_gpt_u32(scratch + 80);
+    uint8_t *table = scratch + 2 * PLQ_UFS_BLOCK;
+    table_crc = plq_gpt_u32(scratch + 88);
+    unsigned used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *e = table + 128u * i;
+        if (plq_gpt_zero(e, 16)) continue;
+        uint64_t lo = plq_gpt_u64(e + 32), hi = plq_gpt_u64(e + 40);
         ++used;
         for (unsigned p = 0; p < PART_COUNT; ++p) {
             if (!plq_gpt_name(e, part_names[p])) continue;
@@ -325,6 +343,8 @@ static bool discover(uint8_t *scratch, struct partition_range parts[PART_COUNT])
     plq->pblks[0] = parts[SYSTEM_PART].blocks;
     return true;
 }
+
+#include "Ace6UfsBattery.inc"
 
 /* Exercise all eight DMA pages and check the first and last 128 KiB of
  * each dedicated partition. Never log the contents of a disk block. */
@@ -624,6 +644,13 @@ static void scan(uint32_t mode, bool load_nvram)
     }
     if (mode == 2 && parts[SYSTEM_PART].expected_type &&
         ufs_h8_start(cap, scratch) && system_container(scratch)) {
+        uint32_t battery_mode;
+        if (PE_parse_boot_argn("ace6_battmgr", &battery_mode, sizeof(battery_mode)) &&
+            battery_mode == ACE6_BATTERY_SN28_SDP_POLICY) {
+            charge_cv_available = plq_read_charge_cv(scratch);
+            hakios_tl("ace6-ufs: PLQ110 charge CV record present=%u\n", (unsigned)charge_cv_available);
+        }
+        if (!s->ready) goto done;
         data_candidate = data_container(parts, scratch);
         if (!s->ready) goto done;
         s->bsize[0] = PLQ_UFS_BLOCK;
