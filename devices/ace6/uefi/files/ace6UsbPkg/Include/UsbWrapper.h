@@ -7,6 +7,23 @@
 #define ACE6_USB_QSCRATCH (ACE6_USB_CORE+0xf8800ULL)
 #define ACE6_USB_QSCRATCH_CLK 0x109U
 #define ACE6_USB_QSCRATCH_VBUS 0x10100000U
+#define ACE6_USB_QSCRATCH_VBUS_VALID 0x00100000U
+#define ACE6_USB_QSCRATCH_SESSION_SELECT 0x10000000U
+/* Keep software session selection asserted while withdrawing device VBUS,
+ * as in the OnePlus MSM peripheral stop path. Preserve unrelated bits. */
+static inline int ace6_usb_wrapper_session(usb_u32 (*rd)(usb_u64),
+    void (*wr)(usb_u64, usb_u32), int present)
+{
+    const usb_u64 address = ACE6_USB_QSCRATCH + 0x10;
+    const usb_u32 old = rd(address);
+    if (old == 0xffffffffU) return 0;
+    const usb_u32 next = (old & ~ACE6_USB_QSCRATCH_VBUS) |
+        ACE6_USB_QSCRATCH_SESSION_SELECT |
+        (present ? ACE6_USB_QSCRATCH_VBUS_VALID : 0);
+    if (next != old) wr(address, next);
+    const usb_u32 actual = rd(address);
+    return actual != 0xffffffffU && actual == next;
+}
 enum ace6_usb_wrapper_code {UsbWrapperReady,UsbWrapperUnreadable,UsbWrapperReadback};
 struct ace6_usb_wrapper {usb_u32 code,writes,before_general,before_hs,after_general,after_hs;};
 static inline usb_u32 ace6_usb_wrapper_prepare(usb_u32 (*read32)(usb_u64),void (*write32)(usb_u64,usb_u32),void (*delay_us)(usb_u32),struct ace6_usb_wrapper *w) {
