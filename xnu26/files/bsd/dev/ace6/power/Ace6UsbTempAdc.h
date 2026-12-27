@@ -20,6 +20,7 @@ enum {
 
 enum ace6_adc_result {
 	ACE6_ADC_OK, ACE6_ADC_IO, ACE6_ADC_TIMEOUT, ACE6_ADC_CONVERSION_FAULT, ACE6_ADC_INVALID,
+	ACE6_ADC_CONFIG_MISMATCH,
 };
 
 struct ace6_adc_io {
@@ -96,6 +97,13 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 	config[5] = channel;
 	config[6] = (config[6] & ~0x0f) | 0x02; /* 200 µs hardware settling. */
 	if (!io->write(io->ctx, ACE6_ADC_SID, config, sizeof(config))) return ACE6_ADC_IO;
+	/* Check both SPMI data words before starting a conversion. A successful
+	 * bus transaction alone does not qualify the selected sensor. */
+	uint8_t readback[sizeof(config)];
+	if (!io->read(io->ctx, ACE6_ADC_SID, readback, sizeof(readback))) return ACE6_ADC_IO;
+	for (unsigned i = 0; i < sizeof(config); i++) {
+		if (readback[i] != config[i]) return ACE6_ADC_CONFIG_MISMATCH;
+	}
 	io->pending = true;
 	if (!ace6_adc_write_byte(io, ACE6_ADC_REQUEST, ACE6_ADC_START)) return ACE6_ADC_IO;
 

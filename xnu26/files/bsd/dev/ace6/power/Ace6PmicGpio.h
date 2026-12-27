@@ -15,6 +15,7 @@ enum ace6_pmic_gpio_register {
 	ACE6_PMIC_GPIO_MODE_CTL = 0x40,
 	ACE6_PMIC_GPIO_DIG_VIN_CTL = 0x41,
 	ACE6_PMIC_GPIO_DIG_PULL_CTL = 0x42,
+	ACE6_PMIC_GPIO_DIG_IN_CTL = 0x43,
 	ACE6_PMIC_GPIO_DIG_OUT_CTL = 0x45,
 	ACE6_PMIC_GPIO_OUT_SOURCE_CTL = 0x44,
 	ACE6_PMIC_GPIO_EN_CTL = 0x46,
@@ -25,9 +26,11 @@ enum {
 	ACE6_PM8550VS_J_GPIO6_PPID = 0x98d,
 	ACE6_PMIC_GPIO_TYPE_GPIO = 0x10,
 	ACE6_PMIC_GPIO_SUBTYPE_LV = 0x10,
+	ACE6_PMIC_GPIO_SUBTYPE_LV_VIN2 = 0x12,
 	ACE6_PMIC_GPIO_SUBTYPE_MV_VIN3 = 0x13,
 	ACE6_PMIC_GPIO_VIN0 = 0,
 	ACE6_PMIC_GPIO_NO_PULL = 5,
+	ACE6_PMIC_GPIO_INPUT = 0,
 	ACE6_PMIC_GPIO_INPUT_OUTPUT = 2,
 	ACE6_PMIC_GPIO_ENABLED = 0x80,
 	/* DT PMIC_GPIO_STRENGTH_LOW (3) maps to hardware drive code 1. */
@@ -42,6 +45,27 @@ struct ace6_pmic_gpio_state {
 struct ace6_pmic_gpio_write {
 	uint8_t reg, value;
 };
+
+/* PLQ110 usbtemp_l_gpio_default and usbtemp_r_gpio_default both select
+ * normal function, no pull and high impedance. Disable before changing
+ * mux or pull so an inherited output mode cannot drive the sensor. */
+static const struct ace6_pmic_gpio_write ace6_pmic_gpio_ntc_state[] = {
+	{ ACE6_PMIC_GPIO_EN_CTL, 0 },
+	{ ACE6_PMIC_GPIO_MODE_CTL, ACE6_PMIC_GPIO_INPUT },
+	{ ACE6_PMIC_GPIO_DIG_PULL_CTL, ACE6_PMIC_GPIO_NO_PULL },
+	{ ACE6_PMIC_GPIO_DIG_IN_CTL, 0 },
+	{ ACE6_PMIC_GPIO_OUT_SOURCE_CTL, 0 },
+};
+
+static inline bool
+ace6_pmic_gpio_ntc_matches(const uint8_t *registers)
+{
+	for (unsigned i = 0; i < sizeof(ace6_pmic_gpio_ntc_state) / sizeof(ace6_pmic_gpio_ntc_state[0]); i++) {
+		const struct ace6_pmic_gpio_write *entry = &ace6_pmic_gpio_ntc_state[i];
+		if (registers[entry->reg - ACE6_PMIC_GPIO_MODE_CTL] != entry->value) return false;
+	}
+	return true;
+}
 
 static inline bool
 ace6_pmic_gpio_identity_valid(const struct ace6_pmic_gpio_state *state)

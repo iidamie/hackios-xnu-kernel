@@ -66,6 +66,16 @@ test_order_and_readback_contract(void)
 	assert(plan[4].reg == 0x44 && plan[4].value == 0);
 	assert(plan[5].reg == 0x46 && plan[5].value == 0x80);
 	assert(ace6_pmic_gpio_output_plan(true, plan) == 6 && plan[4].value == 0x80);
+	assert(ace6_pmic_gpio_ntc_state[0].reg == ACE6_PMIC_GPIO_EN_CTL &&
+	    ace6_pmic_gpio_ntc_state[0].value == 0);
+	uint8_t pin[] = { 0, 0, 5, 0, 0, 1, 0 };
+	assert(ace6_pmic_gpio_ntc_matches(pin));
+	for (unsigned i = 0; i < sizeof(ace6_pmic_gpio_ntc_state) / sizeof(ace6_pmic_gpio_ntc_state[0]); i++) {
+		unsigned offset = ace6_pmic_gpio_ntc_state[i].reg - ACE6_PMIC_GPIO_MODE_CTL;
+		pin[offset] ^= 0x80;
+		assert(!ace6_pmic_gpio_ntc_matches(pin));
+		pin[offset] ^= 0x80;
+	}
 	puts("PM8550VS GPIO6 identity, pinctrl states, write order and readback contract passed");
 }
 

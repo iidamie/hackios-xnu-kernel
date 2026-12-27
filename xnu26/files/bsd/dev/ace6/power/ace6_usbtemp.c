@@ -11,6 +11,7 @@
 #include "board.h"
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
+#include "Ace6PmicGpio.h"
 #include "Ace6PowerSpmi.h"
 #include "Ace6UsbTempAdc.h"
 #include "ace6_usbtemp.h"
@@ -21,9 +22,17 @@ extern void hakios_tl(const char *, ...) __printflike(1, 2);
 
 /* PLQ110 live FDT: PMK8550 SID 0, ADC5 SDAM0 at 0x9000,
  * PMIC arbiter bus 0 and AP execution environment 0. */
-enum { SDAM0_PPID = 0x090 };
+enum {
+	SDAM0_PPID = 0x090,
+	PMIH010X_USB_TEMP_LEFT_PPID = 0x78d, PMIH010X_USB_TEMP_RIGHT_PPID = 0x799,
+};
 
-static vm_offset_t observer_map, writer_map, adc_reader;
+struct usbtemp_spmi {
+	vm_offset_t observer, writer, reader;
+	unsigned apid;
+};
+
+static struct usbtemp_spmi sdam;
 static thread_call_t sampler;
 static uintptr_t generation;
 static uint64_t sampled_at;
@@ -52,30 +61,98 @@ usbtemp_wait_us(unsigned interval)
 }
 
 static bool
-usbtemp_adc_read(void *unused __unused, uint8_t reg, uint8_t *bytes, unsigned count)
+usbtemp_spmi_read(void *ctx, uint8_t reg, uint8_t *bytes, unsigned count)
 {
+	const struct usbtemp_spmi *bus = ctx;
 	boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
 	hakios_spmi_lock();
-	const char *error = hakios_spmi_read(adc_reader, reg, bytes, count);
+	const char *error = hakios_spmi_read(bus->reader, reg, bytes, count);
 	hakios_spmi_unlock();
 	ml_set_interrupts_enabled(interrupts);
 	return error == NULL;
 }
 
 static bool
-usbtemp_adc_write(void *unused __unused, uint8_t reg, const uint8_t *bytes, unsigned count)
+usbtemp_spmi_write(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 {
+	const struct usbtemp_spmi *bus = ctx;
 	boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
 	hakios_spmi_lock();
-	const char *error = hakios_spmi_write_bytes(writer_map, reg, bytes, count);
+	const char *error = hakios_spmi_write_bytes(bus->writer, reg, bytes, count);
 	hakios_spmi_unlock();
 	ml_set_interrupts_enabled(interrupts);
 	return error == NULL;
 }
 
 static struct ace6_adc_io adc = {
-	.read = usbtemp_adc_read, .write = usbtemp_adc_write, .now_us = usbtemp_now_us, .wait_us = usbtemp_wait_us,
+	.ctx = &sdam, .read = usbtemp_spmi_read, .write = usbtemp_spmi_write,
+	.now_us = usbtemp_now_us, .wait_us = usbtemp_wait_us,
 };
+
+static bool
+usbtemp_spmi_map(struct usbtemp_spmi *bus, uint16_t ppid)
+{
+	if (!ace6_power_spmi_map(ppid, &bus->observer, &bus->writer, &bus->apid)) return false;
+	bus->reader = bus->observer + ARB_V7_OBSERVER_CHANNEL * bus->apid;
+	return true;
+}
+
+static void
+usbtemp_spmi_unmap(struct usbtemp_spmi *bus)
+{
+	ace6_power_spmi_unmap(bus->writer, ARB_V7_WRITE_CHANNEL);
+	ace6_power_spmi_unmap(bus->observer, ARB_V7_OBSERVER_SIZE);
+	*bus = (struct usbtemp_spmi){ 0 };
+}
+
+static bool
+usbtemp_prepare_pin(uint16_t ppid, uint8_t subtype)
+{
+	struct usbtemp_spmi pin = { 0 };
+	uint8_t id[2] = { 0 }, config[ACE6_PMIC_GPIO_EN_CTL - ACE6_PMIC_GPIO_MODE_CTL + 1] = { 0 };
+	bool ready = usbtemp_spmi_map(&pin, ppid) &&
+	    usbtemp_spmi_read(&pin, ACE6_PMIC_GPIO_TYPE, id, sizeof(id)) &&
+	    id[0] == ACE6_PMIC_GPIO_TYPE_GPIO && id[1] == subtype &&
+	    usbtemp_spmi_read(&pin, ACE6_PMIC_GPIO_MODE_CTL, config, sizeof(config));
+	if (ready && !ace6_pmic_gpio_ntc_matches(config)) {
+		ready = pin.writer != 0;
+		for (unsigned i = 0; ready && i < sizeof(ace6_pmic_gpio_ntc_state) /
+		    sizeof(ace6_pmic_gpio_ntc_state[0]); i++) {
+			const struct ace6_pmic_gpio_write *entry = &ace6_pmic_gpio_ntc_state[i];
+			ready = usbtemp_spmi_write(&pin, entry->reg, &entry->value, 1);
+		}
+		ready = ready && usbtemp_spmi_read(&pin, ACE6_PMIC_GPIO_MODE_CTL, config, sizeof(config)) &&
+		    ace6_pmic_gpio_ntc_matches(config);
+	}
+	hakios_tl("ace6-usbtemp: NTC GPIO PPID=%#x APID=%u writable=%d id=%#x/%#x mode=%#x pull=%#x in=%#x source=%#x enable=%#x ready=%d\n",
+	    ppid, pin.apid, pin.writer != 0, id[0], id[1], config[0], config[2], config[3], config[4], config[6], ready);
+	usbtemp_spmi_unmap(&pin);
+	return ready;
+}
+
+static void
+usbtemp_log_adc_failure(enum ace6_adc_result result)
+{
+	uint8_t config[7], hs_status[2], eoc, errors, request;
+	if (usbtemp_spmi_read(&sdam, ACE6_ADC_SID, config, sizeof(config))) {
+		hakios_tl("ace6-usbtemp: ADC5 config sid=%#x slot=%#x timer=%#x dig=%#x avg=%#x channel=%#x settle=%#x\n",
+		    config[0], config[1], config[2], config[3], config[4], config[5], config[6]);
+	}
+	if (result == ACE6_ADC_TIMEOUT &&
+	    usbtemp_spmi_read(&sdam, ACE6_ADC_HS, hs_status, sizeof(hs_status)) &&
+	    usbtemp_spmi_read(&sdam, ACE6_ADC_EOC, &eoc, 1) &&
+	    usbtemp_spmi_read(&sdam, ACE6_ADC_ERRORS, &errors, 1) &&
+	    usbtemp_spmi_read(&sdam, ACE6_ADC_REQUEST, &request, 1)) {
+		uint8_t irq[9];
+		hakios_tl("ace6-usbtemp: ADC5 timeout hs=%#x status=%#x eoc=%#x errors=%#x request=%#x\n",
+		    hs_status[0], hs_status[1], eoc, errors, request);
+		if (usbtemp_spmi_read(&sdam, 0x10, irq, 8) &&
+		    usbtemp_spmi_read(&sdam, 0x18, &irq[8], 1)) {
+			hakios_tl("ace6-usbtemp: SDAM0 IRQ rt=%#x type=%#x pol=%#x/%#x enabled=%#x latched=%#x pending=%#x\n",
+			    irq[0], irq[1], irq[2], irq[3], irq[5], irq[7], irq[8]);
+		}
+	}
+}
 
 static void
 usbtemp_schedule(unsigned delay_ms)
@@ -119,16 +196,8 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 		if (result != previous_result && result != ACE6_ADC_OK) {
 			hakios_tl("ace6-usbtemp: ADC5 channel=%#x result=%d pending=%d raw=%#x/%#x\n",
 			    channel, result, adc.pending, left, right);
-			if (result == ACE6_ADC_TIMEOUT) {
-				uint8_t hs_status[2], eoc, errors, request;
-				if (usbtemp_adc_read(NULL, ACE6_ADC_HS, hs_status, sizeof(hs_status)) &&
-				    usbtemp_adc_read(NULL, ACE6_ADC_EOC, &eoc, 1) &&
-				    usbtemp_adc_read(NULL, ACE6_ADC_ERRORS, &errors, 1) &&
-				    usbtemp_adc_read(NULL, ACE6_ADC_REQUEST, &request, 1)) {
-					hakios_tl("ace6-usbtemp: ADC5 timeout hs=%#x status=%#x eoc=%#x errors=%#x request=%#x\n",
-					    hs_status[0], hs_status[1], eoc, errors, request);
-				}
-			}
+			if (result == ACE6_ADC_TIMEOUT || result == ACE6_ADC_CONFIG_MISMATCH)
+				usbtemp_log_adc_failure(result);
 		}
 		previous_result = result;
 		valid = result == ACE6_ADC_OK && now - started_at < ACE6_USBTEMP_MONITOR_MS * 1000;
@@ -150,9 +219,9 @@ ace6_usbtemp_start(void)
 {
 	const struct hakios_board *board = hakios_board();
 	if (!board || strcmp(board->name, "ace6") != 0) return false;
-	unsigned channel;
-	if (ace6_power_spmi_map(SDAM0_PPID, &observer_map, &writer_map, &channel) && writer_map) {
-		adc_reader = observer_map + ARB_V7_OBSERVER_CHANNEL * channel;
+	const bool left = usbtemp_prepare_pin(PMIH010X_USB_TEMP_LEFT_PPID, ACE6_PMIC_GPIO_SUBTYPE_MV_VIN3);
+	const bool right = usbtemp_prepare_pin(PMIH010X_USB_TEMP_RIGHT_PPID, ACE6_PMIC_GPIO_SUBTYPE_LV_VIN2);
+	if (left && right && usbtemp_spmi_map(&sdam, SDAM0_PPID) && sdam.writer) {
 		sampler = thread_call_allocate_with_options(usbtemp_sample, NULL,
 		    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
 	}
@@ -160,7 +229,7 @@ ace6_usbtemp_start(void)
 		ace6_usbtemp_stop();
 		return false;
 	}
-	hakios_tl("ace6-usbtemp: PMK8550 SDAM0 APID=%u available for connector qualification\n", channel);
+	hakios_tl("ace6-usbtemp: PMK8550 SDAM0 APID=%u available for connector qualification\n", sdam.apid);
 	return true;
 }
 
@@ -228,7 +297,5 @@ ace6_usbtemp_stop(void)
 		thread_call_cancel_wait(call);
 		thread_call_free(call);
 	}
-	ace6_power_spmi_unmap(writer_map, ARB_V7_WRITE_CHANNEL);
-	ace6_power_spmi_unmap(observer_map, ARB_V7_OBSERVER_SIZE);
-	writer_map = observer_map = adc_reader = 0;
+	usbtemp_spmi_unmap(&sdam);
 }

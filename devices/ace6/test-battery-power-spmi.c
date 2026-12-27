@@ -24,7 +24,10 @@ static vm_offset_t round_page(vm_offset_t value) { return trunc_page(value + 0x3
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6PowerSpmi.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6PmicGpio.h"
 
-enum { ADC_APID = 593, GPIO_APID = 665, GPIO_OTHER_OWNER_APID = 664 };
+enum {
+	ADC_APID = 593, GPIO_APID = 665, GPIO_OTHER_OWNER_APID = 664,
+	LEFT_NTC_APID = 645, RIGHT_NTC_APID = 647,
+};
 static unsigned reported_apids = 1024;
 static unsigned map_reads, mappings, unmappings;
 
@@ -57,12 +60,16 @@ rd(vm_offset_t address)
 	if (address == ACE6_POWER_SPMI_CORE + ARB_FEATURES) return reported_apids;
 	if (address == ACE6_POWER_SPMI_OWNER + 4 * GPIO_OTHER_OWNER_APID) return 1;
 	if (address == ACE6_POWER_SPMI_OWNER + 4 * GPIO_APID ||
-	    address == ACE6_POWER_SPMI_OWNER + 4 * ADC_APID) return 0;
+	    address == ACE6_POWER_SPMI_OWNER + 4 * ADC_APID ||
+	    address == ACE6_POWER_SPMI_OWNER + 4 * LEFT_NTC_APID ||
+	    address == ACE6_POWER_SPMI_OWNER + 4 * RIGHT_NTC_APID) return 0;
 	assert(address >= ACE6_POWER_SPMI_CORE + 0x2000 && address < ACE6_POWER_SPMI_CORE + 0x3000);
 	map_reads++;
 	unsigned apid = (unsigned)(address - ACE6_POWER_SPMI_CORE - 0x2000) / 4;
 	assert(apid < reported_apids);
 	if (apid == ADC_APID) return 0x090u << 8;
+	if (apid == LEFT_NTC_APID) return 0x78du << 8;
+	if (apid == RIGHT_NTC_APID) return 0x799u << 8;
 	if (apid == GPIO_APID || apid == GPIO_OTHER_OWNER_APID) return 0x98du << 8;
 	return 0;
 }
@@ -85,6 +92,14 @@ main(void)
 	ace6_power_spmi_unmap(observer, ARB_V7_OBSERVER_SIZE);
 	ace6_power_spmi_unmap(writer, ARB_V7_WRITE_CHANNEL);
 	assert(map_reads == 2048);
+	assert(ace6_power_spmi_map(0x78d, &observer, &writer, &apid));
+	assert(observer == 0x0c440000 && writer == 0x0c785000 && apid == LEFT_NTC_APID);
+	ace6_power_spmi_unmap(observer, ARB_V7_OBSERVER_SIZE);
+	ace6_power_spmi_unmap(writer, ARB_V7_WRITE_CHANNEL);
+	assert(ace6_power_spmi_map(0x799, &observer, &writer, &apid));
+	assert(observer == 0x0c440000 && writer == 0x0c787000 && apid == RIGHT_NTC_APID);
+	ace6_power_spmi_unmap(observer, ARB_V7_OBSERVER_SIZE);
+	ace6_power_spmi_unmap(writer, ARB_V7_WRITE_CHANNEL);
 
 	reported_apids = GPIO_APID;
 	assert(ace6_power_spmi_map(ACE6_PM8550VS_J_GPIO6_PPID, &observer, &writer, &apid));

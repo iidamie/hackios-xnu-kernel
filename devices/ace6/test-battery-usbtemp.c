@@ -12,7 +12,7 @@ struct fake_sdam {
 	unsigned starts, acknowledgments;
 	uint64_t conversion_at;
 	unsigned conversion_us;
-	bool fault, ignore_ack, slot_eoc_only;
+	bool fault, ignore_ack, slot_eoc_only, drop_config_tail;
 	int fail_read, fail_write;
 };
 
@@ -53,7 +53,8 @@ write_sdam(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 {
 	struct fake_sdam *sdam = ctx;
 	if (reg == sdam->fail_write) return false;
-	memcpy(sdam->reg + reg, bytes, count);
+	unsigned applied = reg == ACE6_ADC_SID && sdam->drop_config_tail ? 4 : count;
+	memcpy(sdam->reg + reg, bytes, applied);
 	if (reg != ACE6_ADC_REQUEST) return true;
 
 	assert(bytes[0] == ACE6_ADC_START);
@@ -112,6 +113,13 @@ test_adc(void)
 	sdam.slot_eoc_only = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 	assert(!io.pending && sdam.starts == 1 && sdam.acknowledgments == 1);
+
+	io = adc_io(&sdam);
+	sdam.drop_config_tail = true;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_CONFIG_MISMATCH);
+	assert(!io.pending && !sdam.starts);
+	sdam.drop_config_tail = false;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
 
 	io = adc_io(&sdam);
 	sdam.reg[ACE6_ADC_HS] = 0x80;
