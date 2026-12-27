@@ -6,6 +6,9 @@
 #include <pexpert/pexpert.h>
 #include <sys/param.h>
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
+#include <sys/systm.h>
+#include <sys/ace6_log.h>
 #include <sys/ace6_input.h>
 #include <dev/adreno8/adreno8_private.h>
 #include "board.h"
@@ -55,6 +58,31 @@ void direct_stats(const char *format, ...)
 SYSCTL_NODE(_kern, OID_AUTO, annibale, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Direct Metal");
 SYSCTL_UINT(_kern_annibale, OID_AUTO, frames, CTLFLAG_RD | CTLFLAG_LOCKED,
     &ace6_frames_shown, 0, "Displayed swaps, including software");
+
+extern int loader_log_read(struct ace6_log_chunk *chunk, uint64_t cursor);
+
+/* A cursor in the MIB allows independent root readers without writable state. */
+static int
+ace6_log_sysctl(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+    if (req->newptr != USER_ADDR_NULL) return EPERM;
+    if (arg2 != 3) return EINVAL;
+    const uint32_t *name = arg1;
+    if (name[0] != ACE6_LOG_VERSION) return EINVAL;
+    uint64_t cursor = ((uint64_t)name[1] << 32) | name[2];
+    if (req->oldptr == USER_ADDR_NULL) {
+        req->oldidx = sizeof(struct ace6_log_chunk);
+        return 0;
+    }
+    if (req->oldlen < sizeof(struct ace6_log_chunk)) return ENOMEM;
+    struct ace6_log_chunk chunk = {0};
+    int error = loader_log_read(&chunk, cursor);
+    return error != 0 ? error : SYSCTL_OUT(req, &chunk, sizeof(chunk));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, ace6_log, CTLTYPE_NODE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+    NULL, 0, ace6_log_sysctl, "S,ace6_log_chunk", "Root-only loader log byte stream");
 
 bool ace6_platform_is_annibale(void)
 {

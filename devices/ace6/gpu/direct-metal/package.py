@@ -782,7 +782,7 @@ def main():
     battery.add_argument('--battery-sdp-qualify', action='store_true',
                          help='Compare the PLQ110 SDP charge policy without programming the charger')
     battery.add_argument('--battery-sdp-policy', action='store_true',
-                         help='Verify the pack and preview native SDP votes without charger SETs')
+                         help='Enable authenticated PLQ110 SDP charging with native protection votes')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,

@@ -1,4 +1,8 @@
-# Ace6 battery bring-up (V52 / V53)
+# Ace 6 battery and SDP charging
+
+The current System03 charging profile is described under
+[SDP charging](#sdp-charging). The V52/V53 sections below record the initial
+read-only GPIO prototype. Current builds use the GENI hardware controller.
 
 Android's actual driver binding is `sn28z729-battery` at `5-0055`, under the
 GENI I2C controller at `0x984000`. The runtime FDT resolves its active pin state
@@ -176,83 +180,55 @@ are omitted before the first complete pair. In the PLQ110 battery-27 run,
 the two cells reported 3603 and 3610 mAh, and Darwin's 3603 mAh series-pack
 Qmax matched the stock Android benchmark.
 
-### SDP policy qualification
+### SDP charging
 
-`--battery-sdp-qualify` selects `ace6_battmgr=6`. It preserves mode 5
-telemetry and reads USB port capability, the PMIC power-role property
-and battery presence for a coherent SDP snapshot. An SN28 sample is
-eligible for comparison after the gauge transaction and resource release
-succeed. The driver logs the calculated ICL, FCC, base FV, raw role and
-reasons that block programming. The voltage gear uses the PLQ110
-threshold and region-specific hysteresis. The preview uses SN28
-temperature for region selection. Loss of the gauge sample or an
-incoherent attachment invalidates the comparison.
+`--battery-sdp-policy` selects `ace6_battmgr=7` for UFS builds with the local
+ADSP firmware. This is the profile accepted on PLQ110 with System03 23G90
+through battery-53. Keep this argument in the routine payload. The kernel's
+unspecified mode remains disabled, while explicit telemetry and qualification
+profiles retain their separate behavior.
 
-The charger interface in this profile issues GETs only. Connector
-qualification samples the independent left and right thermistors
-through PMK8550 SDAM0 on a separate thread call. It reports the
-calibrated voltages and the PLQ110 `855` curve temperatures when both
-conversions complete. Disconnect, loss of coherent attachment or failed
-sampling invalidates the pair. A late result is drained before the
-immediate slot can be used again.
+Mode 7 reads the SN28 gauge through GENI, authenticates the pack with the
+stock AP provider, and reads the CV reduction record from `oplusreserve1`
+without writing the partition. A coherent attachment, sink role, dry connector,
+fresh gauge, two fresh thermistor readings and an inactive GPIO6 output are
+required before the stock ICL/FCC/FV votes can authorize charging.
 
-In the `battery-33` development snapshot, the opt-in profile now runs a
-thread-call monitor at the PLQ110's normal 50 ms cadence. It applies the
-normal-boot low-current absolute and battery-relative overheat confirmation,
-fast-rise history window, and separate three-vote thermal cooldown and
-recovery state. A charger-suspend, Type-C, USB-discharge, or automatic
-recovery action has not been connected. The sampler reports `connector_safe`
-only for a recent pair of valid readings with no pending confirmation,
-cooldown, trip, or recovery state. The 100 C sentinel, out-of-table readings,
-failed conversions, stale data, and incomplete attachment checks cannot
-qualify a connector for charging. A trip remains latched across stale data,
-GLINK resets, detach, and thermal recovery observations.
+Startup disables output, releases input suspend, applies bounded ICL, per-cell
+FV and FCC, enables output, and reapplies the effective FCC and ICL votes.
+Each SET requires its own acknowledgment. Active changes update the affected
+limit independently. A USB event invalidates the plan after draining the
+in-flight response. Protection failures disable output before suspending input.
+The stock temperature-region hysteresis, voltage gear, CV aging and three-sample
+over-FV reduction remain active. Hardware readbacks are kept separate from AP
+requests and independent user policy inputs.
 
-The active interface remains GET-only in mode 6, so this thermal state is a
-qualification and test input. It does not program the charger. Stock thermal
-recovery depends on Type-C detection and then changes discharge and suspend
-state. Those hardware actions and their positive readback are still required
-before enabling SDP charging. The ADC currently uses the stock EOC status
-fallback. Mode 3 remains the routine telemetry profile.
+The normal SDP budget is 500 mA ICL, further bounded by port capability.
+The tested temperature and voltage region selected 600 mA FCC and 4510 mV
+per-cell FV. FCC property 10 GET is an aggregate firmware value; the hardware
+FCC register at SID7 `0x2656` confirmed `0x0c`, or 600 mA. The charger can
+operate in constant current while the complete device has net battery discharge.
 
-### Protected SDP actuation plan
+The two connector thermistors use PMK8550 ADC5 SDAM0 with the stock mailbox,
+completion windows, status acknowledgment and slot recovery. A serialized
+normal-kernel-priority callout maintains the 50 ms sampling cadence, 50 ms
+pair validity and 100 ms freshness checks. PM8550VS GPIO6 uses PPID `0x98d`
+and the measured stock electrical configuration. The CC-disable/discharge
+overheat and recovery planner has host coverage. Its full hardware executor
+and physical overheat/recovery acceptance remain pending.
 
-The `battery-34` development snapshot adds the verified non-SOCCP Type-C mode
-control encoding. The stock values are DRP `0`, sink `1`, source `2`, and CC
-disable `3`, carried by USB property `0x33/0x16`. Host tests cover all four
-values and reject values outside the stock range.
+`--battery-sdp-qualify` selects mode 6 for GET-only charger qualification.
+`--battery-telemetry` selects mode 3 for the existing gauge and USB telemetry.
+Neither profile enables mode 7 charger SETs.
 
-The new action planner models the stock USB temperature order without issuing
-hardware writes. Overheat protection requires an attached SDP sink with a
-positive Type-C detection result, then orders CC disable, a 15 ms settle,
-input ICL `0`, a 20 ms settle, and discharge enable. Recovery requires a new
-attachment generation, a separate cool and valid readback result, pack and
-policy checks, and an active discharge readback. It orders discharge release,
-DRP, and a bounded ICL. It never uses `UINT32_MAX` as a recovery shortcut.
-### Native SDP policy and protected runtime writes
+Clang and GCC ASan/UBSan cover GENI, PMIC request/reply and timeout handling,
+ADC5, GPIO6, policy votes, startup failures, active limit updates and IOKit
+publication. The stable composition also compiles and links all 104 kernel
+units. Hardware evidence covers cold-start and replug charging, both NTCs,
+500 mA ICL, 600 mA hardware FCC, USB 64 KiB each way and return to Android.
+The battery-53 retained snapshots span about 231 seconds of continuous
+attachment without the prior sampler-induced stop. Final sampler totals and
+gesture/flush lines were outside that run's retained USB windows.
 
-The `battery-38` development snapshot connects the guarded plan to
-`ace6_battmgr=7` after the complete attachment, gauge, SN28 authentication,
-connector and charger-state snapshot is coherent. Each PMIC SET is sent and
-acknowledged independently. Output disable is applied before ICL zero, and
-normal start pauses output, applies ICL, FV, FCC, then enables output.
-
-The user input-suspend and output-disable bits are accepted only from the
-corresponding PMIC readbacks after this policy has enabled the attachment.
-They are never inferred from battery current or from a stale output state.
-The native temperature thresholds use the stock table with one-region
-hysteresis. A charging sample above the stock over-FV threshold must occur
-three consecutive times before the 10 mV `OVER_FV_VOTER` reduction is added.
-Full, detach, stale gauge, failed readback and failed SET paths clear or block
-the relevant state and reopen the GLINK channel before retrying.
-
-Host tests cover the temperature latch, over-FV counter, user-stop blocks,
-composed FV and ordered runtime SET plan. The current snapshot still requires
-one normal SDP charge-demand device run before it can be considered accepted.
-
-The controller confirms the USB power source independently of gauge reads.
-If a gauge transaction fails after the first valid sample, IOKit retains
-the measured capacity and receives current PMIC status. A start plan still
-requires fresh gauge and connector data plus verified GPIO6 state. The worker
-drains the active SET response before discarding a start plan invalidated by
-a USB event. It also checks the protection inputs before enabling output.
+Battery health details, full-charge and user-pause UI acceptance, extreme
+thermal scenarios and additional charging protocols remain pending.
