@@ -23,13 +23,28 @@ enum ace6_adc_result {
 	ACE6_ADC_CONFIG_MISMATCH,
 };
 
+enum ace6_adc_wait_stage {
+	ACE6_ADC_WAIT_READY, ACE6_ADC_WAIT_DISABLE, ACE6_ADC_WAIT_DRAIN,
+	ACE6_ADC_WAIT_EOC, ACE6_ADC_WAIT_ACK,
+};
+
+enum {
+	/* The PLQ110 Android module uses 13 jiffies at CONFIG_HZ=250. */
+	ACE6_ADC_EOC_WINDOW_US = 52000,
+	ACE6_ADC_EOC_WINDOWS = 10,
+	ACE6_ADC_EOC_TIMEOUT_US = ACE6_ADC_EOC_WINDOW_US * ACE6_ADC_EOC_WINDOWS,
+	ACE6_ADC_POLL_US = 1000,
+};
+
 struct ace6_adc_io {
 	void *ctx;
 	bool (*read)(void *, uint8_t, uint8_t *, unsigned);
 	bool (*write)(void *, uint8_t, const uint8_t *, unsigned);
 	uint64_t (*now_us)(void);
 	void (*wait_us)(unsigned);
-	void (*wait_completion)(unsigned);
+	unsigned (*irq_sequence)(void);
+	void (*wait_completion)(unsigned, unsigned);
+	enum ace6_adc_wait_stage wait_stage;
 	bool pending;
 };
 
@@ -75,6 +90,7 @@ ace6_adc_clear_slot(const struct ace6_adc_io *io, uint8_t eoc, uint8_t errors)
 static inline enum ace6_adc_result
 ace6_adc_disable_slot(struct ace6_adc_io *io)
 {
+	io->wait_stage = ACE6_ADC_WAIT_DISABLE;
 	enum ace6_adc_result result = ace6_adc_wait_idle(io);
 	if (result != ACE6_ADC_OK) return result;
 	/* OnePlus adc5_gen3_shutdown() disables a selected slot with timer 0.
@@ -103,6 +119,7 @@ static inline enum ace6_adc_result
 ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 {
 	if (channel != ACE6_ADC_LEFT && channel != ACE6_ADC_RIGHT) return ACE6_ADC_INVALID;
+	io->wait_stage = ACE6_ADC_WAIT_READY;
 	enum ace6_adc_result result = ace6_adc_wait_idle(io);
 	if (result != ACE6_ADC_OK) return result;
 	uint8_t eoc, errors;
@@ -116,6 +133,7 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 		/* The disabled request contributes no sample. Read only a new
 		 * conversion configured below for the requested channel. */
 	}
+	io->wait_stage = ACE6_ADC_WAIT_DRAIN;
 	result = ace6_adc_clear_slot(io, eoc, errors);
 	if (result != ACE6_ADC_OK) return result;
 	io->pending = false;
@@ -140,14 +158,19 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 	io->pending = true;
 	if (!ace6_adc_write_byte(io, ACE6_ADC_REQUEST, ACE6_ADC_START)) return ACE6_ADC_IO;
 
+	io->wait_stage = ACE6_ADC_WAIT_EOC;
 	const uint64_t start = io->now_us();
-	do {
+	for (;;) {
+		/* Sample the notification sequence before reading the slot. An IRQ
+		 * arriving between those reads and wait registration must wake us. */
+		const unsigned irq = io->irq_sequence ? io->irq_sequence() : 0;
 		uint8_t status;
 		if (!io->read(io->ctx, ACE6_ADC_STATUS, &status, 1) ||
 		    !io->read(io->ctx, ACE6_ADC_EOC, &eoc, 1) ||
 		    !io->read(io->ctx, ACE6_ADC_ERRORS, &errors, 1)) return ACE6_ADC_IO;
 		if ((errors & 1) || ((status & ACE6_ADC_FAULT) && !errors)) {
 			if (errors & 1) {
+				io->wait_stage = ACE6_ADC_WAIT_ACK;
 				result = ace6_adc_clear_slot(io, eoc, errors);
 				if (result != ACE6_ADC_OK) return result;
 				io->pending = false;
@@ -159,6 +182,7 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 		if (eoc & 1) {
 			uint8_t data[2];
 			bool read = io->read(io->ctx, ACE6_ADC_DATA, data, sizeof(data));
+			io->wait_stage = ACE6_ADC_WAIT_ACK;
 			result = ace6_adc_clear_slot(io, eoc, errors);
 			if (result != ACE6_ADC_OK) return result;
 			io->pending = false;
@@ -166,12 +190,14 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 			*code = (uint16_t)data[0] | (uint16_t)data[1] << 8;
 			return ACE6_ADC_OK;
 		}
-		/* An IRQ only shortens the wait. The slot's latched result above
-		 * qualifies the sample even if another slot signaled the same IRQ. */
-		if (io->wait_completion) io->wait_completion(1000);
-		else io->wait_us(1000);
-	} while (io->now_us() - start < 500000);
-	return ACE6_ADC_TIMEOUT;
+		/* Poll after every wait, including the last. An early or unrelated
+		 * IRQ cannot move the next polling deadline or qualify a sample. */
+		const uint64_t elapsed = io->now_us() - start;
+		if (elapsed >= ACE6_ADC_EOC_TIMEOUT_US) return ACE6_ADC_TIMEOUT;
+		const unsigned interval = ACE6_ADC_EOC_WINDOW_US - elapsed % ACE6_ADC_EOC_WINDOW_US;
+		if (io->wait_completion) io->wait_completion(interval, irq);
+		else io->wait_us(interval < ACE6_ADC_POLL_US ? interval : ACE6_ADC_POLL_US);
+	}
 }
 
 #endif

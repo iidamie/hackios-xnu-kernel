@@ -57,7 +57,7 @@ static struct {
 	uint32_t config, enable_bank, spi_mode, arb_access;
 	uint8_t type[3], enabled;
 	bool attached, pdc_changed, own_enable_bank, pmic_saved;
-	unsigned event, delivered, masked;
+	unsigned delivered, masked;
 } adc_irq;
 static uintptr_t generation;
 static uint64_t sampled_at;
@@ -85,13 +85,29 @@ usbtemp_wait_us(unsigned interval)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-static void
-usbtemp_wait_completion(unsigned interval)
+static unsigned
+usbtemp_irq_sequence(void)
 {
+	return __atomic_load_n(&adc_irq.delivered, __ATOMIC_ACQUIRE);
+}
+
+static bool
+usbtemp_irq_masked(void)
+{
+	return __atomic_load_n(&adc_irq.masked, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void
+usbtemp_wait_completion(unsigned interval, unsigned irq)
+{
+	if (!adc_irq.attached || usbtemp_irq_masked()) {
+		usbtemp_wait_us(interval < ACE6_ADC_POLL_US ? interval : ACE6_ADC_POLL_US);
+		return;
+	}
 	uint64_t deadline;
 	clock_interval_to_deadline(interval, NSEC_PER_USEC, &deadline);
-	assert_wait_deadline((event_t)&adc_irq.event, THREAD_UNINT, deadline);
-	if (__atomic_exchange_n(&adc_irq.event, 0, __ATOMIC_ACQ_REL))
+	assert_wait_deadline((event_t)&adc_irq.delivered, THREAD_UNINT, deadline);
+	if (usbtemp_irq_sequence() != irq || usbtemp_irq_masked())
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	thread_block(THREAD_CONTINUE_NULL);
 }
@@ -122,28 +138,25 @@ usbtemp_spmi_write(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 
 static struct ace6_adc_io adc = {
 	.ctx = &sdam, .read = usbtemp_spmi_read, .write = usbtemp_spmi_write,
-	.now_us = usbtemp_now_us, .wait_us = usbtemp_wait_us, .wait_completion = usbtemp_wait_completion,
+	.now_us = usbtemp_now_us, .wait_us = usbtemp_wait_us,
+	.irq_sequence = usbtemp_irq_sequence, .wait_completion = usbtemp_wait_completion,
 };
 
 static void
 usbtemp_interrupt(void *context __unused, uint32_t intid)
 {
-	if (!(rd(sdam.writer + ARB_IRQ_STATUS) & SDAM_IRQ)) {
-		/* This is a shared parent. Mask delivery if another APID asserts it;
-		 * never acknowledge an APID or a source owned by another driver. */
+	const bool ours = (rd(sdam.writer + ARB_IRQ_STATUS) & SDAM_IRQ) != 0;
+	if (ours) wr(sdam.writer + ARB_IRQ_CLEAR, SDAM_IRQ);
+	if (!ours || !ace6_adc_write_byte(&adc, SPMI_IRQ_LATCHED_CLR, SDAM_IRQ)) {
+		/* Never acknowledge another APID on the shared parent. Wake the
+		 * worker so it can switch to slot polling if delivery stops. */
 		gic_v3_spi_mask(intid);
-		__atomic_store_n(&adc_irq.masked, 1, __ATOMIC_RELAXED);
-		return;
+		__atomic_store_n(&adc_irq.masked, 1, __ATOMIC_RELEASE);
+	} else {
+		__atomic_add_fetch(&adc_irq.delivered, 1, __ATOMIC_RELEASE);
 	}
-	wr(sdam.writer + ARB_IRQ_CLEAR, SDAM_IRQ);
-	if (!ace6_adc_write_byte(&adc, SPMI_IRQ_LATCHED_CLR, SDAM_IRQ)) {
-		gic_v3_spi_mask(intid);
-		__atomic_store_n(&adc_irq.masked, 1, __ATOMIC_RELAXED);
-		return;
-	}
-	__atomic_add_fetch(&adc_irq.delivered, 1, __ATOMIC_RELAXED);
-	__atomic_store_n(&adc_irq.event, 1, __ATOMIC_RELEASE);
-	thread_wakeup((event_t)&adc_irq.event);
+	/* The worker checks the SDAM slot before treating the wake as EOC. */
+	thread_wakeup((event_t)&adc_irq.delivered);
 }
 
 static void
@@ -265,8 +278,15 @@ usbtemp_prepare_pin(uint16_t ppid, uint8_t subtype)
 }
 
 static void
-usbtemp_log_adc_failure(enum ace6_adc_result result)
+usbtemp_log_adc_failure(enum ace6_adc_result result, unsigned irq, unsigned irq_delta)
 {
+	static const char *const stages[] = {
+		[ACE6_ADC_WAIT_READY] = "mailbox-ready",
+		[ACE6_ADC_WAIT_DISABLE] = "slot-disable",
+		[ACE6_ADC_WAIT_DRAIN] = "stale-status-ack",
+		[ACE6_ADC_WAIT_EOC] = "conversion-eoc",
+		[ACE6_ADC_WAIT_ACK] = "result-status-ack",
+	};
 	uint8_t config[7], hs_status[2], eoc, errors, request;
 	if (usbtemp_spmi_read(&sdam, ACE6_ADC_SID, config, sizeof(config))) {
 		hakios_tl("ace6-usbtemp: ADC5 config sid=%#x slot=%#x timer=%#x dig=%#x avg=%#x channel=%#x settle=%#x\n",
@@ -277,14 +297,15 @@ usbtemp_log_adc_failure(enum ace6_adc_result result)
 	    usbtemp_spmi_read(&sdam, ACE6_ADC_EOC, &eoc, 1) &&
 	    usbtemp_spmi_read(&sdam, ACE6_ADC_ERRORS, &errors, 1) &&
 	    usbtemp_spmi_read(&sdam, ACE6_ADC_REQUEST, &request, 1)) {
-		uint8_t irq[9];
-		hakios_tl("ace6-usbtemp: ADC5 timeout hs=%#x status=%#x eoc=%#x errors=%#x request=%#x irq=%u masked=%u\n",
+		uint8_t irq_regs[9];
+		hakios_tl("ace6-usbtemp: ADC5 timeout stage=%s hs=%#x status=%#x eoc=%#x errors=%#x request=%#x irq=%u delta=%u masked=%d\n",
+		    stages[adc.wait_stage],
 		    hs_status[0], hs_status[1], eoc, errors, request,
-		    __atomic_load_n(&adc_irq.delivered, __ATOMIC_RELAXED), __atomic_load_n(&adc_irq.masked, __ATOMIC_RELAXED));
-		if (usbtemp_spmi_read(&sdam, 0x10, irq, 8) &&
-		    usbtemp_spmi_read(&sdam, 0x18, &irq[8], 1)) {
+		    irq, irq_delta, usbtemp_irq_masked());
+		if (usbtemp_spmi_read(&sdam, 0x10, irq_regs, 8) &&
+		    usbtemp_spmi_read(&sdam, 0x18, &irq_regs[8], 1)) {
 			hakios_tl("ace6-usbtemp: SDAM0 IRQ rt=%#x type=%#x pol=%#x/%#x enabled=%#x latched=%#x pending=%#x\n",
-			    irq[0], irq[1], irq[2], irq[3], irq[5], irq[7], irq[8]);
+			    irq_regs[0], irq_regs[1], irq_regs[2], irq_regs[3], irq_regs[5], irq_regs[7], irq_regs[8]);
 		}
 	}
 }
@@ -314,11 +335,14 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 	uint16_t left = 0, right = 0;
 	const uint64_t started_at = usbtemp_now_us();
 	uint8_t channel = ACE6_ADC_LEFT;
+	unsigned irq_at_start = usbtemp_irq_sequence();
 	enum ace6_adc_result result = ace6_adc_read_code(&adc, channel, &left);
 	if (result == ACE6_ADC_OK) {
 		channel = ACE6_ADC_RIGHT;
+		irq_at_start = usbtemp_irq_sequence();
 		result = ace6_adc_read_code(&adc, channel, &right);
 	}
+	const unsigned irq_at_end = usbtemp_irq_sequence();
 	if (result == ACE6_ADC_OK &&
 	    (!ace6_ntc_decode(left, &pair[0]) || !ace6_ntc_decode(right, &pair[1])))
 		result = ACE6_ADC_INVALID;
@@ -332,7 +356,7 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 			hakios_tl("ace6-usbtemp: ADC5 channel=%#x result=%d pending=%d raw=%#x/%#x\n",
 			    channel, result, adc.pending, left, right);
 			if (result == ACE6_ADC_TIMEOUT || result == ACE6_ADC_CONFIG_MISMATCH)
-				usbtemp_log_adc_failure(result);
+				usbtemp_log_adc_failure(result, irq_at_end, irq_at_end - irq_at_start);
 		}
 		if (previous_result != ACE6_ADC_OK && result == ACE6_ADC_OK)
 			hakios_tl("ace6-usbtemp: ADC5 pair resumed raw=%#x/%#x\n", left, right);
