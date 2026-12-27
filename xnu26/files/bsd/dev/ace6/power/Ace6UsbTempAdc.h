@@ -11,7 +11,7 @@ enum {
 	ACE6_ADC_HS = 0x45, ACE6_ADC_STATUS = 0x46,
 	ACE6_ADC_EOC = 0x4a, ACE6_ADC_EOC_CLR = 0x4b,
 	ACE6_ADC_ERR_CLR = 0x4e, ACE6_ADC_SID = 0x4f,
-	ACE6_ADC_SLOT = 0x50, ACE6_ADC_DATA = 0x5c,
+	ACE6_ADC_SLOT = 0x50, ACE6_ADC_TIMER = 0x51, ACE6_ADC_DATA = 0x5c,
 	ACE6_ADC_ERRORS = 0x6e, ACE6_ADC_REQUEST = 0xe5,
 	ACE6_ADC_READY = 1, ACE6_ADC_DONE = 1, ACE6_ADC_FAULT = 0x80,
 	ACE6_ADC_START = 1, ACE6_ADC_SAMPLE = 0x80,
@@ -73,6 +73,33 @@ ace6_adc_clear_slot(const struct ace6_adc_io *io, uint8_t eoc, uint8_t errors)
 }
 
 static inline enum ace6_adc_result
+ace6_adc_disable_slot(struct ace6_adc_io *io)
+{
+	enum ace6_adc_result result = ace6_adc_wait_idle(io);
+	if (result != ACE6_ADC_OK) return result;
+	/* OnePlus adc5_gen3_shutdown() disables a selected slot with timer 0.
+	 * Keep the request ambiguous until the firmware consumes that command,
+	 * verify its configuration and drain any old completion before reuse.
+	 * Only SDAM0 slot 0 belongs to this immediate-conversion client. */
+	io->pending = true;
+	if (!ace6_adc_write_byte(io, ACE6_ADC_TIMER, 0) ||
+	    !ace6_adc_write_byte(io, ACE6_ADC_SLOT, ACE6_ADC_SAMPLE) ||
+	    !ace6_adc_write_byte(io, ACE6_ADC_REQUEST, ACE6_ADC_START)) return ACE6_ADC_IO;
+	result = ace6_adc_wait_idle(io);
+	if (result != ACE6_ADC_OK) return result;
+	uint8_t config[2], eoc, errors;
+	if (!io->read(io->ctx, ACE6_ADC_SLOT, config, sizeof(config)) ||
+	    !io->read(io->ctx, ACE6_ADC_EOC, &eoc, 1) ||
+	    !io->read(io->ctx, ACE6_ADC_ERRORS, &errors, 1)) return ACE6_ADC_IO;
+	/* Firmware may consume PERPH_CH's request bit. The selected slot and
+	 * disabled timer must still match the acknowledged command. */
+	if ((config[0] & ~ACE6_ADC_SAMPLE) != 0 || config[1] != 0) return ACE6_ADC_CONFIG_MISMATCH;
+	result = ace6_adc_clear_slot(io, eoc, errors);
+	if (result == ACE6_ADC_OK) io->pending = false;
+	return result;
+}
+
+static inline enum ace6_adc_result
 ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 {
 	if (channel != ACE6_ADC_LEFT && channel != ACE6_ADC_RIGHT) return ACE6_ADC_INVALID;
@@ -83,7 +110,12 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 	    !io->read(io->ctx, ACE6_ADC_ERRORS, &errors, 1)) return ACE6_ADC_IO;
 	/* After an ambiguous request or timeout, a ready mailbox is not a
 	 * completion. Drain the old slot before assigning it to either input. */
-	if (io->pending && !((eoc | errors) & 1)) return ACE6_ADC_TIMEOUT;
+	if (io->pending && !((eoc | errors) & 1)) {
+		result = ace6_adc_disable_slot(io);
+		if (result != ACE6_ADC_OK) return result;
+		/* The disabled request contributes no sample. Read only a new
+		 * conversion configured below for the requested channel. */
+	}
 	result = ace6_adc_clear_slot(io, eoc, errors);
 	if (result != ACE6_ADC_OK) return result;
 	io->pending = false;

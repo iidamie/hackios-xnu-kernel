@@ -119,7 +119,7 @@ void ace6_sn28_usb_changed(void) { wakeups++; }
 static void hakios_battery_report(const struct hakios_battery_state *state) { (void)state; assert(false); }
 bool ace6_adsp_pmic_start(bool subscribed) { return subscribed; }
 void ace6_adsp_pmic_stop(void) {}
-void ace6_adsp_pmic_reconnect(void) { pending = false; }
+void ace6_adsp_pmic_reconnect(void) { pending = false; set_pending = false; }
 bool ace6_adsp_pmic_take_usb_notice(bool *connected)
 {
     bool result = notice;
@@ -430,12 +430,14 @@ test_sdp_plan(void)
     struct ace6_sdp_write plan[ACE6_SDP_START_WRITES];
     assert(ace6_sdp_start_plan(&in, plan));
     assert(plan[0].control == ACE6_PMIC_SET_CHARGE_ENABLED && plan[0].value == 0);
-    assert(plan[1].control == ACE6_PMIC_SET_ICL_UA && plan[1].value == 500000);
-    assert(plan[2].control == ACE6_PMIC_SET_FV_MV && plan[2].value == 4490);
-    assert(plan[3].control == ACE6_PMIC_SET_FCC_UA && plan[3].value == 600000);
-    assert(plan[4].control == ACE6_PMIC_SET_CHARGE_ENABLED && plan[4].value == 1);
-    assert(plan[5].control == ACE6_PMIC_SET_FCC_UA && plan[5].value == 600000);
-    assert(plan[6].control == ACE6_PMIC_SET_ICL_UA && plan[6].value == 500000);
+    assert(plan[ACE6_SDP_RELEASE_STEP].control == ACE6_PMIC_SET_ICL_UA &&
+        plan[ACE6_SDP_RELEASE_STEP].value == UINT32_MAX);
+    assert(plan[ACE6_SDP_ICL_STEP].control == ACE6_PMIC_SET_ICL_UA && plan[ACE6_SDP_ICL_STEP].value == 500000);
+    assert(plan[ACE6_SDP_FV_STEP].control == ACE6_PMIC_SET_FV_MV && plan[ACE6_SDP_FV_STEP].value == 4490);
+    assert(plan[ACE6_SDP_FCC_STEP].control == ACE6_PMIC_SET_FCC_UA && plan[ACE6_SDP_FCC_STEP].value == 600000);
+    assert(plan[ACE6_SDP_ENABLE_STEP].control == ACE6_PMIC_SET_CHARGE_ENABLED && plan[ACE6_SDP_ENABLE_STEP].value == 1);
+    assert(plan[6].control == ACE6_PMIC_SET_FCC_UA && plan[6].value == 600000);
+    assert(plan[7].control == ACE6_PMIC_SET_ICL_UA && plan[7].value == 500000);
     in.port_limit_ua = 100000;
     assert(ace6_sdp_limits(&in).icl_ua == 100000);
     in.port_limit_ua = 1500000;
@@ -946,7 +948,7 @@ static void test_sdp_start_guard(void)
     input.fv_over_decrease_mv = 10;
     limits = ace6_sdp_limits(&input);
     battery_schedule_sdp_plan(&input, &limits);
-    assert(battery.setting && battery.set_plan[2].value == limits.fv_mv);
+    assert(battery.setting && battery.set_plan[ACE6_SDP_FV_STEP].value == limits.fv_mv);
     poll();
     assert(set_pending && set_control == ACE6_PMIC_SET_CHARGE_ENABLED && set_value == 0);
     notice = true;
@@ -956,11 +958,26 @@ static void test_sdp_start_guard(void)
 
     battery.usb_dirty = false;
     battery_schedule_sdp_plan(&input, &limits);
+    battery.set_step = ACE6_SDP_RELEASE_STEP;
+    connector = (struct ace6_usbtemp_status){ .fresh = false };
+    poll();
+    assert(!set_pending && !battery.setting && battery.applied_fv_mv == 0);
+
+    /* A protection failure after input release must reassert both stops. */
+    battery_schedule_sdp_plan(&input, &limits);
+    battery.set_step = ACE6_SDP_RELEASE_STEP + 1;
+    poll();
+    assert(!set_pending && battery.setting && battery.policy_stopped);
+    complete_sdp_sets();
+
+    battery.usb_dirty = false;
+    battery_schedule_sdp_plan(&input, &limits);
     battery.set_step = ACE6_SDP_ENABLE_STEP;
     mock_gauge.pack_verified = true;
     connector = (struct ace6_usbtemp_status){ .fresh = true, .trip = ACE6_USBTEMP_ABSOLUTE };
     poll();
-    assert(!set_pending && !battery.setting && battery.applied_fv_mv == 0);
+    assert(!set_pending && battery.setting && battery.policy_stopped && battery.applied_fv_mv == 0);
+    complete_sdp_sets();
     battery_schedule_sdp_plan(&input, &limits);
     battery.set_step = ACE6_SDP_ENABLE_STEP + 1;
     poll();
@@ -968,6 +985,52 @@ static void test_sdp_start_guard(void)
     complete_sdp_sets();
     battery_stop();
     puts("SDP start guard: unchanged limits, FV-only update, edge drain and final thermal guard passed");
+}
+
+static void test_sdp_set_failure(void)
+{
+    const struct ace6_sdp_input input = {
+        .first_present = 1, .last_present = 1, .usb_type = ACE6_USB_TYPE_SDP,
+        .vbus_uv = 5000000, .port_limit_ua = 500000, .temperature_centi = 2790,
+        .cell_max_mv = 4340, .soc = 87, .power_role = ACE6_USB_NOT_REVERSE,
+        .charger_status = ACE6_BATT_STATUS_NOT_CHARGING, .gauge_fresh = true,
+        .connector_safe = true, .sink_confirmed = true, .pack_verified = true,
+        .votes_allow = true, .discharge_safe = true, .high_fcc_gear = true,
+        .fv_decrease_mv = 20,
+    };
+    struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
+    for (unsigned timeout = 0; timeout < 2; timeout++) {
+        for (unsigned fail = 0; fail < ACE6_SDP_START_WRITES; fail++) {
+            memset(&battery, 0, sizeof(battery));
+            mode = ACE6_BATTERY_SN28_SDP_POLICY;
+            assert(battery_start());
+            mock_gauge = (struct ace6_charge_gauge){ .pack_verified = true,
+                .temperature_centi = 2790, .cell_max_mv = 4340, .soc = 87 };
+            fresh_gauge = true;
+            connector = (struct ace6_usbtemp_status){ .fresh = true };
+            battery.usb_dirty = false;
+            battery_schedule_sdp_plan(&input, &limits);
+            poll();
+            for (unsigned step = 0; step < fail; step++) {
+                assert(set_pending && battery.set_step == step);
+                reply_error = 0;
+                poll();
+            }
+            assert(set_pending && battery.set_step == fail);
+            if (timeout) now += 3000;
+            else reply_error = EPROTO;
+            poll();
+            assert(!set_pending && battery.setting && battery.policy_stopped);
+            assert(battery.set_step == 0 && battery.applied_fv_mv == 0);
+            assert(battery.set_plan[0].control == ACE6_PMIC_SET_CHARGE_ENABLED &&
+                battery.set_plan[0].value == 0);
+            assert(battery.set_plan[1].control == ACE6_PMIC_SET_ICL_UA &&
+                battery.set_plan[1].value == 0);
+            complete_sdp_sets();
+            battery_stop();
+        }
+    }
+    puts("SDP SET failures: rejection and timeout at all eight steps reassert output-disable and input-suspend passed");
 }
 
 int main(void)
@@ -985,6 +1048,7 @@ int main(void)
     test_cv_and_votes();
     test_native_sdp();
     test_sdp_start_guard();
+    test_sdp_set_failure();
 }
 '''
 

@@ -9,10 +9,10 @@
 
 struct fake_sdam {
 	uint8_t reg[256];
-	unsigned starts, acknowledgments;
-	uint64_t conversion_at;
-	unsigned conversion_us;
-	bool fault, ignore_ack, slot_eoc_only, drop_config_tail;
+	unsigned starts, acknowledgments, disables;
+	uint64_t conversion_at, disable_at;
+	unsigned conversion_us, disable_us;
+	bool fault, ignore_ack, slot_eoc_only, drop_config_tail, ignore_disable, late_eoc;
 	int fail_read, fail_write;
 };
 
@@ -43,6 +43,14 @@ read_sdam(void *ctx, uint8_t reg, uint8_t *bytes, unsigned count)
 {
 	struct fake_sdam *sdam = ctx;
 	if (reg == sdam->fail_read) return false;
+	if (sdam->disable_at && elapsed >= sdam->disable_at) {
+		sdam->disable_at = 0;
+		sdam->conversion_at = 0;
+		sdam->reg[ACE6_ADC_HS] = ACE6_ADC_READY;
+		sdam->reg[ACE6_ADC_REQUEST] = 0;
+		sdam->reg[ACE6_ADC_SLOT] &= ~ACE6_ADC_SAMPLE;
+		if (sdam->late_eoc) sdam->reg[ACE6_ADC_EOC] |= 1;
+	}
 	if (sdam->conversion_at && elapsed >= sdam->conversion_at) {
 		sdam->conversion_at = 0;
 		sdam->reg[ACE6_ADC_STATUS] = sdam->fault ? ACE6_ADC_FAULT :
@@ -68,6 +76,13 @@ write_sdam(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 	assert(bytes[0] == ACE6_ADC_START);
 	sdam->reg[ACE6_ADC_REQUEST] = 0;
 	if (sdam->reg[ACE6_ADC_SLOT] == ACE6_ADC_SAMPLE) {
+		if (sdam->reg[ACE6_ADC_TIMER] == 0) {
+			sdam->disables++;
+			sdam->reg[ACE6_ADC_REQUEST] = ACE6_ADC_START;
+			sdam->reg[ACE6_ADC_HS] = 0x80;
+			if (!sdam->ignore_disable) sdam->disable_at = elapsed + sdam->disable_us;
+			return true;
+		}
 		assert(sdam->reg[ACE6_ADC_SID] == 7);
 		assert(sdam->reg[ACE6_ADC_SID + 2] == 1);
 		assert(sdam->reg[ACE6_ADC_SID + 3] == 0xe7);
@@ -94,7 +109,8 @@ write_sdam(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 static struct ace6_adc_io
 adc_io(struct fake_sdam *sdam)
 {
-	*sdam = (struct fake_sdam){ .conversion_us = 500, .fail_read = -1, .fail_write = -1 };
+	*sdam = (struct fake_sdam){ .conversion_us = 500, .disable_us = 300,
+	    .fail_read = -1, .fail_write = -1 };
 	sdam->reg[ACE6_ADC_HS] = ACE6_ADC_READY;
 	sdam->reg[ACE6_ADC_SID + 3] = 0xff;
 	sdam->reg[ACE6_ADC_SID + 4] = 0x7f;
@@ -149,7 +165,6 @@ test_adc(void)
 	io = adc_io(&sdam);
 	sdam.conversion_us = 501000;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT && io.pending);
-	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT && sdam.starts == 1);
 	wait_us(1000);
 	sdam.conversion_us = 500;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK);
@@ -166,7 +181,7 @@ test_adc(void)
 	io = adc_io(&sdam);
 	sdam.fail_write = ACE6_ADC_REQUEST;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_IO && io.pending);
-	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT && !sdam.starts);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_IO && !sdam.starts);
 	io = adc_io(&sdam);
 	sdam.ignore_ack = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_CONVERSION_FAULT && io.pending);
@@ -187,6 +202,63 @@ test_adc(void)
 	assert(!ace6_usbtemp_pair_safe(false, 26, 27) && !ace6_usbtemp_pair_safe(true, 26, 100) &&
 	    !ace6_usbtemp_pair_safe(true, 26, 125) && !ace6_usbtemp_pair_safe(true, -21, 27));
 	puts("USB connector ADC: isolation, faults, late EOC, acknowledgment and 855 curve passed");
+}
+
+static void
+test_adc_recovery(void)
+{
+	struct fake_sdam sdam;
+	struct ace6_adc_io io = adc_io(&sdam);
+	uint16_t code = 0xbeef;
+	sdam.conversion_us = 501000;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT && io.pending);
+	assert(code == 0xbeef);
+	sdam.reg[ACE6_ADC_EOC] = 4; /* Preserve another slot through disable and clear. */
+	sdam.late_eoc = true;
+	sdam.conversion_us = 500;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK);
+	assert(code == 0x355e && !io.pending && sdam.disables == 1 && sdam.starts == 2);
+	assert(sdam.reg[ACE6_ADC_EOC] == 4 && sdam.acknowledgments == 2);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+
+	io = adc_io(&sdam);
+	io.pending = true;
+	sdam.ignore_disable = true;
+	code = 0xbeef;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_TIMEOUT);
+	assert(io.pending && code == 0xbeef && !sdam.starts && sdam.disables == 1);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_TIMEOUT);
+	assert(io.pending && !sdam.starts && sdam.disables == 1);
+	/* The firmware eventually acknowledges the old disable request. */
+	sdam.reg[ACE6_ADC_HS] = ACE6_ADC_READY;
+	sdam.reg[ACE6_ADC_REQUEST] = 0;
+	sdam.ignore_disable = false;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
+
+	io = adc_io(&sdam);
+	io.pending = true;
+	sdam.late_eoc = true;
+	sdam.ignore_ack = true;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_CONVERSION_FAULT);
+	assert(io.pending && !sdam.starts);
+	sdam.ignore_ack = false;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+
+	const int writes[] = { ACE6_ADC_TIMER, ACE6_ADC_SLOT, ACE6_ADC_REQUEST };
+	for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+		io = adc_io(&sdam);
+		io.pending = true;
+		sdam.fail_write = writes[i];
+		assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_IO);
+		assert(io.pending && !sdam.starts);
+		sdam.fail_write = -1;
+		assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+	}
+	struct ace6_usbtemp_policy policy = { .trip = ACE6_USBTEMP_ABSOLUTE };
+	const int16_t pair[] = { 24, 24 };
+	ace6_usbtemp_observe(&policy, 100, pair, false, 2400, true);
+	assert(policy.trip == ACE6_USBTEMP_ABSOLUTE);
+	puts("ADC recovery: slot-0 disable acknowledgment, late-EOC drain, failed termination, retry and thermal latch passed");
 }
 
 struct thermal_run {
@@ -314,6 +386,7 @@ int
 main(void)
 {
 	test_adc();
+	test_adc_recovery();
 	test_cooldown();
 	test_trip();
 	test_rise();

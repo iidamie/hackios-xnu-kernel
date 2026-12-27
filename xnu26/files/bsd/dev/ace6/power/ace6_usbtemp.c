@@ -334,6 +334,8 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 			if (result == ACE6_ADC_TIMEOUT || result == ACE6_ADC_CONFIG_MISMATCH)
 				usbtemp_log_adc_failure(result);
 		}
+		if (previous_result != ACE6_ADC_OK && result == ACE6_ADC_OK)
+			hakios_tl("ace6-usbtemp: ADC5 pair resumed raw=%#x/%#x\n", left, right);
 		previous_result = result;
 		valid = result == ACE6_ADC_OK && now - started_at < ACE6_USBTEMP_MONITOR_MS * 1000;
 		const int16_t ntc[] = { pair[0].celsius, pair[1].celsius };
@@ -435,10 +437,14 @@ ace6_usbtemp_stop(void)
 		thread_call_cancel_wait(call);
 		thread_call_free(call);
 	}
+	if (adc.pending && sdam.writer) {
+		enum ace6_adc_result result = ace6_adc_disable_slot(&adc);
+		if (result != ACE6_ADC_OK)
+			hakios_tl("ace6-usbtemp: slot 0 disable failed result=%u\n", result);
+	}
 	if (adc_irq.attached)
 		hakios_tl("ace6-usbtemp: SDAM0 delivered=%u masked=%u\n",
 		    __atomic_load_n(&adc_irq.delivered, __ATOMIC_RELAXED), __atomic_load_n(&adc_irq.masked, __ATOMIC_RELAXED));
 	usbtemp_irq_stop();
-	adc.pending = false;
 	usbtemp_spmi_unmap(&sdam);
 }

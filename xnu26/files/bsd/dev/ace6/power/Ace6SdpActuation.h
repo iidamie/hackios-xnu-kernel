@@ -51,9 +51,8 @@ ace6_sdp_overheat_plan(const struct ace6_sdp_action_guard *guard,
 	return 3;
 }
 
-/* CC-supported recovery follows the stock order. A bounded ICL is used after
- * the discharge pin is released. UINT32_MAX is reserved for the native HAL
- * only and is never used as a HakiOS recovery shortcut. */
+/* CC-supported recovery restores the discharge pin and CC before its finite
+ * ICL vote. The separately guarded startup plan owns input-suspend release. */
 static inline unsigned
 ace6_sdp_recover_plan(const struct ace6_sdp_action_guard *guard, uint32_t icl_ua,
     struct ace6_sdp_action plan[3])

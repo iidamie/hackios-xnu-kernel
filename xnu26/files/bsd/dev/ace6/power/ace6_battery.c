@@ -80,11 +80,12 @@ static struct {
 	struct ace6_sdp_temp_state temp_state;
 	struct ace6_sdp_fv_state fv_state;
 	struct ace6_sdp_write set_plan[ACE6_SDP_START_WRITES];
+	struct ace6_sdp_input set_input;
 	unsigned set_count, set_step;
 	enum ace6_pmic_control set_control;
 	uint32_t set_value, applied_fv_mv;
 	uint64_t set_deadline_ms;
-	bool setting, set_waiting, policy_stopped, policy_enabled_once;
+	bool setting, set_waiting, policy_stopped, policy_stop_failed, policy_enabled_once;
 	bool sdp_reported, native_policy, cv_available;
 } battery;
 
@@ -125,6 +126,7 @@ battery_start(void)
 	battery.setting = false;
 	battery.set_waiting = false;
 	battery.policy_stopped = false;
+	battery.policy_stop_failed = false;
 	battery.policy_enabled_once = false;
 	if (battery.native_policy) {
 		uint8_t raw[ACE6_CHARGE_CV_RECORD_SIZE];
@@ -287,15 +289,17 @@ battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
 	if (!battery.native_policy || battery.setting || !input || !limits) return;
 	const bool user_stop = (limits->blocked & (ACE6_SDP_USER_SUSPEND | ACE6_SDP_USER_DISABLE)) != 0;
 	if (limits->blocked) {
-		if (user_stop || battery.policy_stopped) return;
+		if (user_stop || (battery.policy_stopped && !battery.policy_stop_failed)) return;
 		battery.set_count = ace6_sdp_stop_plan(battery.set_plan);
 		battery.set_step = 0;
 		battery.policy_stopped = true;
+		battery.policy_stop_failed = false;
 		battery.setting = battery.set_count != 0;
 		battery.set_waiting = false;
 		return;
 	}
 	if (!ace6_sdp_start_plan(input, battery.set_plan)) return;
+	battery.set_input = *input;
 	if (battery.policy_enabled_once && !battery.policy_stopped &&
 	    battery.value[ACE6_BATT_CHG_EN] == 1 &&
 	    battery.value[ACE6_USB_INPUT_LIMIT] == (int32_t)limits->icl_ua &&
@@ -304,8 +308,27 @@ battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
 	battery.set_count = ACE6_SDP_START_WRITES;
 	battery.set_step = 0;
 	battery.policy_stopped = false;
+	battery.policy_stop_failed = false;
 	battery.setting = true;
 	battery.set_waiting = false;
+}
+
+static void
+battery_abort_sdp_plan(uint64_t now)
+{
+	/* A missing SET reply may still mean the firmware applied the write.
+	 * Close/drain at the transport layer, then withdraw both controls before
+	 * collecting another qualification round. Stop failures are retried by
+	 * that round instead of being recorded as a successful policy stop. */
+	bool stopping = battery.policy_stopped;
+	battery.set_count = stopping ? 0 : ace6_sdp_stop_plan(battery.set_plan);
+	battery.set_step = 0;
+	battery.setting = !stopping;
+	battery.policy_stopped = true;
+	battery.policy_stop_failed = stopping;
+	battery.set_waiting = false;
+	battery.applied_fv_mv = 0;
+	battery_restart(now + BATT_PERIOD_MS);
 }
 
 static unsigned
@@ -320,10 +343,7 @@ battery_poll_sdp_set(uint64_t now)
 			hakios_tl("ace6-battery: SDP SET control=%u timed out; reopening the channel\n",
 			    battery.set_control);
 			ace6_adsp_pmic_reconnect();
-			battery.setting = false;
-			battery.set_waiting = false;
-			battery.policy_stopped = false;
-			battery_restart(now + BATT_PERIOD_MS);
+			battery_abort_sdp_plan(now);
 			return 25;
 		}
 		battery.set_waiting = false;
@@ -331,20 +351,19 @@ battery_poll_sdp_set(uint64_t now)
 			hakios_tl("ace6-battery: SDP SET control=%u value=%u rejected=%d\n",
 			    battery.set_control, battery.set_value, error);
 			ace6_adsp_pmic_reconnect();
-			battery.setting = false;
-			battery.policy_stopped = false;
-			battery_restart(now + BATT_PERIOD_MS);
+			battery_abort_sdp_plan(now);
 			return 25;
 		}
 		battery.set_step++;
 		if (battery.set_step == battery.set_count) {
 			battery.setting = false;
 			if (!battery.policy_stopped) {
-				if (!battery.policy_enabled_once || battery.applied_fv_mv != battery.set_plan[2].value) {
+				if (!battery.policy_enabled_once || battery.applied_fv_mv != battery.set_plan[ACE6_SDP_FV_STEP].value) {
 					hakios_tl("ace6-battery: SDP resume acknowledged icl=%u fcc_uA=%u fv_mV=%u\n",
-					    battery.set_plan[1].value, battery.set_plan[3].value, battery.set_plan[2].value);
+					    battery.set_plan[ACE6_SDP_ICL_STEP].value, battery.set_plan[ACE6_SDP_FCC_STEP].value,
+					    battery.set_plan[ACE6_SDP_FV_STEP].value);
 				}
-				battery.applied_fv_mv = battery.set_plan[2].value;
+				battery.applied_fv_mv = battery.set_plan[ACE6_SDP_FV_STEP].value;
 				battery.policy_enabled_once = true;
 			}
 			battery_restart(now);
@@ -355,19 +374,34 @@ battery_poll_sdp_set(uint64_t now)
 		const struct ace6_sdp_write *write = &battery.set_plan[battery.set_step];
 		if (!battery.policy_stopped) {
 			bool valid = connected && !battery.usb_dirty;
-			if (valid && battery.set_step >= ACE6_SDP_ENABLE_STEP) {
+			if (valid && battery.set_step >= ACE6_SDP_RELEASE_STEP) {
 				struct ace6_charge_gauge gauge;
-				valid = ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified && gauge.soc < 100 &&
-				    battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe();
+				struct ace6_sdp_input input = battery.set_input;
+				input.gauge_fresh = ace6_sn28_charge_snapshot(&gauge, now);
+				if (input.gauge_fresh) {
+					input.pack_verified = gauge.pack_verified;
+					input.soc = gauge.soc;
+					input.cell_max_mv = gauge.cell_max_mv;
+					input.temperature_centi = gauge.temperature_centi;
+					input.temp_region = ace6_sdp_update_temp_region(&battery.temp_state, gauge.temperature_centi);
+					input.high_fcc_gear = ace6_sdp_update_gear(&battery.sdp_gear,
+					    gauge.temperature_centi, gauge.cell_max_mv);
+				}
+				input.connector_safe = battery_connector_safe(ace6_usbtemp_snapshot());
+				input.discharge_safe = battery_discharge_safe();
+				struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
+				valid = !limits.blocked && battery.set_plan[ACE6_SDP_ICL_STEP].value <= limits.icl_ua &&
+				    battery.set_plan[ACE6_SDP_FCC_STEP].value <= limits.fcc_ua &&
+				    battery.set_plan[ACE6_SDP_FV_STEP].value <= limits.fv_mv;
 			}
 			if (!valid) {
 				/* Drain any pending reply above before replacing the stale
 				 * start plan. A partial start must not enable the output. */
 				battery.setting = false;
 				battery.applied_fv_mv = 0;
-				if (connected && battery.set_step > ACE6_SDP_ENABLE_STEP) {
-					/* Output was already enabled. Withdraw it if the
-					 * guarded current votes can no longer be restored. */
+				if (connected && battery.set_step > ACE6_SDP_RELEASE_STEP) {
+					/* Input release was acknowledged. Restore both stop
+					 * votes if the protected start cannot be completed. */
 					battery.set_count = ace6_sdp_stop_plan(battery.set_plan);
 					battery.set_step = 0;
 					battery.policy_stopped = true;
@@ -382,8 +416,7 @@ battery_poll_sdp_set(uint64_t now)
 		if (error) {
 			hakios_tl("ace6-battery: SDP SET control=%u value=%u start=%d\n",
 			    write->control, write->value, error);
-			battery.setting = false;
-			battery_restart(now + BATT_PERIOD_MS);
+			battery_abort_sdp_plan(now);
 			return 25;
 		}
 		battery.set_control = write->control;
@@ -409,6 +442,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		battery.sdp_reported = false;
 		battery.sdp_gear.valid = false;
 		battery.policy_stopped = false;
+		battery.policy_stop_failed = false;
 		battery.policy_enabled_once = false;
 		battery.applied_fv_mv = 0;
 		battery.setting = false;

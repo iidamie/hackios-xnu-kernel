@@ -229,13 +229,17 @@ struct ace6_sdp_write {
 	uint32_t value;
 };
 
-enum { ACE6_SDP_ENABLE_STEP = 4, ACE6_SDP_START_WRITES = 7 };
+enum {
+	ACE6_SDP_RELEASE_STEP = 1, ACE6_SDP_ICL_STEP, ACE6_SDP_FV_STEP,
+	ACE6_SDP_FCC_STEP, ACE6_SDP_ENABLE_STEP, ACE6_SDP_START_WRITES = 8,
+};
 enum { ACE6_SDP_STOP_WRITES = 2 };
 
 /* The caller must keep the protection verdict current and confirm each
  * operation before proceeding. Clamp the input and program FCC/FV with
- * the output disabled. Do not replace a native input-suspend vote with
- * the HAL's unrestricted boot-time sentinel. */
+ * the output disabled. The stock HAL releases the input-suspend command
+ * independently of its finite ICL vote. Reapply that vote before output
+ * enable and keep every step subject to the current protection verdict. */
 static inline bool
 ace6_sdp_start_plan(const struct ace6_sdp_input *input,
     struct ace6_sdp_write plan[ACE6_SDP_START_WRITES])
@@ -243,14 +247,15 @@ ace6_sdp_start_plan(const struct ace6_sdp_input *input,
 	struct ace6_sdp_limits limits = ace6_sdp_limits(input);
 	if (limits.blocked) return false;
 	plan[0] = (struct ace6_sdp_write){ ACE6_PMIC_SET_CHARGE_ENABLED, 0 };
-	plan[1] = (struct ace6_sdp_write){ ACE6_PMIC_SET_ICL_UA, limits.icl_ua };
-	plan[2] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FV_MV, limits.fv_mv };
-	plan[3] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FCC_UA, limits.fcc_ua };
+	plan[ACE6_SDP_RELEASE_STEP] = (struct ace6_sdp_write){ ACE6_PMIC_SET_ICL_UA, UINT32_MAX };
+	plan[ACE6_SDP_ICL_STEP] = (struct ace6_sdp_write){ ACE6_PMIC_SET_ICL_UA, limits.icl_ua };
+	plan[ACE6_SDP_FV_STEP] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FV_MV, limits.fv_mv };
+	plan[ACE6_SDP_FCC_STEP] = (struct ace6_sdp_write){ ACE6_PMIC_SET_FCC_UA, limits.fcc_ua };
 	plan[ACE6_SDP_ENABLE_STEP] = (struct ace6_sdp_write){ ACE6_PMIC_SET_CHARGE_ENABLED, 1 };
 	/* The OnePlus output-resume callback reruns the effective FCC and ICL
 	 * votes after enabling output. Preserve the bounds across that transition. */
-	plan[5] = plan[3];
-	plan[6] = plan[1];
+	plan[6] = plan[ACE6_SDP_FCC_STEP];
+	plan[7] = plan[ACE6_SDP_ICL_STEP];
 	return true;
 }
 
