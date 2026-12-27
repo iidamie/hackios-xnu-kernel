@@ -383,8 +383,10 @@ ace6_usbtemp_start(void)
 	const bool left = usbtemp_prepare_pin(PMIH010X_USB_TEMP_LEFT_PPID, ACE6_PMIC_GPIO_SUBTYPE_MV_VIN3);
 	const bool right = usbtemp_prepare_pin(PMIH010X_USB_TEMP_RIGHT_PPID, ACE6_PMIC_GPIO_SUBTYPE_LV_VIN2);
 	if (left && right && usbtemp_spmi_map(&sdam, SDAM0_PPID) && sdam.writer) {
+		/* The stock monitor runs in a normal kernel thread. A throttled
+		 * callout can miss the 50 ms sampling interval and ADC wakeups. */
 		sampler = thread_call_allocate_with_options(usbtemp_sample, NULL,
-		    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 	}
 	if (!sampler) {
 		ace6_usbtemp_stop();
