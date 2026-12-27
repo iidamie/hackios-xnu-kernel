@@ -5,7 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* PLQ110 USB temperature protection v2, normal boot, low-current SDP.
+/* PLQ110 USB temperature protection v2, normal boot, <=5 A battery current.
+ * SDP and DCP FCC limits (<=2.2 A) stay in this stock low-current branch.
  * See the live oplus,mms_wired node and OnePlus oplus_mms_wired.c. */
 enum {
 	ACE6_USBTEMP_MONITOR_MS = 50,
@@ -133,6 +134,13 @@ ace6_usbtemp_observe(struct ace6_usbtemp_policy *policy, uint64_t now_ms, const 
 	if (policy->trip) {
 		/* This is a thermal observation only. A CC recovery event and
 		 * verified hardware restoration are required to release a trip. */
+		if (policy->recovery == ACE6_USBTEMP_RECOVERY_COOL) {
+			/* Hardware restoration may need a transport retry. Keep the
+			 * thermal verdict current until that restoration is confirmed. */
+			if (!pair_valid || !ace6_usbtemp_ntc_valid(ntc[0]) || !ace6_usbtemp_ntc_valid(ntc[1]) ||
+			    ntc[0] >= 55 || ntc[1] >= 55) policy->recovery = ACE6_USBTEMP_RECOVERY_CHECKING;
+			return ACE6_USBTEMP_RECOVERY_MS;
+		}
 		if (policy->recovery != ACE6_USBTEMP_RECOVERY_CHECKING) return 0;
 		if (++policy->recovery_polls >= ACE6_USBTEMP_RECOVERY_POLLS) {
 			policy->recovery = ACE6_USBTEMP_RECOVERY_EXPIRED;
@@ -140,7 +148,7 @@ ace6_usbtemp_observe(struct ace6_usbtemp_policy *policy, uint64_t now_ms, const 
 		    ntc[0] < 55 && ntc[1] < 55) {
 			policy->recovery = ACE6_USBTEMP_RECOVERY_COOL;
 		}
-		return policy->recovery == ACE6_USBTEMP_RECOVERY_CHECKING ? ACE6_USBTEMP_RECOVERY_MS : 0;
+		return policy->recovery == ACE6_USBTEMP_RECOVERY_EXPIRED ? 0 : ACE6_USBTEMP_RECOVERY_MS;
 	}
 
 	/* A stalled sampler cannot continue a short confirmation or a rise

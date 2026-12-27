@@ -117,6 +117,7 @@ static int buf_unmap_range(buf_t bp) {
 }
 struct bdevsw {int (*d_open)(), (*d_close)(), (*d_ioctl)(), (*d_psize)(); void (*d_strategy)(buf_t); int d_type,d_dump;};
 static unsigned nodes, commands, reads, common, mode, conflict, last_read;
+static uint32_t charge_battery_mode = 7;
 static bool use_mutex, scatter_pages;
 static unsigned use_dma_batch;
 static char logline[512];
@@ -135,7 +136,10 @@ static void *devfs_make_node(dev_t dev,int type,int uid,int gid,int perm,const c
     ++nodes; return &nodes;
 }
 static bool PE_parse_boot_argn(const char *name,uint32_t *out,unsigned sz) {
-    if (!strcmp(name, "ace6_battmgr") && !strncmp(scenario, "charge_", 7)) { *out = 7; return true; }
+    if (!strcmp(name, "ace6_battmgr") && !strncmp(scenario, "charge_", 7)) {
+        *out = charge_battery_mode;
+        return true;
+    }
     if (!strcmp(name,"ace6_ufs_mutex")) { *out=use_mutex;return true; }
     if (!strcmp(name,"ace6_ufs_dma_batch")) { *out=use_dma_batch;return true; }
     if (!strcmp(name,"ace6_ufs_async") && !strncmp(scenario, "data_async", 10)) { *out=4;return true; }
@@ -572,9 +576,14 @@ static void test_nvram(void)
 }
 
 int main(int argc,char **argv) {
-    assert(argc >= 2 && argc <= 4 && fread(disk,1,sizeof(disk),stdin)==sizeof(disk));
+    assert(argc >= 2 && argc <= 5 && fread(disk,1,sizeof(disk),stdin)==sizeof(disk));
     for (int i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "mutex")) use_mutex = true;
+        if (!strncmp(argv[i], "battery=", 8)) {
+            char *end;
+            unsigned long value = strtoul(argv[i] + 8, &end, 10);
+            assert(argv[i][8] && !*end && value <= 8);
+            charge_battery_mode = (uint32_t)value;
+        } else if (!strcmp(argv[i], "mutex")) use_mutex = true;
         else if (!strcmp(argv[i], "contiguous")) use_dma_batch = 1;
         else if (!strcmp(argv[i], "wide")) use_dma_batch = 2;
         else {
@@ -605,14 +614,18 @@ int main(int argc,char **argv) {
     if (!strncmp(scenario, "charge_", 7)) {
         uint8_t record[ACE6_CHARGE_CV_RECORD_SIZE] = { 0 };
         bool available = ace6_ufs_charge_cv_record(record);
-        assert(available == IS("charge_ok"));
+        bool policy = charge_battery_mode == ACE6_BATTERY_SN28_SDP_POLICY ||
+            charge_battery_mode == ACE6_BATTERY_SN28_DCP_POLICY;
+        assert(available == (policy && IS("charge_ok")));
         assert(lun_blocks == 256 && nodes == 1 && plq->ready && list_base() == plq->dma_pa);
         if (available) {
             assert(charge_requests == 6);
             assert(!memcmp(record, "cycle_cv_down", sizeof("cycle_cv_down")));
             assert(plq_gpt_u32(record + 16) == 200);
-        } else {
+        } else if (policy) {
             assert(charge_requests == (IS("charge_badcap") || IS("charge_wrong_lun") ? 1 : 5));
+        } else {
+            assert(charge_requests == 0);
         }
         assert(plq_ufs_issue(0x2a, PLQ_CHARGE_LUN, 2048, 32, 1) == EPERM);
         assert(plq_ufs_issue(0x28, PLQ_CHARGE_LUN, 2048, 2048, 1) == EINVAL);

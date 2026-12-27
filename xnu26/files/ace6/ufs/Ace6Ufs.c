@@ -646,7 +646,7 @@ static void scan(uint32_t mode, bool load_nvram)
         ufs_h8_start(cap, scratch) && system_container(scratch)) {
         uint32_t battery_mode;
         if (PE_parse_boot_argn("ace6_battmgr", &battery_mode, sizeof(battery_mode)) &&
-            battery_mode == ACE6_BATTERY_SN28_SDP_POLICY) {
+            ace6_battery_has_wired_policy(battery_mode)) {
             charge_cv_available = plq_read_charge_cv(scratch);
             hakios_tl("ace6-ufs: PLQ110 charge CV record present=%u\n", (unsigned)charge_cv_available);
         }

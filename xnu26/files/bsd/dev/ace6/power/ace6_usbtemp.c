@@ -407,7 +407,8 @@ ace6_usbtemp_monitor(bool present)
 	if (sampler && !active) {
 		active = true;
 		if (!policy.trip) usbtemp_schedule(0);
-		else if (policy.recovery == ACE6_USBTEMP_RECOVERY_CHECKING) usbtemp_schedule(ACE6_USBTEMP_RECOVERY_MS);
+		else if (policy.recovery == ACE6_USBTEMP_RECOVERY_CHECKING ||
+		    policy.recovery == ACE6_USBTEMP_RECOVERY_COOL) usbtemp_schedule(ACE6_USBTEMP_RECOVERY_MS);
 	}
 	lck_mtx_unlock(&usbtemp_lock);
 }
@@ -428,7 +429,10 @@ void
 ace6_usbtemp_invalidate(void)
 {
 	lck_mtx_lock(&usbtemp_lock);
-	if (active) usbtemp_invalidate_locked();
+	/* CC disable removes the input and generates an unplug notification.
+	 * Keep the stock thermal recovery sampler alive across that event. The
+	 * stop path separately drains it before releasing the ADC resources. */
+	if (active && !policy.trip) usbtemp_invalidate_locked();
 	lck_mtx_unlock(&usbtemp_lock);
 }
 
@@ -449,6 +453,24 @@ ace6_usbtemp_snapshot(void)
 	}
 	lck_mtx_unlock(&usbtemp_lock);
 	return status;
+}
+
+/* Called after GPIO-low verification and ACK of the stock Type-C recovery
+ * SET. The next qualification round rechecks attachment before input resume. */
+bool
+ace6_usbtemp_finish_recovery(void)
+{
+	lck_mtx_lock(&usbtemp_lock);
+	bool recovered = policy.trip && policy.recovery == ACE6_USBTEMP_RECOVERY_COOL &&
+	    valid && usbtemp_now_us() - sampled_at < 2 * ACE6_USBTEMP_RECOVERY_MS * 1000 &&
+	    ace6_usbtemp_pair_safe(true, sample[0].celsius, sample[1].celsius) &&
+	    sample[0].celsius < 55 && sample[1].celsius < 55;
+	if (recovered) {
+		policy = (struct ace6_usbtemp_policy){ 0 };
+		usbtemp_schedule(0);
+	}
+	lck_mtx_unlock(&usbtemp_lock);
+	return recovered;
 }
 
 void
