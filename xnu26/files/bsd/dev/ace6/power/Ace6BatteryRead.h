@@ -48,8 +48,8 @@ struct ace6_pmic_sample {
 		uint8_t state, misc;
 	} port;
 	struct ace6_pmic_chgr {
-		bool valid;
-		uint8_t status, reg260c, reg260e, reg2642;
+		bool valid, enable_valid;
+		uint8_t status, reg260c, reg260e, reg2642, reg2646;
 	} chgr;
 };
 
@@ -191,6 +191,7 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_s
 		CHGR_STATUS_1 = 0x2606, CHGR_STATUS_5 = 0x260b,
 		CHGR_STATUS_1_WORD = 15, CHGR_STATUS_5_WORD = 25,
 		CHGR_CURRENT_LIMIT_WORD = 27, CHGR_CURRENT_TARGET_WORD = 31, CHGR_COMMAND_WORD = 41,
+		CHGR_ENABLE_WORD = 43,
 		CHGR_PHASE_MASK = 7, CHGR_CHARGE_MODES = 7,
 		CHGR_TRICKLE = 1, CHGR_TAPER = 4, CHGR_TERMINATE = 5,
 	};
@@ -216,7 +217,19 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_s
 		uint32_t target = ace6_battery_word(registers + (CHGR_CURRENT_TARGET_WORD + 1) * 4);
 		uint32_t command = ace6_battery_word(registers + (CHGR_COMMAND_WORD + 1) * 4);
 		if (limit <= UINT8_MAX && target <= UINT8_MAX && command <= UINT8_MAX) {
-			sample->chgr = (struct ace6_pmic_chgr){ true, status, limit, target, command };
+			sample->chgr = (struct ace6_pmic_chgr){
+				.valid = true, .status = status, .reg260c = limit, .reg260e = target, .reg2642 = command,
+			};
+		}
+	}
+	/* The PLQ110 ADSP's final BATT_CHG_EN GET reads 0x2646 bit 0.
+	 * Capture it with the phase, independently of the earlier GLINK GET. */
+	if (bytes >= (CHGR_ENABLE_WORD + 2) * 4 &&
+	    ace6_battery_word(registers + CHGR_ENABLE_WORD * 4) == 0x2646) {
+		uint32_t enable = ace6_battery_word(registers + (CHGR_ENABLE_WORD + 1) * 4);
+		if (enable <= UINT8_MAX) {
+			sample->chgr.enable_valid = true;
+			sample->chgr.reg2646 = enable;
 		}
 	}
 

@@ -1040,12 +1040,54 @@ static void test_sdp_start_guard(void)
     battery.value[ACE6_BATT_CHG_EN] = -1;
     battery_schedule_sdp_plan(&input, &limits);
     assert(!battery.setting);
-    battery.value[ACE6_BATT_CHG_EN] = 1;
-
     input.fv_over_decrease_mv = 10;
     limits = ace6_sdp_limits(&input);
+    battery.value[ACE6_BATT_CHG_EN] = 0;
     battery_schedule_sdp_plan(&input, &limits);
-    assert(battery.setting && battery.set_plan[ACE6_SDP_FV_STEP].value == limits.fv_mv);
+    assert(!battery.setting);
+
+    battery.value[ACE6_BATT_CHG_EN] = 1;
+    mock_gauge = (struct ace6_charge_gauge){ .pack_verified = true,
+        .temperature_centi = 2790, .cell_max_mv = 4340, .soc = 87 };
+    fresh_gauge = true;
+    discharge_readable = true;
+    discharge_active = false;
+    connector = (struct ace6_usbtemp_status){ .fresh = true };
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(battery.setting && battery.set_update && battery.set_count == 1);
+    poll();
+    assert(set_pending && set_control == ACE6_PMIC_SET_FV_MV && set_value == limits.fv_mv);
+    complete_sdp_sets();
+    assert(battery.requested_fv_mv == limits.fv_mv);
+
+    /* A known lower AP FCC vote and an excessive ICL readback only program
+     * their respective limits. Leave output and the FV vote alone. */
+    battery.requested_fcc_ua = 2200000;
+    battery.value[ACE6_BATT_CHG_EN] = 1;
+    battery.value[ACE6_USB_INPUT_LIMIT] = 1500000;
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(battery.setting && battery.set_update && battery.set_count == 2);
+    poll();
+    assert(set_pending && set_control == ACE6_PMIC_SET_ICL_UA && set_value == limits.icl_ua);
+    reply_error = 0;
+    poll();
+    assert(set_pending && set_control == ACE6_PMIC_SET_FCC_UA && set_value == limits.fcc_ua);
+    complete_sdp_sets();
+    assert(battery.requested_fcc_ua == limits.fcc_ua);
+
+    battery.requested_fcc_ua = 2200000;
+    battery.value[ACE6_BATT_CHG_EN] = 1;
+    battery.value[ACE6_USB_INPUT_LIMIT] = (int32_t)limits.icl_ua;
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(battery.setting && battery.set_update);
+    connector.fresh = false;
+    poll();
+    assert(!set_pending && battery.setting && battery.policy_stopped);
+    complete_sdp_sets();
+
+    connector.fresh = true;
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(battery.setting && !battery.set_update);
     poll();
     assert(set_pending && set_control == ACE6_PMIC_SET_CHARGE_ENABLED && set_value == 0);
     notice = true;
@@ -1085,7 +1127,7 @@ static void test_sdp_start_guard(void)
     battery_stop();
     battery_qualify_sdp(now, 0);
     assert(!battery.policy_enabled_once && !battery.policy_stopped);
-    puts("SDP start guard: mismatched FCC GET, unknown readbacks, FV update, edge drain and final thermal guard passed");
+    puts("SDP start and update: independent ICL/FCC/FV, inhibited readback, edge drain and thermal stop passed");
 }
 
 static void test_sdp_set_failure(void)
