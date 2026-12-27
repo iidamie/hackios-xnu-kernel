@@ -43,6 +43,10 @@ enum ace6_typec_attachment {
 struct ace6_pmic_sample {
 	int32_t value;
 	enum ace6_typec_attachment typec;
+	struct ace6_pmic_chgr {
+		bool valid;
+		uint8_t status, reg260c, reg260e, reg2642;
+	} chgr;
 };
 
 enum { ACE6_BATT_BYTES = 24, ACE6_BATT_OWNER = 32778, ACE6_BATT_REQ_RESP = 1 };
@@ -175,6 +179,7 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_s
 	enum {
 		CHGR_STATUS_1 = 0x2606, CHGR_STATUS_5 = 0x260b,
 		CHGR_STATUS_1_WORD = 15, CHGR_STATUS_5_WORD = 25,
+		CHGR_CURRENT_LIMIT_WORD = 27, CHGR_CURRENT_TARGET_WORD = 31, CHGR_COMMAND_WORD = 41,
 		CHGR_PHASE_MASK = 7, CHGR_CHARGE_MODES = 7,
 		CHGR_TRICKLE = 1, CHGR_TAPER = 4, CHGR_TERMINATE = 5,
 	};
@@ -189,6 +194,20 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_s
 	uint32_t status = ace6_battery_word(registers + (CHGR_STATUS_1_WORD + 1) * 4);
 	uint32_t modes = ace6_battery_word(registers + (CHGR_STATUS_5_WORD + 1) * 4);
 	if (status > UINT8_MAX || modes > UINT8_MAX) return ACE6_BATT_REJECTED;
+	/* Retain the stock dump's raw CHGR data separately from GLINK FCC GET.
+	 * The address/value layout is known, but the units are firmware-specific. */
+	sample->chgr = (struct ace6_pmic_chgr){ 0 };
+	if (bytes >= (CHGR_COMMAND_WORD + 2) * 4 &&
+	    ace6_battery_word(registers + CHGR_CURRENT_LIMIT_WORD * 4) == 0x260c &&
+	    ace6_battery_word(registers + CHGR_CURRENT_TARGET_WORD * 4) == 0x260e &&
+	    ace6_battery_word(registers + CHGR_COMMAND_WORD * 4) == 0x2642) {
+		uint32_t limit = ace6_battery_word(registers + (CHGR_CURRENT_LIMIT_WORD + 1) * 4);
+		uint32_t target = ace6_battery_word(registers + (CHGR_CURRENT_TARGET_WORD + 1) * 4);
+		uint32_t command = ace6_battery_word(registers + (CHGR_COMMAND_WORD + 1) * 4);
+		if (limit <= UINT8_MAX && target <= UINT8_MAX && command <= UINT8_MAX) {
+			sample->chgr = (struct ace6_pmic_chgr){ true, status, limit, target, command };
+		}
+	}
 
 	uint32_t phase = status & CHGR_PHASE_MASK;
 	sample->typec = ace6_battery_decode_typec(registers, bytes);

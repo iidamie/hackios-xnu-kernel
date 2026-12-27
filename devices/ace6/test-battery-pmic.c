@@ -191,6 +191,12 @@ make_charger_reply(uint8_t frame[ACE6_OEM_REPLY_BYTES], uint32_t phase, uint32_t
 	ace6_battery_put(frame + (3 + 16) * 4, phase);
 	ace6_battery_put(frame + (3 + 25) * 4, 0x260b);
 	ace6_battery_put(frame + (3 + 26) * 4, modes);
+	ace6_battery_put(frame + (3 + 27) * 4, 0x260c);
+	ace6_battery_put(frame + (3 + 28) * 4, 0x0c);
+	ace6_battery_put(frame + (3 + 31) * 4, 0x260e);
+	ace6_battery_put(frame + (3 + 32) * 4, 0x0c);
+	ace6_battery_put(frame + (3 + 41) * 4, 0x2642);
+	ace6_battery_put(frame + (3 + 42) * 4, 0x05);
 	ace6_battery_put(frame + (3 + 99) * 4, 0x2b09);
 	ace6_battery_put(frame + (3 + 100) * 4, 0x63);
 	ace6_battery_put(frame + (3 + 103) * 4, 0x2b0b);
@@ -214,7 +220,12 @@ test_charger_codec(void)
 		assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
 		assert(value.value == expected[phase]);
 		assert(value.typec == ACE6_TYPEC_SINK);
+		assert(value.chgr.valid && value.chgr.status == (0x80 | phase) &&
+		    value.chgr.reg260c == 0x0c && value.chgr.reg260e == 0x0c && value.chgr.reg2642 == 0x05);
 	}
+	ace6_battery_put(frame + 12 + ACE6_OEM_DATA_BYTES, 42 * 4);
+	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
+	assert(!value.chgr.valid);
 	make_charger_reply(frame, 0x83, 0xb0);
 	assert(ace6_battery_decode(ACE6_BATT_CHARGER_STATE, frame, sizeof(frame), &value) == ACE6_BATT_VALUE);
 	assert(value.value == ACE6_BATT_STATUS_NOT_CHARGING);

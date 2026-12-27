@@ -56,6 +56,7 @@ struct battery_sdp_readback {
 	int32_t icl_ua, output_enabled, fcc_ua, fv_raw;
 	int32_t cid, firmware_auth, firmware_hmac;
 	enum ace6_typec_attachment typec;
+	struct ace6_pmic_chgr chgr;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
@@ -66,6 +67,7 @@ static struct {
 	int32_t first_online, last_external, last_status;
 	int32_t last_sdp_role;
 	enum ace6_typec_attachment typec;
+	struct ace6_pmic_chgr chgr;
 	struct ace6_usbtemp_status last_connector;
 	struct ace6_sdp_limits last_sdp;
 	struct ace6_charge_votes last_votes;
@@ -338,6 +340,10 @@ battery_poll_sdp_set(uint64_t now)
 		if (battery.set_step == battery.set_count) {
 			battery.setting = false;
 			if (!battery.policy_stopped) {
+				if (!battery.policy_enabled_once || battery.applied_fv_mv != battery.set_plan[2].value) {
+					hakios_tl("ace6-battery: SDP resume acknowledged icl=%u fcc_uA=%u fv_mV=%u\n",
+					    battery.set_plan[1].value, battery.set_plan[3].value, battery.set_plan[2].value);
+				}
 				battery.applied_fv_mv = battery.set_plan[2].value;
 				battery.policy_enabled_once = true;
 			}
@@ -349,7 +355,7 @@ battery_poll_sdp_set(uint64_t now)
 		const struct ace6_sdp_write *write = &battery.set_plan[battery.set_step];
 		if (!battery.policy_stopped) {
 			bool valid = connected && !battery.usb_dirty;
-			if (valid && write->control == ACE6_PMIC_SET_CHARGE_ENABLED && write->value == 1) {
+			if (valid && battery.set_step >= ACE6_SDP_ENABLE_STEP) {
 				struct ace6_charge_gauge gauge;
 				valid = ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified && gauge.soc < 100 &&
 				    battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe();
@@ -359,6 +365,14 @@ battery_poll_sdp_set(uint64_t now)
 				 * start plan. A partial start must not enable the output. */
 				battery.setting = false;
 				battery.applied_fv_mv = 0;
+				if (connected && battery.set_step > ACE6_SDP_ENABLE_STEP) {
+					/* Output was already enabled. Withdraw it if the
+					 * guarded current votes can no longer be restored. */
+					battery.set_count = ace6_sdp_stop_plan(battery.set_plan);
+					battery.set_step = 0;
+					battery.policy_stopped = true;
+					battery.setting = true;
+				}
 				battery_restart(now);
 				return 25;
 			}
@@ -491,18 +505,25 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.firmware_auth = battery.value[ACE6_BATT_FW_AUTH],
 		.firmware_hmac = battery.value[ACE6_BATT_FW_HMAC],
 		.typec = battery.typec,
+		.chgr = battery.chgr,
 	};
 	const struct battery_sdp_readback *last = &battery.last_readback;
+	const struct ace6_pmic_chgr chgr = readback.chgr;
+	if (chgr.valid && (!battery.sdp_reported || !last->chgr.valid || chgr.status != last->chgr.status ||
+	    chgr.reg260c != last->chgr.reg260c || chgr.reg260e != last->chgr.reg260e || chgr.reg2642 != last->chgr.reg2642)) {
+		hakios_tl("ace6-battery: SDP CHGR 2606=%#x 260c=%#x 260e=%#x 2642=%#x status=%d\n",
+		    chgr.status, chgr.reg260c, chgr.reg260e, chgr.reg2642, battery.value[ACE6_BATT_CHARGER_STATE]);
+	}
 	if (!battery.sdp_reported || readback.icl_ua != last->icl_ua ||
 	    readback.output_enabled != last->output_enabled || readback.fcc_ua != last->fcc_ua ||
 	    readback.fv_raw != last->fv_raw || readback.cid != last->cid || readback.typec != last->typec ||
 	    readback.firmware_auth != last->firmware_auth || readback.firmware_hmac != last->firmware_hmac) {
-		battery.last_readback = readback;
 		hakios_tl("ace6-battery: SDP readback icl=%d output=%d fcc_uA=%d fv_raw=%d\n",
 		    readback.icl_ua, readback.output_enabled, readback.fcc_ua, readback.fv_raw);
 		hakios_tl("ace6-battery: SDP Type-C state=%d cid=%d firmware auth=%d hmac=%d\n",
 		    readback.typec, readback.cid, readback.firmware_auth, readback.firmware_hmac);
 	}
+	battery.last_readback = readback;
 	const struct ace6_usbtemp_status *previous = &battery.last_connector;
 	if (battery.sdp_reported && connector.fresh == previous->fresh &&
 	    connector.left.celsius == previous->left.celsius &&
@@ -552,6 +573,7 @@ battery_restart(uint64_t deadline_ms)
 	battery.value[ACE6_USB_PORT_LIMIT] = -1;
 	battery.value[ACE6_USB_POWER_ROLE] = -1;
 	battery.typec = ACE6_TYPEC_UNKNOWN;
+	battery.chgr = (struct ace6_pmic_chgr){ 0 };
 	if (battery.sdp_qualify) {
 		battery.value[ACE6_USB_CID] = -1;
 		battery.value[ACE6_BATT_FW_AUTH] = -1;
@@ -650,7 +672,10 @@ battery_poll(void)
 		}
 		if (query == ACE6_BATT_CHARGER_STATE) {
 			if (error) battery_invalidate_charge_status(false);
-			else battery.typec = result.typec;
+			else {
+				battery.typec = result.typec;
+				battery.chgr = result.chgr;
+			}
 		}
 		if (!error) battery.value[query] = value;
 		else if (battery.usb_only || !battery_usb_detail(query)) battery.value[query] = -1;

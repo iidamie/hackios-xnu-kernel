@@ -29,6 +29,7 @@ struct ace6_adc_io {
 	bool (*write)(void *, uint8_t, const uint8_t *, unsigned);
 	uint64_t (*now_us)(void);
 	void (*wait_us)(unsigned);
+	void (*wait_completion)(unsigned);
 	bool pending;
 };
 
@@ -133,7 +134,10 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 			*code = (uint16_t)data[0] | (uint16_t)data[1] << 8;
 			return ACE6_ADC_OK;
 		}
-		io->wait_us(1000);
+		/* An IRQ only shortens the wait. The slot's latched result above
+		 * qualifies the sample even if another slot signaled the same IRQ. */
+		if (io->wait_completion) io->wait_completion(1000);
+		else io->wait_us(1000);
 	} while (io->now_us() - start < 500000);
 	return ACE6_ADC_TIMEOUT;
 }

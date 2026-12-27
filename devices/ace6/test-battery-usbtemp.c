@@ -17,6 +17,7 @@ struct fake_sdam {
 };
 
 static uint64_t elapsed;
+static uint64_t interrupt_at;
 
 static uint64_t
 clock_us(void)
@@ -28,6 +29,13 @@ static void
 wait_us(unsigned us)
 {
 	elapsed += us;
+}
+
+static void
+wait_completion(unsigned us)
+{
+	if (interrupt_at > elapsed && interrupt_at - elapsed < us) elapsed = interrupt_at;
+	else wait_us(us);
 }
 
 static bool
@@ -92,6 +100,7 @@ adc_io(struct fake_sdam *sdam)
 	sdam->reg[ACE6_ADC_SID + 4] = 0x7f;
 	sdam->reg[ACE6_ADC_SID + 6] = 0xff;
 	elapsed = 0;
+	interrupt_at = 0;
 	return (struct ace6_adc_io){ .ctx = sdam, .read = read_sdam, .write = write_sdam,
 	    .now_us = clock_us, .wait_us = wait_us };
 }
@@ -113,6 +122,17 @@ test_adc(void)
 	sdam.slot_eoc_only = true;
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 	assert(!io.pending && sdam.starts == 1 && sdam.acknowledgments == 1);
+
+	io = adc_io(&sdam);
+	io.wait_completion = wait_completion;
+	interrupt_at = 100; /* Unrelated slot: no EOC for the pending request. */
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+	assert(elapsed == 1100);
+	io = adc_io(&sdam);
+	io.wait_completion = wait_completion;
+	interrupt_at = 500;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
+	assert(elapsed == 500);
 
 	io = adc_io(&sdam);
 	sdam.drop_config_tail = true;

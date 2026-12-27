@@ -434,6 +434,8 @@ test_sdp_plan(void)
     assert(plan[2].control == ACE6_PMIC_SET_FV_MV && plan[2].value == 4490);
     assert(plan[3].control == ACE6_PMIC_SET_FCC_UA && plan[3].value == 600000);
     assert(plan[4].control == ACE6_PMIC_SET_CHARGE_ENABLED && plan[4].value == 1);
+    assert(plan[5].control == ACE6_PMIC_SET_FCC_UA && plan[5].value == 600000);
+    assert(plan[6].control == ACE6_PMIC_SET_ICL_UA && plan[6].value == 500000);
     in.port_limit_ua = 100000;
     assert(ace6_sdp_limits(&in).icl_ua == 100000);
     in.port_limit_ua = 1500000;
@@ -954,11 +956,16 @@ static void test_sdp_start_guard(void)
 
     battery.usb_dirty = false;
     battery_schedule_sdp_plan(&input, &limits);
-    battery.set_step = ACE6_SDP_START_WRITES - 1;
+    battery.set_step = ACE6_SDP_ENABLE_STEP;
     mock_gauge.pack_verified = true;
     connector = (struct ace6_usbtemp_status){ .fresh = true, .trip = ACE6_USBTEMP_ABSOLUTE };
     poll();
     assert(!set_pending && !battery.setting && battery.applied_fv_mv == 0);
+    battery_schedule_sdp_plan(&input, &limits);
+    battery.set_step = ACE6_SDP_ENABLE_STEP + 1;
+    poll();
+    assert(!set_pending && battery.setting && battery.policy_stopped);
+    complete_sdp_sets();
     battery_stop();
     puts("SDP start guard: unchanged limits, FV-only update, edge drain and final thermal guard passed");
 }

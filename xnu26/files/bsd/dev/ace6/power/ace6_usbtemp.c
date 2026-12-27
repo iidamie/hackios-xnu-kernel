@@ -2,6 +2,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <machine/machine_routines.h>
 #include <sys/ace6_battery.h>
@@ -19,12 +20,29 @@
 extern void hakios_spmi_lock(void);
 extern void hakios_spmi_unlock(void);
 extern void hakios_tl(const char *, ...) __printflike(1, 2);
+extern kern_return_t gic_v3_spi_attach(uint32_t, bool, void (*)(void *, uint32_t), void *);
+extern void gic_v3_spi_mask(uint32_t);
+extern void gic_v3_spi_detach(uint32_t);
 
 /* PLQ110 live FDT: PMK8550 SID 0, ADC5 SDAM0 at 0x9000,
  * PMIC arbiter bus 0 and AP execution environment 0. */
 enum {
 	SDAM0_PPID = 0x090,
 	PMIH010X_USB_TEMP_LEFT_PPID = 0x78d, PMIH010X_USB_TEMP_RIGHT_PPID = 0x799,
+};
+
+/* PLQ110 FDT: bus 0 periph_irq is PDC pin 1, level high. The first
+ * qcom,pdc-ranges tuple maps pin 0 to SPI 0x2e9 (before GIC's SPI bias). */
+enum {
+	PDC_BASE = 0x0b220000, PDC_VERSION = 0x1000, PDC_PIN = 1,
+	PDC_CONFIG = 0x110 + 4 * PDC_PIN, PDC_ENABLE_BANK = 0x10,
+	PDC_SPI = 0x2e9 + PDC_PIN, PDC_INTID = PDC_SPI + 32,
+	PDC_SPI_CONFIG = 0x164400f0 + 4 * (PDC_SPI / 32),
+	PDC_LEVEL_HIGH = 4, PDC_TYPE_MASK = 7, PDC_ENABLE = 8,
+	PDC_VERSION_3_2 = 0x30200,
+	SDAM_IRQ = 1u << 1, SPMI_IRQ_TYPE = 0x11, SPMI_IRQ_LATCHED_CLR = 0x14,
+	SPMI_IRQ_EN_SET = 0x15, SPMI_IRQ_EN_CLR = 0x16,
+	ARB_IRQ_ACCESS = 0x100, ARB_IRQ_STATUS = 0x104, ARB_IRQ_CLEAR = 0x108,
 };
 
 struct usbtemp_spmi {
@@ -34,6 +52,13 @@ struct usbtemp_spmi {
 
 static struct usbtemp_spmi sdam;
 static thread_call_t sampler;
+static struct {
+	vm_offset_t pdc, spi_config;
+	uint32_t config, enable_bank, spi_mode, arb_access;
+	uint8_t type[3], enabled;
+	bool attached, pdc_changed, own_enable_bank, pmic_saved;
+	unsigned event, delivered, masked;
+} adc_irq;
 static uintptr_t generation;
 static uint64_t sampled_at;
 static bool active, valid, battery_present;
@@ -57,6 +82,17 @@ usbtemp_wait_us(unsigned interval)
 	uint64_t deadline;
 	clock_interval_to_deadline(interval, NSEC_PER_USEC, &deadline);
 	assert_wait_deadline((event_t)&sampler, THREAD_UNINT, deadline);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void
+usbtemp_wait_completion(unsigned interval)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(interval, NSEC_PER_USEC, &deadline);
+	assert_wait_deadline((event_t)&adc_irq.event, THREAD_UNINT, deadline);
+	if (__atomic_exchange_n(&adc_irq.event, 0, __ATOMIC_ACQ_REL))
+		clear_wait(current_thread(), THREAD_AWAKENED);
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
@@ -86,8 +122,106 @@ usbtemp_spmi_write(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 
 static struct ace6_adc_io adc = {
 	.ctx = &sdam, .read = usbtemp_spmi_read, .write = usbtemp_spmi_write,
-	.now_us = usbtemp_now_us, .wait_us = usbtemp_wait_us,
+	.now_us = usbtemp_now_us, .wait_us = usbtemp_wait_us, .wait_completion = usbtemp_wait_completion,
 };
+
+static void
+usbtemp_interrupt(void *context __unused, uint32_t intid)
+{
+	if (!(rd(sdam.writer + ARB_IRQ_STATUS) & SDAM_IRQ)) {
+		/* This is a shared parent. Mask delivery if another APID asserts it;
+		 * never acknowledge an APID or a source owned by another driver. */
+		gic_v3_spi_mask(intid);
+		__atomic_store_n(&adc_irq.masked, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	wr(sdam.writer + ARB_IRQ_CLEAR, SDAM_IRQ);
+	if (!ace6_adc_write_byte(&adc, SPMI_IRQ_LATCHED_CLR, SDAM_IRQ)) {
+		gic_v3_spi_mask(intid);
+		__atomic_store_n(&adc_irq.masked, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	__atomic_add_fetch(&adc_irq.delivered, 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&adc_irq.event, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&adc_irq.event);
+}
+
+static void
+usbtemp_irq_stop(void)
+{
+	if (adc_irq.attached) gic_v3_spi_detach(PDC_INTID);
+	if (adc_irq.pdc_changed) {
+		wr(adc_irq.pdc + PDC_CONFIG, adc_irq.config);
+		if (adc_irq.own_enable_bank) {
+			uint32_t bank = rd(adc_irq.pdc + PDC_ENABLE_BANK);
+			wr(adc_irq.pdc + PDC_ENABLE_BANK, (bank & ~(1u << PDC_PIN)) | adc_irq.enable_bank);
+		}
+		const uint32_t bit = 1u << (PDC_SPI % 32);
+		uint32_t spi_mode = rd(adc_irq.spi_config);
+		wr(adc_irq.spi_config, (spi_mode & ~bit) | adc_irq.spi_mode);
+	}
+	if (adc_irq.pmic_saved) {
+		const uint8_t irq = SDAM_IRQ;
+		bool restored = ace6_adc_write_byte(&adc, SPMI_IRQ_EN_CLR, irq);
+		wr(sdam.writer + ARB_IRQ_CLEAR, SDAM_IRQ);
+		restored = ace6_adc_write_byte(&adc, SPMI_IRQ_LATCHED_CLR, irq) && restored;
+		restored = usbtemp_spmi_write(&sdam, SPMI_IRQ_TYPE, adc_irq.type, sizeof(adc_irq.type)) && restored;
+		wr(sdam.writer + ARB_IRQ_ACCESS, adc_irq.arb_access);
+		if (adc_irq.enabled & SDAM_IRQ)
+			restored = ace6_adc_write_byte(&adc, SPMI_IRQ_EN_SET, irq) && restored;
+		if (!restored) hakios_tl("ace6-usbtemp: failed to restore SDAM0 IRQ registers\n");
+	}
+	ace6_power_spmi_unmap(adc_irq.spi_config, sizeof(uint32_t));
+	ace6_power_spmi_unmap(adc_irq.pdc, PDC_VERSION + sizeof(uint32_t));
+	memset(&adc_irq, 0, sizeof(adc_irq));
+}
+
+static bool
+usbtemp_irq_start(void)
+{
+	vm_offset_t core = ml_io_map_unmappable(ACE6_POWER_SPMI_CORE, ACE6_POWER_SPMI_CORE_BYTES, VM_WIMG_IO);
+	if (!core) return false;
+	const uint32_t channel = rd(core + ARB_V7_CHANNEL(sdam.apid));
+	ace6_power_spmi_unmap(core, ACE6_POWER_SPMI_CORE_BYTES);
+	/* The writer's EE must also own interrupt delivery for this APID. */
+	if (sdam.apid != 593 || SPMI_ID_OF(channel) != SDAM0_PPID || !(channel & ARB_CHANNEL_INTERRUPTS))
+		return false;
+	adc_irq.pdc = ml_io_map_unmappable(PDC_BASE, PDC_VERSION + sizeof(uint32_t), VM_WIMG_IO);
+	adc_irq.spi_config = ml_io_map_unmappable(PDC_SPI_CONFIG, sizeof(uint32_t), VM_WIMG_IO);
+	if (!adc_irq.pdc || !adc_irq.spi_config ||
+	    !usbtemp_spmi_read(&sdam, SPMI_IRQ_TYPE, adc_irq.type, sizeof(adc_irq.type)) ||
+	    !usbtemp_spmi_read(&sdam, SPMI_IRQ_EN_SET, &adc_irq.enabled, 1)) return false;
+	const uint32_t version = rd(adc_irq.pdc + PDC_VERSION);
+	if (!version || version == UINT32_MAX) return false;
+	adc_irq.arb_access = rd(sdam.writer + ARB_IRQ_ACCESS);
+	adc_irq.pmic_saved = true;
+
+	uint8_t type[] = { adc_irq.type[0] | SDAM_IRQ, adc_irq.type[1] | SDAM_IRQ, adc_irq.type[2] & ~SDAM_IRQ };
+	if (!ace6_adc_write_byte(&adc, SPMI_IRQ_EN_CLR, SDAM_IRQ) ||
+	    !usbtemp_spmi_write(&sdam, SPMI_IRQ_TYPE, type, sizeof(type))) return false;
+	wr(sdam.writer + ARB_IRQ_CLEAR, SDAM_IRQ);
+
+	const uint32_t bit = 1u << (PDC_SPI % 32);
+	uint32_t spi_mode = rd(adc_irq.spi_config);
+	adc_irq.spi_mode = spi_mode & bit;
+	adc_irq.config = rd(adc_irq.pdc + PDC_CONFIG);
+	adc_irq.own_enable_bank = version < PDC_VERSION_3_2;
+	adc_irq.pdc_changed = true;
+	wr(adc_irq.spi_config, spi_mode | bit);
+	uint32_t config = (adc_irq.config & ~PDC_TYPE_MASK) | PDC_LEVEL_HIGH;
+	if (!adc_irq.own_enable_bank) config |= PDC_ENABLE;
+	wr(adc_irq.pdc + PDC_CONFIG, config);
+	if (adc_irq.own_enable_bank) {
+		uint32_t bank = rd(adc_irq.pdc + PDC_ENABLE_BANK);
+		adc_irq.enable_bank = bank & (1u << PDC_PIN);
+		wr(adc_irq.pdc + PDC_ENABLE_BANK, bank | (1u << PDC_PIN));
+	}
+	if (gic_v3_spi_attach(PDC_INTID, false, usbtemp_interrupt, NULL) != KERN_SUCCESS) return false;
+	adc_irq.attached = true;
+	wr(sdam.writer + ARB_IRQ_ACCESS, 1);
+	const uint8_t enable[] = { SDAM_IRQ, SDAM_IRQ };
+	return usbtemp_spmi_write(&sdam, SPMI_IRQ_LATCHED_CLR, enable, sizeof(enable));
+}
 
 static bool
 usbtemp_spmi_map(struct usbtemp_spmi *bus, uint16_t ppid)
@@ -144,8 +278,9 @@ usbtemp_log_adc_failure(enum ace6_adc_result result)
 	    usbtemp_spmi_read(&sdam, ACE6_ADC_ERRORS, &errors, 1) &&
 	    usbtemp_spmi_read(&sdam, ACE6_ADC_REQUEST, &request, 1)) {
 		uint8_t irq[9];
-		hakios_tl("ace6-usbtemp: ADC5 timeout hs=%#x status=%#x eoc=%#x errors=%#x request=%#x\n",
-		    hs_status[0], hs_status[1], eoc, errors, request);
+		hakios_tl("ace6-usbtemp: ADC5 timeout hs=%#x status=%#x eoc=%#x errors=%#x request=%#x irq=%u masked=%u\n",
+		    hs_status[0], hs_status[1], eoc, errors, request,
+		    __atomic_load_n(&adc_irq.delivered, __ATOMIC_RELAXED), __atomic_load_n(&adc_irq.masked, __ATOMIC_RELAXED));
 		if (usbtemp_spmi_read(&sdam, 0x10, irq, 8) &&
 		    usbtemp_spmi_read(&sdam, 0x18, &irq[8], 1)) {
 			hakios_tl("ace6-usbtemp: SDAM0 IRQ rt=%#x type=%#x pol=%#x/%#x enabled=%#x latched=%#x pending=%#x\n",
@@ -229,7 +364,10 @@ ace6_usbtemp_start(void)
 		ace6_usbtemp_stop();
 		return false;
 	}
-	hakios_tl("ace6-usbtemp: PMK8550 SDAM0 APID=%u available for connector qualification\n", sdam.apid);
+	const bool interrupt = usbtemp_irq_start();
+	if (!interrupt) usbtemp_irq_stop();
+	hakios_tl("ace6-usbtemp: PMK8550 SDAM0 APID=%u completion=%s\n", sdam.apid,
+	    interrupt ? "SPMI/PDC with slot polling" : "slot polling");
 	return true;
 }
 
@@ -297,5 +435,10 @@ ace6_usbtemp_stop(void)
 		thread_call_cancel_wait(call);
 		thread_call_free(call);
 	}
+	if (adc_irq.attached)
+		hakios_tl("ace6-usbtemp: SDAM0 delivered=%u masked=%u\n",
+		    __atomic_load_n(&adc_irq.delivered, __ATOMIC_RELAXED), __atomic_load_n(&adc_irq.masked, __ATOMIC_RELAXED));
+	usbtemp_irq_stop();
+	adc.pending = false;
 	usbtemp_spmi_unmap(&sdam);
 }
