@@ -83,7 +83,7 @@ static struct {
 	struct ace6_sdp_input set_input;
 	unsigned set_count, set_step;
 	enum ace6_pmic_control set_control;
-	uint32_t set_value, applied_fv_mv;
+	uint32_t set_value, requested_icl_ua, requested_fcc_ua, requested_fv_mv;
 	uint64_t set_deadline_ms;
 	bool setting, set_waiting, policy_stopped, policy_stop_failed, policy_enabled_once;
 	bool sdp_reported, native_policy, cv_available;
@@ -287,9 +287,8 @@ battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
     const struct ace6_sdp_limits *limits)
 {
 	if (!battery.native_policy || battery.setting || !input || !limits) return;
-	const bool user_stop = (limits->blocked & (ACE6_SDP_USER_SUSPEND | ACE6_SDP_USER_DISABLE)) != 0;
-	if (limits->blocked) {
-		if (user_stop || (battery.policy_stopped && !battery.policy_stop_failed)) return;
+	if (limits->blocked || battery.policy_stop_failed) {
+		if (battery.policy_stopped && !battery.policy_stop_failed) return;
 		battery.set_count = ace6_sdp_stop_plan(battery.set_plan);
 		battery.set_step = 0;
 		battery.policy_stopped = true;
@@ -298,13 +297,20 @@ battery_schedule_sdp_plan(const struct ace6_sdp_input *input,
 		battery.set_waiting = false;
 		return;
 	}
+	if (battery.policy_enabled_once && !battery.policy_stopped) {
+		/* A missing or inhibited readback cannot authorize an automatic
+		 * restart. Independent protection stops above still take effect. */
+		if (battery.value[ACE6_BATT_CHG_EN] != 1 ||
+		    battery.value[ACE6_USB_INPUT_LIMIT] <= 0) return;
+		/* Compare AP requests with AP requests. Property 10 GET is not
+		 * the effective hardware FCC and may differ after every ACK. */
+		if (battery.requested_icl_ua == limits->icl_ua &&
+		    battery.requested_fcc_ua == limits->fcc_ua &&
+		    battery.requested_fv_mv == limits->fv_mv &&
+		    battery.value[ACE6_USB_INPUT_LIMIT] <= (int32_t)limits->icl_ua) return;
+	}
 	if (!ace6_sdp_start_plan(input, battery.set_plan)) return;
 	battery.set_input = *input;
-	if (battery.policy_enabled_once && !battery.policy_stopped &&
-	    battery.value[ACE6_BATT_CHG_EN] == 1 &&
-	    battery.value[ACE6_USB_INPUT_LIMIT] == (int32_t)limits->icl_ua &&
-	    battery.value[ACE6_BATT_FCC] == (int32_t)limits->fcc_ua &&
-	    battery.applied_fv_mv == limits->fv_mv) return;
 	battery.set_count = ACE6_SDP_START_WRITES;
 	battery.set_step = 0;
 	battery.policy_stopped = false;
@@ -327,7 +333,6 @@ battery_abort_sdp_plan(uint64_t now)
 	battery.policy_stopped = true;
 	battery.policy_stop_failed = stopping;
 	battery.set_waiting = false;
-	battery.applied_fv_mv = 0;
 	battery_restart(now + BATT_PERIOD_MS);
 }
 
@@ -358,12 +363,11 @@ battery_poll_sdp_set(uint64_t now)
 		if (battery.set_step == battery.set_count) {
 			battery.setting = false;
 			if (!battery.policy_stopped) {
-				if (!battery.policy_enabled_once || battery.applied_fv_mv != battery.set_plan[ACE6_SDP_FV_STEP].value) {
-					hakios_tl("ace6-battery: SDP resume acknowledged icl=%u fcc_uA=%u fv_mV=%u\n",
-					    battery.set_plan[ACE6_SDP_ICL_STEP].value, battery.set_plan[ACE6_SDP_FCC_STEP].value,
-					    battery.set_plan[ACE6_SDP_FV_STEP].value);
-				}
-				battery.applied_fv_mv = battery.set_plan[ACE6_SDP_FV_STEP].value;
+				battery.requested_icl_ua = battery.set_plan[ACE6_SDP_ICL_STEP].value;
+				battery.requested_fcc_ua = battery.set_plan[ACE6_SDP_FCC_STEP].value;
+				battery.requested_fv_mv = battery.set_plan[ACE6_SDP_FV_STEP].value;
+				hakios_tl("ace6-battery: SDP request acknowledged icl=%u fcc_uA=%u fv_mV=%u\n",
+				    battery.requested_icl_ua, battery.requested_fcc_ua, battery.requested_fv_mv);
 				battery.policy_enabled_once = true;
 			}
 			battery_restart(now);
@@ -398,10 +402,9 @@ battery_poll_sdp_set(uint64_t now)
 				/* Drain any pending reply above before replacing the stale
 				 * start plan. A partial start must not enable the output. */
 				battery.setting = false;
-				battery.applied_fv_mv = 0;
-				if (connected && battery.set_step > ACE6_SDP_RELEASE_STEP) {
-					/* Input release was acknowledged. Restore both stop
-					 * votes if the protected start cannot be completed. */
+				if (connected && battery.set_step > 0) {
+					/* The plan changed the controls. Reconcile both
+					 * stops before treating this as a local suspension. */
 					battery.set_count = ace6_sdp_stop_plan(battery.set_plan);
 					battery.set_step = 0;
 					battery.policy_stopped = true;
@@ -441,10 +444,13 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	if (present != 1 || battery.value[ACE6_USB_TYPE] != ACE6_USB_TYPE_SDP) {
 		battery.sdp_reported = false;
 		battery.sdp_gear.valid = false;
-		battery.policy_stopped = false;
-		battery.policy_stop_failed = false;
-		battery.policy_enabled_once = false;
-		battery.applied_fv_mv = 0;
+		/* A lost or transient USB type report does not end an attachment.
+		 * Forget our previous actuation only on a confirmed removal. */
+		if (present == 0) {
+			battery.policy_stopped = false;
+			battery.policy_stop_failed = false;
+			battery.policy_enabled_once = false;
+		}
 		battery.setting = false;
 		battery.set_waiting = false;
 		ace6_sdp_reset_fv_over(&battery.fv_state);
@@ -477,10 +483,8 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.gauge_fresh = fresh,
 		.sink_confirmed = battery.typec == ACE6_TYPEC_SINK && battery.value[ACE6_USB_CID] == 1,
 		.discharge_safe = battery_discharge_safe(),
-		.user_input_suspend = battery.policy_enabled_once &&
-		    battery.value[ACE6_USB_INPUT_LIMIT] == 0 && !battery.policy_stopped,
-		.user_output_disable = battery.policy_enabled_once &&
-		    battery.value[ACE6_BATT_CHG_EN] == 0 && !battery.policy_stopped,
+		/* Only an independent user request may cast USER_VOTER. The
+		 * PMIC readbacks report actuation and are not request sources. */
 		.high_fcc_gear = high_fcc_gear,
 		/* The PLQ110 virtual gauge selects the SN28 AP authentication.
 		 * ADSP verdicts are evidence only. The AP's FV vote is also separate. */
@@ -552,7 +556,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	    readback.output_enabled != last->output_enabled || readback.fcc_ua != last->fcc_ua ||
 	    readback.fv_raw != last->fv_raw || readback.cid != last->cid || readback.typec != last->typec ||
 	    readback.firmware_auth != last->firmware_auth || readback.firmware_hmac != last->firmware_hmac) {
-		hakios_tl("ace6-battery: SDP readback icl=%d output=%d fcc_uA=%d fv_raw=%d\n",
+		hakios_tl("ace6-battery: SDP readback icl=%d output=%d fcc_property_uA=%d fv_raw=%d\n",
 		    readback.icl_ua, readback.output_enabled, readback.fcc_ua, readback.fv_raw);
 		hakios_tl("ace6-battery: SDP Type-C state=%d cid=%d firmware auth=%d hmac=%d\n",
 		    readback.typec, readback.cid, readback.firmware_auth, readback.firmware_hmac);

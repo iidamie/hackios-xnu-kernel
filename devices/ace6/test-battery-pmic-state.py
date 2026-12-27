@@ -903,9 +903,20 @@ static void test_native_sdp(void)
     assert(battery.last_votes.available == (ACE6_CHARGE_VOTE_SUSPEND | ACE6_CHARGE_VOTE_DISABLE |
         ACE6_CHARGE_VOTE_ICL | ACE6_CHARGE_VOTE_FCC | ACE6_CHARGE_VOTE_FV));
     complete_sdp_sets();
-    assert(battery.applied_fv_mv == 4510);
+    assert(battery.requested_icl_ua == 500000 &&
+        battery.requested_fcc_ua == 600000 && battery.requested_fv_mv == 4510);
     assert((battery.last_votes.available & ACE6_CHARGE_VOTE_FV) != 0);
     assert(ace6_battery_usb_snapshot().status == ACE6_BATT_STATUS_NOT_CHARGING);
+    advance_period();
+    input_round(1);
+    respond(ACE6_USB_PORT_LIMIT, 500000);
+    respond(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE);
+    sdp_pack_telemetry(1, 1);
+    sdp_readbacks(0, 0, 6500000, 4510);
+    reply_typec = ACE6_TYPEC_SINK;
+    policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
+    assert(!battery.last_sdp.blocked && !battery.last_votes.stop && !battery.setting);
+
     advance_period();
     mock_gauge.pack_verified = false;
     input_round(1);
@@ -916,7 +927,7 @@ static void test_native_sdp(void)
     reply_typec = ACE6_TYPEC_SINK;
     policy_end(ACE6_BATT_STATUS_NOT_CHARGING);
     assert(battery.last_sdp.blocked & ACE6_SDP_PACK);
-    assert(battery.last_votes.stop == (ACE6_CHARGE_VOTE_SUSPEND | ACE6_CHARGE_VOTE_DISABLE));
+    assert(battery.last_votes.stop == ACE6_CHARGE_VOTE_DISABLE && battery.setting);
     battery_stop();
     puts("Native SDP providers: boot authentication sequence, CV aging, torn or absent votes and unsafe limits passed");
 }
@@ -938,12 +949,24 @@ static void test_sdp_start_guard(void)
     struct ace6_sdp_limits limits = ace6_sdp_limits(&input);
     assert(!limits.blocked);
     battery.policy_enabled_once = true;
-    battery.applied_fv_mv = limits.fv_mv;
+    battery.requested_icl_ua = limits.icl_ua;
+    battery.requested_fcc_ua = limits.fcc_ua;
+    battery.requested_fv_mv = limits.fv_mv;
     battery.value[ACE6_USB_INPUT_LIMIT] = (int32_t)limits.icl_ua;
-    battery.value[ACE6_BATT_FCC] = (int32_t)limits.fcc_ua;
+    battery.value[ACE6_BATT_FCC] = 6500000;
     battery.value[ACE6_BATT_CHG_EN] = 1;
     battery_schedule_sdp_plan(&input, &limits);
     assert(!battery.setting);
+    assert(battery.requested_fcc_ua == limits.fcc_ua);
+
+    battery.value[ACE6_USB_TYPE] = -1;
+    battery_qualify_sdp(now, 1);
+    assert(battery.policy_enabled_once);
+
+    battery.value[ACE6_BATT_CHG_EN] = -1;
+    battery_schedule_sdp_plan(&input, &limits);
+    assert(!battery.setting);
+    battery.value[ACE6_BATT_CHG_EN] = 1;
 
     input.fv_over_decrease_mv = 10;
     limits = ace6_sdp_limits(&input);
@@ -954,14 +977,16 @@ static void test_sdp_start_guard(void)
     notice = true;
     reply_error = 0;
     poll();
-    assert(!set_pending && !battery.setting && battery.usb_dirty);
+    assert(!set_pending && battery.setting && battery.policy_stopped && battery.usb_dirty);
+    complete_sdp_sets();
 
     battery.usb_dirty = false;
     battery_schedule_sdp_plan(&input, &limits);
     battery.set_step = ACE6_SDP_RELEASE_STEP;
     connector = (struct ace6_usbtemp_status){ .fresh = false };
     poll();
-    assert(!set_pending && !battery.setting && battery.applied_fv_mv == 0);
+    assert(!set_pending && battery.setting && battery.policy_stopped);
+    complete_sdp_sets();
 
     /* A protection failure after input release must reassert both stops. */
     battery_schedule_sdp_plan(&input, &limits);
@@ -976,7 +1001,7 @@ static void test_sdp_start_guard(void)
     mock_gauge.pack_verified = true;
     connector = (struct ace6_usbtemp_status){ .fresh = true, .trip = ACE6_USBTEMP_ABSOLUTE };
     poll();
-    assert(!set_pending && battery.setting && battery.policy_stopped && battery.applied_fv_mv == 0);
+    assert(!set_pending && battery.setting && battery.policy_stopped);
     complete_sdp_sets();
     battery_schedule_sdp_plan(&input, &limits);
     battery.set_step = ACE6_SDP_ENABLE_STEP + 1;
@@ -984,7 +1009,9 @@ static void test_sdp_start_guard(void)
     assert(!set_pending && battery.setting && battery.policy_stopped);
     complete_sdp_sets();
     battery_stop();
-    puts("SDP start guard: unchanged limits, FV-only update, edge drain and final thermal guard passed");
+    battery_qualify_sdp(now, 0);
+    assert(!battery.policy_enabled_once && !battery.policy_stopped);
+    puts("SDP start guard: mismatched FCC GET, unknown readbacks, FV update, edge drain and final thermal guard passed");
 }
 
 static void test_sdp_set_failure(void)
@@ -1021,11 +1048,19 @@ static void test_sdp_set_failure(void)
             else reply_error = EPROTO;
             poll();
             assert(!set_pending && battery.setting && battery.policy_stopped);
-            assert(battery.set_step == 0 && battery.applied_fv_mv == 0);
+            assert(battery.set_step == 0 && battery.requested_fv_mv == 0);
             assert(battery.set_plan[0].control == ACE6_PMIC_SET_CHARGE_ENABLED &&
                 battery.set_plan[0].value == 0);
             assert(battery.set_plan[1].control == ACE6_PMIC_SET_ICL_UA &&
                 battery.set_plan[1].value == 0);
+            poll();
+            assert(set_pending && set_value == 0);
+            reply_error = EPROTO;
+            poll();
+            assert(!battery.setting && battery.policy_stop_failed);
+            battery_schedule_sdp_plan(&input, &limits);
+            assert(battery.setting && battery.policy_stopped &&
+                battery.set_count == ACE6_SDP_STOP_WRITES);
             complete_sdp_sets();
             battery_stop();
         }
