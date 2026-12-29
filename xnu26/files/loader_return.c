@@ -29,6 +29,8 @@ extern bool ace6_psci_idle_finish(void);
 #include <arm64/proc_reg.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/board_config.h>
+#include <sys/ace6_log.h>
+#include <sys/errno.h>
 #include <vm/vm_page.h>
 #include <vm/vm_compressor_xnu.h>  /* xnu-12377 split */
 extern bool ace6_iris_return_quiesce(void);
@@ -122,6 +124,7 @@ static uint64_t loader_l2[512] __attribute__((aligned(4096)));
 static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
 static bool     loader_log_wrapped;
 static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
+static uint64_t loader_log_total;        /* byte cursor for live read-only consumers */
 static char     loader_log_scratch[LOADER_LOG_RING];
 
 /*
@@ -358,6 +361,7 @@ loader_log_line(const char *line)
 static void
 loader_log_put_locked(char c)
 {
+	if (!loader_log_linear) loader_log_total++;
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
 	}
@@ -1411,4 +1415,31 @@ loader_log_snapshot(void *dest, size_t capacity, bool head)
 	os_atomic_store(&loader_log_lock, 0, release);
 	__builtin_arm_wsr64("DAIF", daif);
 	return count;
+}
+
+/* Copy at most 960 bytes under the existing lock. The BSD caller checks access
+ * and performs user copyout after this function restores interrupts. */
+int loader_log_read(struct ace6_log_chunk *chunk, uint64_t cursor);
+int
+loader_log_read(struct ace6_log_chunk *chunk, uint64_t cursor)
+{
+	uint64_t daif = __builtin_arm_rsr64("DAIF");
+	uint32_t cpu = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) + 1;
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	if (!os_atomic_cmpxchg(&loader_log_lock, 0, cpu, acquire)) {
+		__builtin_arm_wsr64("DAIF", daif);
+		return EAGAIN;
+	}
+	int error = 0;
+	if (loader_log_lock_broken || loader_log_linear) error = EBUSY;
+	else if (cursor > loader_log_total) error = EINVAL;
+	else {
+		ace6_log_copy(chunk, loader_log, loader_log_total, cursor, LOADER_LOG_HEAD, LOADER_LOG_RING);
+		chunk->monotonic_ns = mach_absolute_time();
+	}
+	os_atomic_store(&loader_log_lock, 0, release);
+	__builtin_arm_wsr64("DAIF", daif);
+	if (error != 0) return error;
+	absolutetime_to_nanoseconds(chunk->monotonic_ns, &chunk->monotonic_ns);
+	return 0;
 }
