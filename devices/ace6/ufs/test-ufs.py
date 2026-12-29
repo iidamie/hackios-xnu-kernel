@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the actual PLQ110 command, GPT and BSD paths against a fake UFSHCI."""
 from itertools import product
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -131,7 +132,8 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         binary = work/'test'
-        subprocess.run(['cc', '-O1', '-std=gnu11', '-Wall', '-Werror', '-fsanitize=undefined',
+        subprocess.run([os.environ.get('CC', 'cc'), '-O1', '-std=gnu11', '-Wall', '-Werror',
+                        '-fsanitize=address,undefined', '-fno-pie', '-no-pie',
                         '-fno-sanitize-recover=all', '-I', SOURCE, HERE/'mock-ufs.c', '-o', binary], check=True)
         n = 0
         layouts = ([], ['contiguous'], ['scatter'], ['wide'], ['wide-scatter'])
@@ -152,9 +154,10 @@ if __name__ == '__main__':
                                           ('data_async', 'data_async_fence', 'data_async_timeout', 'data_async_upl')):
             subprocess.run([binary, case, 'mutex', *layout], input=fixture(count, case), cwd=tmp, timeout=5, check=True)
             n += 1
-        for case in ('charge_ok', 'charge_badcap', 'charge_wrong_lun', 'charge_bad_backup',
-                     'charge_wrong_type', 'charge_missing', 'charge_short'):
-            subprocess.run([binary, case, 'mutex', 'wide'], input=charge_fixture(case),
+        for mode, case in product(range(9), ('charge_ok', 'charge_badcap', 'charge_wrong_lun',
+                                            'charge_bad_backup', 'charge_wrong_type',
+                                            'charge_missing', 'charge_short')):
+            subprocess.run([binary, case, 'mutex', 'wide', f'battery={mode}'], input=charge_fixture(case),
                            cwd=tmp, timeout=5, check=True)
             n += 1
         print(f'{n} simulated PLQ110 UFS tests passed')

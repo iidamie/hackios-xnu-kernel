@@ -16,6 +16,7 @@ bool ace6_usbtemp_start(void);
 void ace6_usbtemp_stop(void);
 void ace6_usbtemp_monitor(bool battery_present);
 void ace6_usbtemp_invalidate(void);
+bool ace6_usbtemp_finish_recovery(void);
 struct ace6_usbtemp_status ace6_usbtemp_snapshot(void);
 
 #endif

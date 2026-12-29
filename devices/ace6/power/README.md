@@ -232,3 +232,33 @@ gesture/flush lines were outside that run's retained USB windows.
 
 Battery health details, full-charge and user-pause UI acceptance, extreme
 thermal scenarios and additional charging protocols remain pending.
+
+### DCP development profile
+
+`--battery-dcp-policy` selects opt-in mode 8. It adds ordinary 5 V DCP to the
+SDP policy using the installed PLQ110 charging module and live device tree.
+Raw adapter types 2 and 9 qualify only after the subtype check. VOOC, SVOOC
+and QC subtype overrides require their own protocol implementation.
+
+The DCP budget is 10 W at 5 V. The driver applies the stock temperature and
+voltage FCC table, display-on vote, authentication and CV/FV reductions.
+After starting at 500 mA and confirming output enable, the asynchronous AICL
+worker probes through 900, 1200, 1350, 1500, 1750 and 2000 mA. Each step waits
+at least 50 ms, checks collapse and then VBUS, and uses the stock fallback
+table. First-step collapse permits three delayed retries. A separate final
+ICL GET records the effective firmware limit before retaining the result.
+
+Mode 8 executes the normal-protocol thermal shutdown and recovery sequence.
+The installed module sends Type-C configuration 3 for shutdown and 4 for
+recovery. Type-C GET reports the current role, so the executor uses the stock
+SET acknowledgment contract and separate input-suspend and GPIO readbacks.
+A trip stays latched across failed actions, unplug and reheat. Successful
+recovery requires fresh cool readings, GPIO-low verification, the Type-C SET
+ACK and a new attachment qualification before charging resumes.
+
+Clang/GCC ASan/UBSan cover the production worker, AICL, cancellation and thermal
+action failure paths, including the production SET/GET result contract. The full
+104-unit kernel links. PLQ110 tests confirmed DCP current-limit readback at 2000 mA,
+constant-current charging and positive pack current. Host USB re-enumeration
+after charger use, independent hardware FCC readback, physical overheat recovery
+and the stock cooldown-level mapping remain pending.

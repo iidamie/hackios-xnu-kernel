@@ -17,7 +17,8 @@ enum ace6_battery_query {
 	ACE6_USB_CURRENT, ACE6_USB_TYPE, ACE6_USB_IN_STATUS, ACE6_BATT_CHG_EN,
 	ACE6_BATT_CHARGER_STATE, ACE6_USB_PORT_LIMIT, ACE6_USB_POWER_ROLE,
 	ACE6_USB_INPUT_LIMIT, ACE6_BATT_FCC, ACE6_BATT_FV_RAW, ACE6_USB_CID,
-	ACE6_BATT_FW_AUTH, ACE6_BATT_FW_HMAC, ACE6_USB_MOISTURE, ACE6_BATT_QUERY_COUNT,
+	ACE6_BATT_FW_AUTH, ACE6_BATT_FW_HMAC, ACE6_USB_MOISTURE,
+	ACE6_USB_SUBTYPE, ACE6_USB_COLLAPSE, ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
@@ -92,6 +93,8 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_BATT_FW_HMAC] = { 0x30, 0x28 },
 	/* Stock USB_MOISTURE_DET_STS is the firmware's evaluated LPD verdict. */
 	[ACE6_USB_MOISTURE] = { 0x32, 9 },
+	[ACE6_USB_SUBTYPE] = { 0x32, 13 },
+	[ACE6_USB_COLLAPSE] = { 0x32, 14 },
 };
 
 static inline uint32_t
@@ -270,6 +273,10 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace
 	case ACE6_USB_MOISTURE:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
 		break;
+	case ACE6_USB_COLLAPSE:
+		if (raw < 0) return ACE6_BATT_REJECTED;
+		raw = raw != 0;
+		break;
 	case ACE6_USB_POWER_ROLE:
 		if (raw != ACE6_USB_NOT_REVERSE && raw != ACE6_USB_REVERSE) return ACE6_BATT_REJECTED;
 		break;
@@ -304,6 +311,7 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace
 		else if (raw < 0 || raw > 20000000) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_TYPE:
+	case ACE6_USB_SUBTYPE:
 		/* Preserve known USB classes. Darwin treats other positive values as USB unknown. */
 		if (raw < 0 || raw > 255) return ACE6_BATT_REJECTED;
 		break;

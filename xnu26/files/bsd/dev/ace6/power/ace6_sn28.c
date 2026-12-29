@@ -216,7 +216,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 {
 	unsigned mode = ace6_battery_mode();
 	bool hardware = mode != ACE6_BATTERY_SN28_GPIO;
-	bool native_policy = mode == ACE6_BATTERY_SN28_SDP_POLICY;
+	bool native_policy = ace6_battery_has_wired_policy(mode);
 	bool qualify = native_policy || mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
 	struct xg_eco_details details = { .ui_soh_percent = -1 };
 	struct xg_pack last_sample;

@@ -34,6 +34,7 @@ extern bool direct_cpu_quiet(void);
 extern void direct_ramlog_init(void);
 extern void ace6_ufs_sample(void);
 #ifdef ACE6_FULL_PERFORMANCE
+extern void ace6_battery_display_power(bool on);
 extern void ace6_psci_idle_sample(void);
 extern void ace6_s3910_display_power(bool on);
 #endif
@@ -96,6 +97,7 @@ void ace6_touch_display_power(bool on)
     os_atomic_store(&display_on_since, on ? mach_absolute_time() : UINT64_MAX, release);
 #ifdef ACE6_FULL_PERFORMANCE
     ace6_s3910_display_power(on);
+    ace6_battery_display_power(on);
 #endif
 }
 uint64_t ace6_touch_last(void)

@@ -468,8 +468,15 @@ test_trip(void)
 	assert(observe(&run, 55, 54, 5000, true, true) == 2000);
 	ace6_usbtemp_clear_history(&run.policy);
 	assert(run.policy.trip == ACE6_USBTEMP_ABSOLUTE);
-	assert(observe(&run, 54, 54, 5000, true, true) == 0);
+	assert(observe(&run, 54, 54, 5000, true, true) == 2000);
 	assert(run.policy.recovery == ACE6_USBTEMP_RECOVERY_COOL && run.policy.trip == ACE6_USBTEMP_ABSOLUTE);
+	assert(observe(&run, 54, 54, 5000, true, true) == 2000);
+	assert(observe(&run, 55, 54, 5000, true, true) == 2000);
+	assert(run.policy.recovery == ACE6_USBTEMP_RECOVERY_CHECKING && run.policy.trip);
+	assert(observe(&run, 54, 54, 5000, false, true) == 2000);
+	assert(run.policy.recovery == ACE6_USBTEMP_RECOVERY_CHECKING);
+	assert(observe(&run, 54, 54, 5000, true, true) == 2000);
+	assert(run.policy.recovery == ACE6_USBTEMP_RECOVERY_COOL && run.policy.trip);
 
 	run = (struct thermal_run){ 0 };
 	assert(observe(&run, 57, 57, 5100, true, true) == 50);
