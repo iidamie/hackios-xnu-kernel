@@ -3,9 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <stdbool.h>
 #include <string.h>
 #include "input/TouchDiagnostics.h"
 #include "usb/UefiShim.h"
+#include "uefi/files/ace6UsbPkg/Include/UsbWrapper.h"
 #include "usb/UsbDmaPool.h"
 #include "uefi/files/ace6UsbPkg/Include/UsbCoreReset.h"
 #include "usb/GeneratedDwc3.inc"
@@ -44,22 +46,58 @@ static EFI_STATUS EFIAPI host_transfer(EFI_USBFN_IO_PROTOCOL *u,UINT8 ep,EFI_USB
 static void host_command(const char *s){TxPending=RxPending=FALSE;CopyMem(Rx,s,AsciiStrLen(s));CommandPacket(AsciiStrLen(s));}
 static int host_prefix(const char *s){UINTN n=AsciiStrLen(s);return host_reply_bytes>=n&&AsciiStrnCmp((const char *)host_reply,s,n)==0;}
 static UINT32 model[0x100000/4];static UINTN writes;
+static bool strict_halt, active_bulk, bulk_end_seen, event_ack_seen;
+static void model_halt(void)
+{
+    if (!(model[DWC3_DCTL / 4] & DWC3_DCTL_RUN_STOP) &&
+        (!strict_halt || (!active_bulk && !model[DWC3_GEVNTCOUNT(0) / 4]))) {
+        model[DWC3_DSTS / 4] |= DWC3_DSTS_DEVCTRLHLT;
+    } else {
+        model[DWC3_DSTS / 4] &= ~DWC3_DSTS_DEVCTRLHLT;
+    }
+}
 static void xu_assert_fail(const char *m){fprintf(stderr,"DWC3 assertion: %s\n",m);abort();}
 static void xu_fence(void){__sync_synchronize();}
 static UINT32 xu_mmio_read(UINTN a){assert(a>=ACE6_USB_CORE&&a<ACE6_USB_CORE+0x100000&&!(a&3));return model[(a-ACE6_USB_CORE)/4];}
 static void xu_mmio_write(UINTN a,UINT32 v){
  assert(a>=ACE6_USB_CORE&&a<ACE6_USB_CORE+0x100000&&!(a&3));writes++;unsigned o=(unsigned)(a-ACE6_USB_CORE);
- if(o==DWC3_DCTL){v&=~DWC3_DCTL_CSFTRST;if(v&DWC3_DCTL_RUN_STOP)model[DWC3_DSTS/4]&=~DWC3_DSTS_DEVCTRLHLT;else model[DWC3_DSTS/4]|=DWC3_DSTS_DEVCTRLHLT;}
- if(o>=0xc80c&&o<0xc900&&(o&15)==12)v=(v&~DWC3_DEPCMD_CMDACT)|(1U<<16);
- if(o==DWC3_GEVNTCOUNT(0))model[o/4]-=v;else model[o/4]=v;
+ if (o == DWC3_DCTL) v &= ~DWC3_DCTL_CSFTRST;
+ if (o >= 0xc80c && o < 0xc900 && (o & 15) == 12) {
+    if (strict_halt && o == DWC3_DEP_BASE(2) + DWC3_DEPCMD &&
+        DWC3_DEPCMD_CMD(v) == DWC3_DEPCMD_ENDTRANSFER) {
+        assert(model[DWC3_DCTL / 4] & DWC3_DCTL_RUN_STOP);
+        active_bulk = false;
+        bulk_end_seen = true;
+        model[DWC3_GEVNTCOUNT(0) / 4] += 4;
+    }
+    v = (v & ~DWC3_DEPCMD_CMDACT) | (1U << 16);
+ }
+ if (o == DWC3_GEVNTCOUNT(0)) {
+    assert(v <= model[o / 4]);
+    if (strict_halt && v != 0) event_ack_seen = true;
+    model[o / 4] -= v;
+ } else {
+    model[o / 4] = v;
+ }
+ if (o == DWC3_DCTL || o == DWC3_GEVNTCOUNT(0)) model_halt();
 }
 static EFI_STATUS xu_stall(UINTN us){(void)us;return EFI_SUCCESS;}
 EFI_STATUS UsbfnPlatformGetData(USBFN_PLATFORM_DATA *p){ZeroMem(p,sizeof(*p));p->ControllerBase=ACE6_USB_CORE;p->MaximumSpeed=UsbBusSpeedHigh;p->SuperSpeedPhyDisabled=TRUE;p->NumEndpoints=4;return EFI_SUCCESS;}
-EFI_STATUS UsbfnPlatformPhyInit(void){return EFI_SUCCESS;}
-EFI_STATUS UsbfnPlatformPhyExit(void){return EFI_SUCCESS;}
-BOOLEAN UsbfnPlatformIsVbusPresent(void){return TRUE;}
+static UINT32 xu_platform_read(UINT64 a){return xu_mmio_read(a);}
+static void xu_platform_write(UINT64 a,UINT32 v){xu_mmio_write(a,v);}
+EFI_STATUS UsbfnPlatformPhyInit(void){return ace6_usb_wrapper_session(xu_platform_read,xu_platform_write,TRUE)?EFI_SUCCESS:EFI_DEVICE_ERROR;}
+EFI_STATUS UsbfnPlatformPhyExit(void){return ace6_usb_wrapper_session(xu_platform_read,xu_platform_write,FALSE)?EFI_SUCCESS:EFI_DEVICE_ERROR;}
+BOOLEAN UsbfnPlatformIsVbusPresent(void){return (xu_platform_read(ACE6_USB_QSCRATCH+0x10)&ACE6_USB_QSCRATCH_VBUS_VALID)!=0;}
 VOID UsbfnPlatformDriverStatus(EFI_STATUS s){xu_driver_status=s;}
 VOID UsbfnPlatformEvent(UINT32 event){(void)event;}
+static BOOLEAN RuntimeStopReplyPending;
+static unsigned aborted;
+static void ace6_ipa_receive_aborted(void){aborted++;}
+#define hakios_say(...) ((void)0)
+static uint32_t xu_core_read(uint32_t reg){return xu_mmio_read(ACE6_USB_CORE + reg);}
+static void xu_core_write(uint32_t reg, uint32_t v){xu_mmio_write(ACE6_USB_CORE + reg, v);}
+static bool xu_controller_quiet(void){return (model[DWC3_DSTS/4]&DWC3_DSTS_DEVCTRLHLT)&&!(model[DWC3_DCTL/4]&DWC3_DCTL_RUN_STOP)&&!model[DWC3_DALEPENA/4]&&!model[DWC3_GEVNTADRLO(0)/4];}
+#include "../../xnu26/files/Ace6UsbSession.inc"
 int main(void){unsigned cases=0;VOID *buffer=NULL;UINTN n;EFI_STATUS s;
 #define CHECK(c) do{assert(c);cases++;}while(0)
  xu_dma_pool.virtual_base=aligned_alloc(4096,(size_t)ACE6_XUSB_DMA_BYTES);CHECK(xu_dma_pool.virtual_base!=NULL);
@@ -89,6 +127,32 @@ int main(void){unsigned cases=0;VOID *buffer=NULL;UINTN n;EFI_STATUS s;
  CHECK(Usb->AllocateTransferBuffer(Usb,CHUNK,(VOID **)&Tx)==EFI_SUCCESS);
  CHECK(Usb->AllocateTransferBuffer(Usb,512,(VOID **)&Ctrl)==EFI_SUCCESS);
  CHECK(Usb->AllocateTransferBuffer(Usb,CHUNK,(VOID **)&Blob)==EFI_SUCCESS);
+ /* Reproduce a missed detach event with an addressed, configured device.
+  * Exercise the production worker's session transition with real DWC3 code. */
+ CHECK(xu_session_sync(1));
+ CHECK(UsbfnPlatformIsVbusPresent()&&d->Started&&d->Endpoints[0].TransferStarted);
+ Configured=RxPending=TxPending=BlobValid=RuntimeStopReplyPending=TRUE;
+ Phase=Download;Total=1024;Received=512;BlobBytes=512;
+ model[DWC3_DCFG/4]|=DWC3_DCFG_DEVADDR(12);
+ size_t live_before=xu_dma_pool.live;
+ unsigned abort_before=aborted;
+ UINTN writes_before=writes;
+ CHECK(xu_session_sync(-1)&&Configured&&writes==writes_before);
+ n = 64;
+ CHECK(Usb->Transfer(Usb, 1, EfiUsbEndpointDirectionDeviceRx, &n, Rx) == EFI_SUCCESS);
+ strict_halt = active_bulk = true;
+ CHECK(xu_session_sync(0)&&!d->Started&&!UsbfnPlatformIsVbusPresent());
+ CHECK(!Configured&&!RxPending&&!TxPending&&!BlobValid&&!RuntimeStopReplyPending);
+ CHECK(Phase==Command&&!Received&&!Total&&!BlobBytes&&aborted==abort_before+1);
+ CHECK(xu_controller_quiet()&&xu_dma_pool.live==live_before);
+ CHECK(bulk_end_seen&&event_ack_seen&&!model[DWC3_GEVNTCOUNT(0)/4]);
+ strict_halt = false;
+ writes_before=writes;
+ CHECK(xu_session_sync(0)&&xu_session_sync(-1)&&writes==writes_before);
+ CHECK(xu_session_sync(1)&&d->Started&&UsbfnPlatformIsVbusPresent());
+ CHECK(!(model[DWC3_DCFG/4]&DWC3_DCFG_DEVADDR_MASK)&&d->Endpoints[0].TransferStarted);
+ CHECK(xu_dma_pool.live==live_before&&!Configured);
+ CHECK(xu_session_stop());
  Usb->Transfer=host_transfer;Configured=TRUE;ace6_usb_crc_table(CrcTable);
  host_command("getvar:product");CHECK(host_prefix("OKAYace6-xnu-usb"));
  host_command("getvar:kernel-state");CHECK(host_prefix("OKAYrunning"));

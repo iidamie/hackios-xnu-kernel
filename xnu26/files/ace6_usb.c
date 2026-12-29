@@ -9,6 +9,7 @@
 #include <kern/thread.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
+#include <sys/ace6_battery.h>
 
 #include "ace6/probe_mmio.h"
 #include "ace6/GpuStage26.h"
@@ -213,8 +214,16 @@ UsbfnPlatformPhyInit(void)
 	       ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 
-EFI_STATUS UsbfnPlatformPhyExit(void) { return EFI_SUCCESS; }
-BOOLEAN UsbfnPlatformIsVbusPresent(void) { return TRUE; }
+EFI_STATUS UsbfnPlatformPhyExit(void)
+{
+	return ace6_usb_wrapper_session(xu_platform_read, xu_platform_write, false) ?
+	    EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+BOOLEAN UsbfnPlatformIsVbusPresent(void)
+{
+	uint32_t hs = xu_platform_read(ACE6_USB_QSCRATCH + 0x10);
+	return hs != UINT32_MAX && (hs & ACE6_USB_QSCRATCH_VBUS_VALID) != 0;
+}
 VOID UsbfnPlatformDriverStatus(EFI_STATUS status) { xu_driver_status = status; }
 VOID UsbfnPlatformEvent(UINT32 event) { (void)event; }
 
@@ -252,14 +261,17 @@ xu_force_halt(void)
 	return false;
 }
 
+#include "Ace6UsbSession.inc"
+
 static void
 xu_cleanup(void)
 {
 	if (xu_cleaned) {
 		return;
 	}
-	if (Usb && xu_static_device.Started) {
-		(void)Usb->StopController(Usb);
+	if (Usb && xu_static_device.Started && !xu_session_stop()) {
+		xu_errors++;
+		return;
 	}
 	if (!xu_force_halt()) {
 		xu_errors++;
@@ -355,16 +367,7 @@ xu_setup(void)
 		return false;
 	}
 	ace6_usb_crc_table(CrcTable);
-	status = Usb->StartController(Usb);
-	hakios_say("ace6-usb: StartController=%llx\n", (unsigned long long)status);
-	if (EFI_ERROR(status)) {
-		return false;
-	}
-	status = Usb->ConfigureEnableEndpoints(Usb, &Device);
-	hakios_say("ace6-usb: ConfigureEndpoints=%llx\n", (unsigned long long)status);
-	if (EFI_ERROR(status)) {
-		return false;
-	}
+	if (!xu_session_start()) return false;
 	xu_started = true;
 	hakios_say("ACE6 XNU USB SERVICE READY; serial=ACE6XNU01 dma=c2000000 bytes=400000 max=10000\n");
 	return true;
@@ -390,12 +393,7 @@ xu_poll(void)
 		} else if (message == EfiUsbMsgBusEventSpeed) {
 			Speed = payload.ubs;
 		} else if (message == EfiUsbMsgBusEventReset || message == EfiUsbMsgBusEventDetach) {
-			ace6_ipa_receive_aborted();
-		Configured = FALSE;
-			RuntimeStopReplyPending = FALSE;
-			RxPending = TxPending = BlobValid = FALSE;
-			Phase = Command;
-			Received = BlobBytes = 0;
+			xu_reset_session();
 		} else if (message == EfiUsbMsgEndpointStatusChangedRx && payload.utr.EndpointIndex == 1) {
 			RxPending = FALSE;
 			if (Configured && payload.utr.TransferStatus == UsbTransferStatusComplete) {
@@ -442,8 +440,19 @@ xu_thread(__unused void *parameter, __unused wait_result_t result)
 		xu_errors++;
 		xu_stop_requested = true;
 	}
+	uint64_t next_supply_check = 0;
 	while (!xu_stop_requested) {
-		if (!xu_poll()) {
+		uint64_t now = xu_uptime_ms();
+		if (now >= next_supply_check) {
+			next_supply_check = now + 25;
+			if (!xu_session_sync(ace6_battery_usb_snapshot().online)) {
+				hakios_say("ace6-usb: device session transition failed\n");
+				xu_errors++;
+				xu_stop_requested = true;
+				break;
+			}
+		}
+		if (xu_static_device.Started && !xu_poll()) {
 			xu_errors++;
 			xu_stop_requested = true;
 			break;
