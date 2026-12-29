@@ -282,3 +282,13 @@ The OnePlus ADSP buck HAL uses the same fixed-voltage requests for these
 adapters. Mode 10 retains the 500 mA transition check, measured VBUS,
 protection votes, AICL and verified 5 V rollback. Continuous voltage
 control requires a confirmed PLQ110 firmware interface.
+
+### UFCS capability probe
+
+`--battery-ufcs-probe` selects mode 11. On a qualified 5 V DCP attachment,
+the PMIC worker uses the stock ADSP to identify the adapter, reads device
+info, PDOs and measured adapter output, and checks that the session has
+ended before starting normal DCP AICL. The existing connector protections
+and initial ICL remain active.
+Adapter authentication, cable capability, SC8517 operation, and UFCS power
+requests require further integration and device acceptance.

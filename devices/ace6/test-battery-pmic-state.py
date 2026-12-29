@@ -38,7 +38,8 @@ struct hakios_battery_state {
     int32_t present, external, status, usb_type, usb_voltage_uv, usb_current_ua;
 };
 static uint64_t now = 100;
-static unsigned wakeups, sent, query, probes;
+static unsigned wakeups, sent, query, probes, ufcs_notices;
+static struct ace6_ufcs_pdo mock_pdo;
 static unsigned usbtemp_requests, usbtemp_invalidations;
 static unsigned mode = ACE6_BATTERY_SN28_GENI;
 static int last_probe[4];
@@ -143,6 +144,12 @@ bool ace6_adsp_pmic_take_usb_notice(bool *connected)
     if (connected) *connected = !disconnected && !peer_closed;
     return result;
 }
+unsigned ace6_adsp_pmic_take_ufcs_notices(void)
+{
+    unsigned result = ufcs_notices;
+    ufcs_notices = 0;
+    return result;
+}
 int ace6_adsp_pmic_send(unsigned requested) { if (disconnected) return ENXIO; assert(!pending); query = requested; sent++; pending = true; return 0; }
 int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 {
@@ -160,8 +167,10 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
     if ((!sample) != set_pending) return EINVAL;
     if (reply_error == EAGAIN) return EAGAIN;
     int current_error = reply_error;
-    if (!current_error && pending)
+    if (!current_error && pending) {
         *sample = (struct ace6_pmic_sample){ .value = reply_value, .typec = reply_typec, .port = reply_port };
+        if (query == ACE6_UFCS_PDOS) sample->pdo[0] = mock_pdo;
+    }
     reply_typec = ACE6_TYPEC_UNKNOWN;
     reply_port = (struct ace6_pmic_typec){ 0 };
     if (notice_on_reply) { notice = true; notice_on_reply = false; }
@@ -176,7 +185,8 @@ test = Path(__file__).with_name('test-battery-pmic-cases.inc').read_text()
 
 def run_cases(cases):
     body = driver.read_text()
-    for include in ('ace6_dcp_aicl.inc', 'ace6_qc2.inc', 'ace6_wired_protection.inc', 'ace6_qc2_exit.inc'):
+    for include in ('ace6_dcp_aicl.inc', 'ace6_qc2.inc', 'ace6_wired_protection.inc', 'ace6_qc2_exit.inc',
+                    'ace6_ufcs.inc'):
         body = body.replace(f'#include "{include}"', driver.with_name(include).read_text())
     body = "\n".join(line for line in body.splitlines() if not line.startswith("#include"))
     with tempfile.TemporaryDirectory(prefix="ace6-battery-pmic-state-") as workspace:

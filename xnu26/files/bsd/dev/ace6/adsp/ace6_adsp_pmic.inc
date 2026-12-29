@@ -18,7 +18,7 @@ static struct {
 	struct glink_intent_pool intents;
 	struct pmic_fragment fragment[PMIC_MAX_INTENTS];
 	uint64_t intent_retry_at, set_deadline;
-	unsigned advertised, pending_id;
+	unsigned advertised, pending_id, ufcs_notices;
 	uint16_t remote;
 	bool wanted, open_sent, opened, closing, close_sent, close_ack, pending;
 	bool subscribe_usb, subscribed, usb_notice;
@@ -96,11 +96,14 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 	if (!left) {
 		/* On retry the same bytes are written again at the uncommitted offset. */
 		if (!glink_send_cmd2(GLINK_DONE_REUSE, PMIC_CID, id)) return false;
+		if (pmic.subscribe_usb && !pmic.closing) pmic.ufcs_notices |= ace6_ufcs_notice(frame->data, total);
 		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
 			if (!pmic.set_deadline) {
-				pmic.reply = ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.sample);
+				pmic.reply = pmic.pending_id == ACE6_UFCS_PDOS ?
+				    ace6_ufcs_decode_pdo(frame->data, total, &pmic.sample) :
+				    ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.sample);
 			} else if (now_us() < pmic.set_deadline) {
 				pmic.reply = ace6_pmic_decode_control(pmic.pending_id, frame->data, total);
 			}
@@ -169,6 +172,16 @@ pmic_send_payload(const uint8_t *data, unsigned bytes)
 	return false;
 }
 
+unsigned
+ace6_adsp_pmic_take_ufcs_notices(void)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	unsigned notices = pmic.ufcs_notices;
+	pmic.ufcs_notices = 0;
+	lck_mtx_unlock(&glink_rx_lock);
+	return notices;
+}
+
 static int
 pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 {
@@ -209,6 +222,10 @@ int
 ace6_adsp_pmic_send(unsigned query)
 {
 	uint8_t data[ACE6_BATT_BYTES];
+	if (query == ACE6_UFCS_PDOS) {
+		ace6_ufcs_encode_pdo(data);
+		return pmic_send_request(query, data, ACE6_UFCS_PDO_REQ_BYTES, false);
+	}
 	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
 	return pmic_send_request(query, data, ace6_battery_request_bytes(query), false);
 }

@@ -3,6 +3,7 @@
 #define ACE6_ADSP_PMIC_H
 
 #include "Ace6PmicControl.h"
+#include "Ace6UfcsWire.h"
 
 bool ace6_adsp_pmic_start(bool subscribe_usb);
 void ace6_adsp_pmic_stop(void);
@@ -13,6 +14,7 @@ int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value);
 /* Pass a result pointer for GET or NULL for a SET acknowledgement. */
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample);
 bool ace6_adsp_pmic_take_usb_notice(bool *connected);
+unsigned ace6_adsp_pmic_take_ufcs_notices(void);
 void ace6_adsp_pmic_reconnect(void);
 
 #endif

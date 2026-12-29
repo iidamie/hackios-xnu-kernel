@@ -85,6 +85,21 @@ struct battery_sdp_readback {
 	struct ace6_pmic_chgr chgr;
 };
 
+enum battery_ufcs_phase {
+	BATT_UFCS_IDLE, BATT_UFCS_CHECK_IDLE, BATT_UFCS_DPDM, BATT_UFCS_START,
+	BATT_UFCS_WAIT_HANDSHAKE, BATT_UFCS_DEVICE_LOW, BATT_UFCS_DEVICE_HIGH,
+	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_SOURCE_LOW, BATT_UFCS_SOURCE_HIGH,
+	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_RELEASE_DPDM,
+};
+
+struct battery_ufcs {
+	enum battery_ufcs_phase phase;
+	unsigned notices, exit_polls;
+	uint32_t info_low;
+	uint64_t due_ms, deadline_ms;
+	bool attempted, waiting, owns_session, exit_sent, foreign_session;
+};
+
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
 static struct {
 	int32_t value[ACE6_BATT_QUERY_COUNT];
@@ -119,6 +134,8 @@ static struct {
 	int32_t active_type;
 	bool qc2_policy;
 	bool qc3_compat;
+	bool ufcs_probe;
+	struct battery_ufcs ufcs;
 	struct {
 		enum battery_qc2_phase phase;
 		struct ace6_wired_input input;
@@ -181,7 +198,10 @@ battery_start(void)
 	battery.qc3_compat = mode == ACE6_BATTERY_SN28_QC3_COMPAT_POLICY;
 	if (battery.qc3_compat) hakios_tl("ace6-battery: QC3 fixed-voltage qualification\n");
 	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY || battery.qc3_compat;
-	battery.dcp_policy = mode == ACE6_BATTERY_SN28_DCP_POLICY || battery.qc2_policy;
+	battery.ufcs_probe = mode == ACE6_BATTERY_SN28_UFCS_PROBE;
+	if (battery.ufcs_probe) hakios_tl("ace6-battery: UFCS capability qualification\n");
+	battery.ufcs = (struct battery_ufcs){ 0 };
+	battery.dcp_policy = mode == ACE6_BATTERY_SN28_DCP_POLICY || battery.qc2_policy || battery.ufcs_probe;
 	memset(&battery.qc2, 0, sizeof(battery.qc2));
 	memset(&battery.qc2_exit, 0, sizeof(battery.qc2_exit));
 	battery.native_policy = ace6_battery_has_wired_policy(mode);
@@ -565,6 +585,7 @@ battery_poll_sdp_set(uint64_t now)
 #include "ace6_qc2.inc"
 #include "ace6_wired_protection.inc"
 #include "ace6_qc2_exit.inc"
+#include "ace6_ufcs.inc"
 
 static bool
 battery_skip_query(unsigned query, uint64_t now)
@@ -583,6 +604,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		/* A lost or transient USB type report does not end an attachment.
 		 * Forget our previous actuation only on a confirmed removal. */
 		if (present == 0) {
+			battery.ufcs.attempted = false;
 			battery.policy_stopped = false;
 			battery.policy_stop_failed = false;
 			battery.policy_enabled_once = false;
@@ -715,10 +737,12 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 			battery.active_type = type;
 		}
 		if (battery_qc2_qualify(&input, &limits, &gauge, now)) return;
+		const bool ufcs_qualifying = battery_ufcs_qualify(&input, &limits, now);
+		if (battery.ufcs.phase != BATT_UFCS_IDLE) return;
 		const bool detecting = !qc2 && battery_qc2_detect(&input, &limits, now);
 		if (battery.qc2.phase != BATT_QC2_IDLE) return;
 		battery_schedule_sdp_plan(&input, &limits);
-		if (!detecting && ((qc2 && battery.qc2.high_verified) ||
+		if (!ufcs_qualifying && !detecting && ((qc2 && battery.qc2.high_verified) ||
 		    (!qc2 && battery_dcp_type(input.usb_type))) && !limits.blocked && !battery.setting &&
 		    battery.policy_enabled_once && !battery.policy_stopped &&
 		    battery.value[ACE6_BATT_CHG_EN] == 1 &&
@@ -853,6 +877,10 @@ battery_poll(void)
 {
 	uint64_t now = battery_now_ms();
 	if (battery.protection.active) return battery_poll_usb_protection(now);
+	if (battery.ufcs.phase != BATT_UFCS_IDLE) {
+		unsigned interval = battery_poll_ufcs(now, false);
+		return interval ? interval : 10;
+	}
 	if (battery.setting) return battery_poll_sdp_set(now);
 	if (battery.aicl_phase != BATT_AICL_IDLE) return battery_poll_aicl(now);
 	if (battery.qc2.phase != BATT_QC2_IDLE) return battery_poll_qc2(now);
@@ -960,6 +988,7 @@ battery_poll(void)
 			if (coherent) {
 				if (!battery.usb_only) battery_publish();
 				if (battery.sdp_qualify) battery_qualify_sdp(now, value);
+				if (battery.ufcs.phase != BATT_UFCS_IDLE) return 10;
 				/* Firmware fields are evidence only until qualified across physical states. */
 				if (battery.charge_probe) {
 					hakios_tl("ace6-battery: charge probe ms=%llu usb=%d status=%d chg_en=%d pmic_soc=%d\n",
@@ -1017,6 +1046,6 @@ const struct ace6_adsp_client ace6_adsp_battery_client = {
 	.enabled = battery_enabled,
 	.start = battery_start,
 	.poll = battery_poll,
-	.quiesce = battery_qc2_quiesce,
+	.quiesce = battery_quiesce,
 	.stop = battery_stop,
 };

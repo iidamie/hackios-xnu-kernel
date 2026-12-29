@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ACE6_UFCS_WIRE_H
+#define ACE6_UFCS_WIRE_H
+
+#include "../power/Ace6BatteryRead.h"
+
+/* PLQ110 oplus_chg_v2.ko uses opcode 0x10005, message ID 0 for PDOs.
+ * The reply has four bytes of alignment before the 16 little-endian words. */
+enum {
+	ACE6_UFCS_BUFFER = 0x10005, ACE6_UFCS_PDO_REQ_BYTES = 20,
+	ACE6_UFCS_PDO_OFFSET = 16, ACE6_UFCS_BUFFER_BYTES = 128,
+	ACE6_UFCS_PDO_REPLY_BYTES = ACE6_UFCS_PDO_OFFSET + ACE6_UFCS_BUFFER_BYTES + 8,
+	ACE6_UFCS_HANDSHAKE = 1u << 0, ACE6_UFCS_PDO_READY = 1u << 1,
+	ACE6_UFCS_FIRMWARE_EXIT = 1u << 2, ACE6_UFCS_ATTACHMENT_CHANGED = 1u << 3,
+};
+
+static inline void
+ace6_ufcs_encode_pdo(uint8_t out[ACE6_UFCS_PDO_REQ_BYTES])
+{
+	ace6_battery_put(out, ACE6_BATT_OWNER);
+	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);
+	ace6_battery_put(out + 8, ACE6_UFCS_BUFFER);
+	ace6_battery_put(out + 12, ACE6_UFCS_BUFFER_BYTES);
+	ace6_battery_put(out + 16, 0); /* UFCS_PDO_INFO */
+}
+
+static inline enum ace6_battery_reply
+ace6_ufcs_decode_pdo(const uint8_t *data, size_t size, struct ace6_pmic_sample *sample)
+{
+	if (size != ACE6_UFCS_PDO_REPLY_BYTES || ace6_battery_word(data) != ACE6_BATT_OWNER ||
+	    ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
+	    ace6_battery_word(data + 8) != ACE6_UFCS_BUFFER ||
+	    ace6_battery_word(data + ACE6_UFCS_PDO_REPLY_BYTES - 4) != 0) return ACE6_BATT_UNMATCHED;
+	uint32_t bytes = ace6_battery_word(data + ACE6_UFCS_PDO_REPLY_BYTES - 8);
+	if (!bytes || bytes > ACE6_UFCS_BUFFER_BYTES || bytes % 8) return ACE6_BATT_REJECTED;
+
+	struct ace6_pmic_sample parsed = { 0 };
+	bool terminated = false;
+	for (unsigned offset = 0; offset < bytes; offset += 8) {
+		const uint8_t *p = data + ACE6_UFCS_PDO_OFFSET + offset;
+		uint64_t word = ace6_battery_word(p) | (uint64_t)ace6_battery_word(p + 4) << 32;
+		if (!word) {
+			terminated = true;
+			continue;
+		}
+		if (terminated || parsed.value == ACE6_UFCS_PDO_MAX) return ACE6_BATT_REJECTED;
+		struct ace6_ufcs_pdo pdo = {
+			.min_mv = ((word >> 24) & 0xffff) * 10, .max_mv = ((word >> 40) & 0xffff) * 10,
+			.min_ma = (word & 0xff) * 10, .max_ma = ((word >> 8) & 0xffff) * 10,
+			.step_mv = (1 + ((word >> 56) & 1)) * 10,
+			.step_ma = (1 + ((word >> 57) & 7)) * 10,
+			.index = (unsigned)(word >> 60),
+		};
+		if (!pdo.min_mv || pdo.min_mv > pdo.max_mv || !pdo.min_ma || pdo.min_ma > pdo.max_ma ||
+		    pdo.index == 0 || pdo.index > ACE6_UFCS_PDO_MAX) return ACE6_BATT_REJECTED;
+		for (int32_t i = 0; i < parsed.value; i++)
+			if (parsed.pdo[i].index == pdo.index) return ACE6_BATT_REJECTED;
+		parsed.pdo[parsed.value++] = pdo;
+	}
+	if (!parsed.value) return ACE6_BATT_REJECTED;
+	*sample = parsed;
+	return ACE6_BATT_VALUE;
+}
+
+static inline unsigned
+ace6_ufcs_notice(const uint8_t *data, size_t size)
+{
+	if (size != ACE6_PMIC_NOTIFY_BYTES || ace6_battery_word(data) != ACE6_BATT_OWNER ||
+	    ace6_battery_word(data + 4) != ACE6_PMIC_NOTIFY ||
+	    ace6_battery_word(data + 8) != ACE6_PMIC_NOTIFY_IND) return 0;
+	switch (ace6_battery_word(data + 12)) {
+	case 0x71: return ACE6_UFCS_HANDSHAKE;
+	case 0x74: return ACE6_UFCS_PDO_READY;
+	case 0x68: case 0x73: case 0x7e: return ACE6_UFCS_FIRMWARE_EXIT;
+	case 0x50: case 0x53: case 0x54: case 0x55: case 0x57: case 0x7d:
+		return ACE6_UFCS_ATTACHMENT_CHANGED;
+	default: return 0;
+	}
+}
+
+#endif

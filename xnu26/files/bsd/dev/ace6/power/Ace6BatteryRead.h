@@ -18,7 +18,9 @@ enum ace6_battery_query {
 	ACE6_BATT_CHARGER_STATE, ACE6_USB_PORT_LIMIT, ACE6_USB_POWER_ROLE,
 	ACE6_USB_INPUT_LIMIT, ACE6_BATT_FCC, ACE6_BATT_FV_RAW, ACE6_USB_CID,
 	ACE6_BATT_FW_AUTH, ACE6_BATT_FW_HMAC, ACE6_USB_MOISTURE,
-	ACE6_USB_SUBTYPE, ACE6_USB_COLLAPSE, ACE6_BATT_QUERY_COUNT,
+	ACE6_USB_SUBTYPE, ACE6_USB_COLLAPSE, ACE6_BATT_UFCS_RUNNING, ACE6_UFCS_PDOS,
+	ACE6_UFCS_DEVICE_LOW, ACE6_UFCS_DEVICE_HIGH, ACE6_UFCS_SOURCE_LOW, ACE6_UFCS_SOURCE_HIGH,
+	ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
 	ACE6_BATT_UNMATCHED, ACE6_BATT_REJECTED, ACE6_BATT_VALUE,
@@ -41,6 +43,13 @@ enum ace6_typec_attachment {
 	ACE6_TYPEC_UNKNOWN, ACE6_TYPEC_DETACHED, ACE6_TYPEC_SOURCE, ACE6_TYPEC_SINK, ACE6_TYPEC_FAULT,
 };
 
+enum { ACE6_UFCS_PDO_MAX = 7 };
+
+struct ace6_ufcs_pdo {
+	uint32_t min_mv, max_mv, min_ma, max_ma;
+	uint8_t step_mv, step_ma, index;
+};
+
 struct ace6_pmic_sample {
 	int32_t value;
 	enum ace6_typec_attachment typec;
@@ -52,6 +61,7 @@ struct ace6_pmic_sample {
 		bool valid, enable_valid;
 		uint8_t status, reg260c, reg260e, reg2642, reg2646;
 	} chgr;
+	struct ace6_ufcs_pdo pdo[ACE6_UFCS_PDO_MAX]; /* ACE6_UFCS_PDOS only */
 };
 
 enum { ACE6_BATT_BYTES = 24, ACE6_BATT_OWNER = 32778, ACE6_BATT_REQ_RESP = 1 };
@@ -95,6 +105,12 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_USB_MOISTURE] = { 0x32, 9 },
 	[ACE6_USB_SUBTYPE] = { 0x32, 13 },
 	[ACE6_USB_COLLAPSE] = { 0x32, 14 },
+	[ACE6_BATT_UFCS_RUNNING] = { 0x30, 0x38 },
+	[ACE6_UFCS_PDOS] = { 0, 0 }, /* Separate buffer transaction in Ace6UfcsWire.h. */
+	[ACE6_UFCS_DEVICE_LOW] = { 0x32, 0x3a },
+	[ACE6_UFCS_DEVICE_HIGH] = { 0x32, 0x3b },
+	[ACE6_UFCS_SOURCE_LOW] = { 0x32, 0x3e },
+	[ACE6_UFCS_SOURCE_HIGH] = { 0x32, 0x3f },
 };
 
 static inline uint32_t
@@ -140,7 +156,8 @@ ace6_battery_request_bytes(unsigned query)
 static inline bool
 ace6_battery_encode(unsigned query, uint8_t *out, size_t size)
 {
-	if (query >= ACE6_BATT_QUERY_COUNT || !out || size < ace6_battery_request_bytes(query)) return false;
+	if (query >= ACE6_BATT_QUERY_COUNT || query == ACE6_UFCS_PDOS ||
+	    !out || size < ace6_battery_request_bytes(query)) return false;
 	ace6_battery_put(out, ACE6_BATT_OWNER);
 	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);
 	if (query == ACE6_BATT_CHARGER_STATE) {
@@ -251,7 +268,7 @@ ace6_battery_decode_charger(const uint8_t *data, size_t size, struct ace6_pmic_s
 static inline enum ace6_battery_reply
 ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace6_pmic_sample *sample)
 {
-	if (query >= ACE6_BATT_QUERY_COUNT || !data || !sample || size < 12 ||
+	if (query >= ACE6_BATT_QUERY_COUNT || query == ACE6_UFCS_PDOS || !data || !sample || size < 12 ||
 	    ace6_battery_word(data) != ACE6_BATT_OWNER || ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
 	    ace6_battery_word(data + 8) != (query == ACE6_BATT_CHARGER_STATE ?
 	    ACE6_OEM_READ_BUFFER : ace6_battery_properties[query].opcode)) return ACE6_BATT_UNMATCHED;
@@ -271,6 +288,7 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace
 	case ACE6_BATT_FW_AUTH:
 	case ACE6_BATT_FW_HMAC:
 	case ACE6_USB_MOISTURE:
+	case ACE6_BATT_UFCS_RUNNING:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_COLLAPSE:
@@ -314,6 +332,12 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace
 	case ACE6_USB_SUBTYPE:
 		/* Preserve known USB classes. Darwin treats other positive values as USB unknown. */
 		if (raw < 0 || raw > 255) return ACE6_BATT_REJECTED;
+		break;
+	case ACE6_UFCS_DEVICE_LOW:
+	case ACE6_UFCS_DEVICE_HIGH:
+	case ACE6_UFCS_SOURCE_LOW:
+	case ACE6_UFCS_SOURCE_HIGH:
+		/* The signed sample slot carries each raw 32-bit word unchanged. */
 		break;
 	}
 	*sample = (struct ace6_pmic_sample){ .value = raw };

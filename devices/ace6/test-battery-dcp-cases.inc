@@ -120,7 +120,7 @@ static void wired_round(int type, int subtype, int output, int icl, int vbus_uv)
         default: break;
         }
         respond(query, value);
-        if (battery.step == 0 && !pending) return;
+        if (!pending && (battery.step == 0 || battery.ufcs.phase != BATT_UFCS_IDLE)) return;
     }
     assert(false);
 }

@@ -154,7 +154,7 @@ if __name__ == '__main__':
                                           ('data_async', 'data_async_fence', 'data_async_timeout', 'data_async_upl')):
             subprocess.run([binary, case, 'mutex', *layout], input=fixture(count, case), cwd=tmp, timeout=5, check=True)
             n += 1
-        for mode, case in product(range(11), ('charge_ok', 'charge_badcap', 'charge_wrong_lun',
+        for mode, case in product(range(12), ('charge_ok', 'charge_badcap', 'charge_wrong_lun',
                                             'charge_bad_backup', 'charge_wrong_type',
                                             'charge_missing', 'charge_short')):
             subprocess.run([binary, case, 'mutex', 'wide', f'battery={mode}'], input=charge_fixture(case),

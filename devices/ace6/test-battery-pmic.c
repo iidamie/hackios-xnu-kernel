@@ -66,7 +66,8 @@ glink_complete_their_intent(struct glink_intent_pool *pool, uint32_t id, bool re
 static bool
 glink_try_take_their_intent(struct glink_intent_pool *pool, uint32_t size, uint32_t *id)
 {
-	assert(size == ACE6_BATT_BYTES || size == ACE6_PMIC_SUBSCRIBE_BYTES || size == ACE6_OEM_REQ_BYTES);
+	assert(size == ACE6_BATT_BYTES || size == ACE6_PMIC_SUBSCRIBE_BYTES || size == ACE6_OEM_REQ_BYTES ||
+	    size == ACE6_UFCS_PDO_REQ_BYTES);
 	if (!pool->head || !available) return false;
 	available = false;
 	*id = peer.id;
@@ -509,6 +510,103 @@ test_set_requests(void)
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_SET_CHARGE_ENABLED, 0) == ENXIO);
 }
 
+static void
+make_ufcs_pdo(uint8_t *frame, unsigned index, unsigned min_mv, unsigned max_mv,
+    unsigned min_ma, unsigned max_ma)
+{
+	/* 20 mV / 50 mA steps from the stock adapter's published capabilities. */
+	uint64_t word = (uint64_t)index << 60 | UINT64_C(9) << 56 |
+	    (uint64_t)(max_mv / 10) << 40 | (uint64_t)(min_mv / 10) << 24 |
+	    (uint64_t)(max_ma / 10) << 8 | min_ma / 10;
+	ace6_battery_put(frame, (uint32_t)word);
+	ace6_battery_put(frame + 4, (uint32_t)(word >> 32));
+}
+
+static void
+test_ufcs_wire(void)
+{
+	uint8_t frame[ACE6_UFCS_PDO_REPLY_BYTES] = { 0 };
+	ace6_battery_put(frame, ACE6_BATT_OWNER);
+	ace6_battery_put(frame + 4, ACE6_BATT_REQ_RESP);
+	ace6_battery_put(frame + 8, 0x10005);
+	ace6_battery_put(frame + 144, 128);
+	make_ufcs_pdo(frame + 16, 1, 3300, 5000, 500, 6000);
+	make_ufcs_pdo(frame + 24, 2, 5000, 11000, 500, 10950);
+	struct ace6_pmic_sample sample = { 0 };
+	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_VALUE);
+	assert(sample.value == 2 && sample.pdo[0].index == 1 && sample.pdo[1].index == 2);
+	assert(sample.pdo[0].min_mv == 3300 && sample.pdo[0].max_mv == 5000 && sample.pdo[0].max_ma == 6000);
+	assert(sample.pdo[1].min_mv == 5000 && sample.pdo[1].max_mv == 11000 && sample.pdo[1].max_ma == 10950);
+	assert(sample.pdo[1].min_ma == 500 && sample.pdo[1].step_mv == 20 && sample.pdo[1].step_ma == 50);
+	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame) - 1, &sample) == ACE6_BATT_UNMATCHED);
+	ace6_battery_put(frame + 148, 1);
+	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_UNMATCHED);
+	ace6_battery_put(frame + 148, 0);
+	ace6_battery_put(frame + 144, 17);
+	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+	ace6_battery_put(frame + 144, 136);
+	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+	ace6_battery_put(frame + 144, 128);
+	make_ufcs_pdo(frame + 24, 1, 5000, 11000, 500, 10950);
+	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+	assert(sample.value == 2 && sample.pdo[1].index == 2);
+	make_ufcs_pdo(frame + 24, 2, 5000, 11000, 500, 10950);
+
+	memset(&pmic, 0, sizeof(pmic));
+	assert(ace6_adsp_pmic_start(true));
+	pmic.open_sent = pmic.opened = pmic.subscribed = true;
+	pmic.remote = 17;
+	pmic.intents.head = &peer;
+	available = true;
+	assert(!ace6_adsp_pmic_send(ACE6_UFCS_PDOS));
+	assert(ace6_battery_word(outgoing + 8) == 20);
+	assert(ace6_battery_word(outgoing + 24) == 0x10005);
+	assert(ace6_battery_word(outgoing + 28) == 128 && ace6_battery_word(outgoing + 32) == 0);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == EAGAIN);
+
+	uint8_t *message = incoming + 16;
+	ace6_battery_put(message, ACE6_BATT_OWNER);
+	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
+	ace6_battery_put(message + 12, 0x74);
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_PDO_READY);
+	assert(ace6_adsp_pmic_take_ufcs_notices() == 0);
+	assert(ace6_adsp_pmic_result(&sample) == EAGAIN);
+	for (unsigned offset = 0; offset < sizeof(frame);) {
+		unsigned chunk = sizeof(frame) - offset;
+		if (chunk > 32) chunk = 32;
+		memcpy(message, frame + offset, chunk);
+		unsigned command = offset ? GLINK_TX_DATA_CONT : GLINK_TX_DATA;
+		offset += chunk;
+		assert(pmic_receive(command, 1, 0, chunk, sizeof(frame) - offset));
+	}
+	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 2 && sample.pdo[1].max_ma == 10950);
+
+	uint8_t wire[ACE6_BATT_BYTES];
+	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 1, wire));
+	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 0, wire));
+	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_EXIT, 0, wire));
+	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 0, wire));
+	assert(ace6_battery_word(wire + 8) == 0x33 && ace6_battery_word(wire + 16) == 0x10);
+	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 1, wire) && ace6_battery_word(wire + 16) == 0x36);
+	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_EXIT, 1, wire) && ace6_battery_word(wire + 16) == 0x3d);
+	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, wire);
+	assert(ace6_battery_word(wire + 8) == 0x30 && ace6_battery_word(wire + 12) == 0x38);
+	assert(ace6_battery_decode(ACE6_BATT_UFCS_RUNNING, wire, sizeof(wire), &sample) == ACE6_BATT_VALUE);
+	make_reply(ACE6_BATT_UFCS_RUNNING, 2, 0, wire);
+	assert(ace6_battery_decode(ACE6_BATT_UFCS_RUNNING, wire, sizeof(wire), &sample) == ACE6_BATT_REJECTED);
+	assert(ace6_battery_encode(ACE6_UFCS_SOURCE_LOW, wire, sizeof(wire)));
+	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 16) == 0x3e);
+	assert(ace6_battery_encode(ACE6_UFCS_SOURCE_HIGH, wire, sizeof(wire)));
+	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 16) == 0x3f);
+	make_reply(ACE6_UFCS_DEVICE_HIGH, 0x89abcdef, 0, wire);
+	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 12) == 0x3b);
+	assert(ace6_battery_decode(ACE6_UFCS_DEVICE_HIGH, wire, sizeof(wire), &sample) == ACE6_BATT_VALUE);
+	assert((uint32_t)sample.value == 0x89abcdef);
+	puts("UFCS PMIC codec: raw device info, bounded PDO decoding, fragmented replies and interleaved events passed");
+}
+
 int
 main(void)
 {
@@ -517,6 +615,7 @@ main(void)
 	test_channel();
 	test_usb_notification();
 	test_set_requests();
+	test_ufcs_wire();
 	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;
 }

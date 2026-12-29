@@ -789,6 +789,8 @@ def main():
                          help='Qualify PLQ110 QC 2.0 at fixed 5 V and 9 V')
     battery.add_argument('--battery-qc3-compat', action='store_true',
                          help='Qualify PLQ110 QC 3.0 adapters with stock fixed 5 V and 9 V requests')
+    battery.add_argument('--battery-ufcs-probe', action='store_true',
+                         help='Read PLQ110 UFCS adapter capabilities with the stock charger ADSP')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
@@ -854,7 +856,7 @@ def main():
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     battery_qc = args.battery_qc2_policy or args.battery_qc3_compat
-    battery_dcp = args.battery_dcp_policy or battery_qc
+    battery_dcp = args.battery_dcp_policy or battery_qc or args.battery_ufcs_probe
     battery_policy = args.battery_sdp_policy or battery_dcp
     battery_geni = args.battery_telemetry or args.battery_sdp_qualify or battery_policy
     require(not battery_policy or args.ufs_root, 'PLQ110 charge policy requires the UFS System root')
@@ -1094,6 +1096,9 @@ def main():
             require(b'ace6-battery: QC3 fixed-voltage qualification' in raw,
                     'kernel lacks PLQ110 QC 3.0 fixed-voltage support')
             mode = 10
+        if args.battery_ufcs_probe:
+            require(b'ace6-battery: UFCS capability qualification' in raw, 'kernel lacks the PLQ110 UFCS probe')
+            mode = 11
         cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
