@@ -19,7 +19,30 @@ enum ace6_wired_block {
 	ACE6_WIRED_USER_DISABLE = 1u << 11,
 };
 
-enum { ACE6_USB_TYPE_SDP = 1, ACE6_USB_TYPE_DCP = 2, ACE6_USB_TYPE_BRICK_ID = 9 };
+enum {
+	ACE6_USB_TYPE_SDP = 1, ACE6_USB_TYPE_DCP = 2, ACE6_USB_TYPE_BRICK_ID = 9,
+	ACE6_USB_TYPE_HVDCP = 0x80, ACE6_USB_SUBTYPE_QC = 4,
+	ACE6_QC2_TRANSITION_UA = 500000, ACE6_QC2_ICL_UA = 2000000,
+	ACE6_QC2_LOW_MV = 5000, ACE6_QC2_HIGH_MV = 9000,
+	ACE6_QC2_HIGH_MIN_UV = 8000000, ACE6_QC2_HIGH_MAX_UV = 11000000,
+	ACE6_QC2_BOOST_CELL_MV = 5000, ACE6_QC2_BUCK_CELL_MV = 5100,
+};
+
+/* Match stock subtype 4 for BC1.2 inputs. Also accept an explicit HVDCP
+ * type, but exclude PD and the distinct HVDCP_3/HVDCP_3P5 types. */
+static inline bool
+ace6_wired_qc2_type(int32_t type, int32_t subtype)
+{
+	return (type == ACE6_USB_TYPE_HVDCP && (subtype == 0 || subtype == ACE6_USB_SUBTYPE_QC)) ||
+	    ((type == ACE6_USB_TYPE_DCP || type == ACE6_USB_TYPE_BRICK_ID) && subtype == ACE6_USB_SUBTYPE_QC);
+}
+
+static inline bool
+ace6_wired_qc2_rail(int32_t uv, unsigned mv)
+{
+	if (mv == ACE6_QC2_HIGH_MV) return uv >= ACE6_QC2_HIGH_MIN_UV && uv < ACE6_QC2_HIGH_MAX_UV;
+	return mv == ACE6_QC2_LOW_MV && uv >= 4300000 && uv <= 5500000;
+}
 
 /* Same-device get_charger_type() maps BRICK_ID to DCP. Its non-PD
  * subtype overrides are VOOC=1, SVOOC=2 and QC=4. A missing subtype
@@ -34,7 +57,7 @@ ace6_wired_plain_type(int32_t type, int32_t subtype)
 struct ace6_wired_input {
 	int32_t first_present, last_present, usb_type;
 	int32_t usb_subtype;
-	bool dcp_allowed, display_asleep;
+	bool dcp_allowed, qc2_allowed, qc2_high_verified, display_asleep;
 	int32_t vbus_uv, port_limit_ua;
 	int32_t temperature_centi, cell_max_mv, soc;
 	int32_t power_role, charger_status;
@@ -63,6 +86,12 @@ static const uint16_t ace6_wired_fcc_ma[][9] = {
 static const uint16_t ace6_dcp_fcc_ma[][9] = {
 	{ 0, 722, 2170, 2200, 2200, 2200, 2200, 2200, 0 },
 	{ 0, 380, 722, 1446, 2170, 2200, 2200, 1000, 0 },
+};
+/* Stock QC column, 18 W input. Use the DCP FCC table at 5 V until
+ * negotiated high voltage is proven, retaining the 500 mA transition vote. */
+static const uint16_t ace6_qc2_fcc_ma[][9] = {
+	{ 0, 722, 2170, 3618, 4400, 4400, 4400, 4190, 0 },
+	{ 0, 380, 722, 1446, 2170, 3618, 4400, 1000, 0 },
 };
 static const uint16_t ace6_wired_led_fcc_ma[] = {
 	0, 722, 2170, 3618, 4400, 4400, 4400, 1000, 0,
@@ -191,18 +220,24 @@ ace6_wired_limits(const struct ace6_wired_input *input)
 	 * candidate to a non-PD 5 V connection (Type-C R2.0 Figure 4-38). */
 	enum { SDP_ICL_UA = 500000, DCP_ICL_UA = 2000000, MIN_UV = 4300000, MAX_UV = 5500000 };
 	struct ace6_wired_limits out = { 0 };
+	const bool qc2 = input->qc2_allowed && ace6_wired_qc2_type(input->usb_type, input->usb_subtype);
+	const bool qc2_high = qc2 && input->qc2_high_verified;
 	const bool dcp = input->dcp_allowed && (input->usb_type == ACE6_USB_TYPE_DCP ||
-	    input->usb_type == ACE6_USB_TYPE_BRICK_ID);
-	if (input->first_present != 1 || input->last_present != 1 ||
-	    !ace6_wired_plain_type(input->usb_type, input->usb_subtype) ||
-	    (!dcp && (input->usb_type != ACE6_USB_TYPE_SDP || input->port_limit_ua <= 0)) ||
-	    input->vbus_uv < MIN_UV || input->vbus_uv > MAX_UV) {
+	    input->usb_type == ACE6_USB_TYPE_BRICK_ID) && !qc2;
+	const bool source_valid = qc2 ? ace6_wired_qc2_rail(input->vbus_uv,
+	    qc2_high ? ACE6_QC2_HIGH_MV : ACE6_QC2_LOW_MV) :
+	    ace6_wired_plain_type(input->usb_type, input->usb_subtype) &&
+	    (dcp || (input->usb_type == ACE6_USB_TYPE_SDP && input->port_limit_ua > 0)) &&
+	    input->vbus_uv >= MIN_UV && input->vbus_uv <= MAX_UV;
+	if (input->first_present != 1 || input->last_present != 1 || !source_valid) {
 		out.blocked |= ACE6_WIRED_INPUT;
 	} else {
 		/* Stock wired_current_set() derives DCP ICL from 10 W / 5 V.
 		 * USB_CURRENT_MAX is only a bound for the existing SDP path. */
-		out.icl_ua = dcp ? DCP_ICL_UA :
-		    ((uint32_t)input->port_limit_ua < SDP_ICL_UA ? (uint32_t)input->port_limit_ua : SDP_ICL_UA);
+		if (qc2) out.icl_ua = qc2_high ? ACE6_QC2_ICL_UA : ACE6_QC2_TRANSITION_UA;
+		else if (dcp) out.icl_ua = DCP_ICL_UA;
+		else out.icl_ua = (uint32_t)input->port_limit_ua < SDP_ICL_UA ?
+		    (uint32_t)input->port_limit_ua : SDP_ICL_UA;
 	}
 	if (!input->connector_safe) out.blocked |= ACE6_WIRED_CONNECTOR;
 	if (!input->discharge_safe) out.blocked |= ACE6_WIRED_DISCHARGE;
@@ -233,9 +268,10 @@ ace6_wired_limits(const struct ace6_wired_input *input)
 		out.blocked |= ACE6_WIRED_TEMPERATURE;
 		return out;
 	}
-	uint32_t fcc_ma = dcp ? ace6_dcp_fcc_ma[input->high_fcc_gear][region] :
-	    ace6_wired_fcc_ma[input->high_fcc_gear][region];
-	if (dcp && !input->display_asleep && fcc_ma > ace6_wired_led_fcc_ma[region])
+	const uint16_t *fcc = qc2_high ? ace6_qc2_fcc_ma[input->high_fcc_gear] :
+	    (dcp || qc2) ? ace6_dcp_fcc_ma[input->high_fcc_gear] : ace6_wired_fcc_ma[input->high_fcc_gear];
+	uint32_t fcc_ma = fcc[region];
+	if ((dcp || qc2) && !input->display_asleep && fcc_ma > ace6_wired_led_fcc_ma[region])
 		fcc_ma = ace6_wired_led_fcc_ma[region];
 	out.fcc_ua = 1000u * fcc_ma;
 	out.base_fv_mv = ace6_wired_base_fv_mv[region];

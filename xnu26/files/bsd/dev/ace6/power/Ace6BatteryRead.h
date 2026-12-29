@@ -128,7 +128,7 @@ ace6_pmic_usb_notice(const uint8_t *data, size_t size)
 	    ace6_battery_word(data + 4) != ACE6_PMIC_NOTIFY ||
 	    ace6_battery_word(data + 8) != ACE6_PMIC_NOTIFY_IND) return false;
 	uint32_t notice = ace6_battery_word(data + 12);
-	return notice == 0x32 || notice == 0x55 || notice == 0x57 || notice == 0x58;
+	return notice == 0x32 || notice == 0x54 || notice == 0x55 || notice == 0x57 || notice == 0x58;
 }
 
 static inline unsigned

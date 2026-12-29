@@ -9,7 +9,7 @@ enum {
 	ACE6_BATTERY_PMIC = 1, ACE6_BATTERY_SN28_GPIO = 2, ACE6_BATTERY_SN28_GENI = 3,
 	ACE6_BATTERY_SN28_CHARGE_PROBE = 4, ACE6_BATTERY_SN28_CHARGE_POLICY = 5,
 	ACE6_BATTERY_SN28_SDP_QUALIFY = 6, ACE6_BATTERY_SN28_SDP_POLICY = 7,
-	ACE6_BATTERY_SN28_DCP_POLICY = 8,
+	ACE6_BATTERY_SN28_DCP_POLICY = 8, ACE6_BATTERY_SN28_QC2_POLICY = 9,
 };
 
 static inline bool
@@ -18,13 +18,14 @@ ace6_battery_is_sn28(unsigned mode)
 	return mode == ACE6_BATTERY_SN28_GPIO || mode == ACE6_BATTERY_SN28_GENI ||
 	    mode == ACE6_BATTERY_SN28_CHARGE_PROBE || mode == ACE6_BATTERY_SN28_CHARGE_POLICY ||
 	    mode == ACE6_BATTERY_SN28_SDP_QUALIFY || mode == ACE6_BATTERY_SN28_SDP_POLICY ||
-	    mode == ACE6_BATTERY_SN28_DCP_POLICY;
+	    mode == ACE6_BATTERY_SN28_DCP_POLICY || mode == ACE6_BATTERY_SN28_QC2_POLICY;
 }
 
 static inline bool
 ace6_battery_has_wired_policy(unsigned mode)
 {
-	return mode == ACE6_BATTERY_SN28_SDP_POLICY || mode == ACE6_BATTERY_SN28_DCP_POLICY;
+	return mode == ACE6_BATTERY_SN28_SDP_POLICY || mode == ACE6_BATTERY_SN28_DCP_POLICY ||
+	    mode == ACE6_BATTERY_SN28_QC2_POLICY;
 }
 
 struct ace6_battery_usb {
@@ -37,7 +38,7 @@ struct ace6_battery_usb {
 enum { ACE6_CHARGE_CV_RECORD_SIZE = 28 };
 
 struct ace6_charge_gauge {
-	int32_t temperature_centi, cell_max_mv, soc, cycles;
+	int32_t temperature_centi, cell_max_mv, soc, cycles, current_ua;
 	bool pack_verified;
 };
 

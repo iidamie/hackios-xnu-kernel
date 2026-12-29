@@ -13,6 +13,7 @@ enum ace6_pmic_control {
 	ACE6_PMIC_SET_FCC_UA,
 	ACE6_PMIC_SET_FV_MV,
 	ACE6_PMIC_SET_TYPEC_MODE,
+	ACE6_PMIC_SET_QC_MV,
 	ACE6_PMIC_CONTROL_COUNT,
 };
 
@@ -24,6 +25,7 @@ static const struct { uint32_t opcode, property; } ace6_pmic_controls[] = {
 	/* USB_TYPEC_MODE. DRP=0, SNK=1, SRC=2, DISABLE=3, INVALID=4.
 	 * Same-device qcom_typec_port_role[6] uses 4 in USB-temperature recovery. */
 	[ACE6_PMIC_SET_TYPEC_MODE] = { 0x33, 0x16 },
+	[ACE6_PMIC_SET_QC_MV] = { 0x31, 0x1a }, /* BATT_SET_QC */
 };
 
 static inline bool
@@ -31,7 +33,8 @@ ace6_pmic_encode_control(unsigned control, uint32_t value, uint8_t out[ACE6_BATT
 {
 	if (control >= ACE6_PMIC_CONTROL_COUNT ||
 	    (control == ACE6_PMIC_SET_CHARGE_ENABLED && value > 1) ||
-	    (control == ACE6_PMIC_SET_TYPEC_MODE && value > 4)) return false;
+	    (control == ACE6_PMIC_SET_TYPEC_MODE && value > 4) ||
+	    (control == ACE6_PMIC_SET_QC_MV && value != 0 && value != 5000 && value != 9000)) return false;
 	ace6_battery_put(out, ACE6_BATT_OWNER);
 	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);
 	ace6_battery_put(out + 8, ace6_pmic_controls[control].opcode);
@@ -44,7 +47,7 @@ ace6_pmic_encode_control(unsigned control, uint32_t value, uint8_t out[ACE6_BATT
 static inline enum ace6_battery_reply
 ace6_pmic_decode_control(unsigned control, const uint8_t *data, size_t size)
 {
-	if (size != ACE6_BATT_BYTES || ace6_battery_word(data) != ACE6_BATT_OWNER ||
+	if (control >= ACE6_PMIC_CONTROL_COUNT || size != ACE6_BATT_BYTES || ace6_battery_word(data) != ACE6_BATT_OWNER ||
 	    ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
 	    ace6_battery_word(data + 8) != ace6_pmic_controls[control].opcode ||
 	    ace6_battery_word(data + 12) != ace6_pmic_controls[control].property) return ACE6_BATT_UNMATCHED;

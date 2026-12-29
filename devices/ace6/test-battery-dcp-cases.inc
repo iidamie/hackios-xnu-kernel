@@ -93,7 +93,7 @@ static void reset_dcp(void)
     assert(battery_start());
 }
 
-static void dcp_round(int type, int subtype, int output, int icl)
+static void wired_round(int type, int subtype, int output, int icl, int vbus_uv)
 {
     if (!pending) {
         if (now < battery.due_ms) now = battery.due_ms;
@@ -107,7 +107,7 @@ static void dcp_round(int type, int subtype, int output, int icl)
         case ACE6_BATT_FW_AUTH: case ACE6_BATT_FW_HMAC: value = 1; break;
         case ACE6_USB_TYPE: value = type; break;
         case ACE6_USB_SUBTYPE: value = subtype; break;
-        case ACE6_USB_VOLTAGE: value = 5100000; break;
+        case ACE6_USB_VOLTAGE: value = vbus_uv; break;
         case ACE6_USB_CURRENT: case ACE6_USB_PORT_LIMIT: value = 500000; break;
         case ACE6_USB_INPUT_LIMIT: value = icl; break;
         case ACE6_BATT_CHG_EN: value = output; break;
@@ -125,6 +125,11 @@ static void dcp_round(int type, int subtype, int output, int icl)
     assert(false);
 }
 
+static void dcp_round(int type, int subtype, int output, int icl)
+{
+    wired_round(type, subtype, output, icl, 5100000);
+}
+
 static void complete_aicl(unsigned bad_index, bool collapse)
 {
     unsigned writes = 0;
@@ -138,7 +143,7 @@ static void complete_aicl(unsigned bad_index, bool collapse)
             assert(query == ACE6_USB_COLLAPSE || query == ACE6_USB_VOLTAGE || query == ACE6_USB_INPUT_LIMIT);
             bool bad = bad_index && battery.aicl.index == bad_index;
             if (query == ACE6_USB_INPUT_LIMIT) reply_value = ace6_dcp_aicl_current(&battery.aicl);
-            else reply_value = query == ACE6_USB_COLLAPSE ? bad && collapse : bad ? 4400000 : 5100000;
+            else reply_value = query == ACE6_USB_COLLAPSE ? bad && collapse : bad ? 4400000 : battery.aicl_input.qc2_high_verified ? 9000000 : 5100000;
             reply_error = 0;
         } else if (battery.aicl_phase == BATT_AICL_SETTLE) {
             assert(now <= battery.aicl_due_ms);

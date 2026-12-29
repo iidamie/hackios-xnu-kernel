@@ -5,6 +5,7 @@ static void
 battery_start_aicl(struct ace6_wired_input input, struct ace6_wired_limits limits)
 {
 	if (!ace6_dcp_aicl_start(&battery.aicl, limits.icl_ua, input.cell_max_mv)) return;
+	if (input.qc2_high_verified) battery.aicl.threshold_uv = ACE6_QC2_HIGH_MIN_UV;
 	battery.aicl_input = input;
 	battery.aicl_limits = limits;
 	battery.aicl_valid = false;
@@ -52,13 +53,15 @@ battery_poll_aicl(uint64_t now)
 				battery.aicl_phase = BATT_AICL_FINAL;
 			} else battery.aicl_phase = BATT_AICL_VOLTAGE;
 			break;
-		case BATT_AICL_VOLTAGE:
-			if (sample.value < 0 || sample.value > 5500000) return battery_fail_aicl(now, EPROTO);
+		case BATT_AICL_VOLTAGE: {
+			int32_t ceiling = battery.aicl_input.qc2_high_verified ? ACE6_QC2_HIGH_MAX_UV - 1 : 5500000;
+			if (sample.value < 0 || sample.value > ceiling) return battery_fail_aicl(now, EPROTO);
 			hakios_tl("ace6-battery: DCP AICL probe=%u vbus_uV=%d threshold_uV=%d\n",
 			    ace6_dcp_aicl_current(&battery.aicl), sample.value, battery.aicl.threshold_uv);
 			ace6_dcp_aicl_observe(&battery.aicl, false, sample.value);
 			battery.aicl_phase = battery.aicl.final ? BATT_AICL_FINAL : BATT_AICL_SET;
 			break;
+		}
 		case BATT_AICL_FINAL:
 			battery.aicl_phase = BATT_AICL_READBACK;
 			break;

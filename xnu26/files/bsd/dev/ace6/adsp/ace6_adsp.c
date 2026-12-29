@@ -298,6 +298,19 @@ static int adsp_run(void *ctx)
 		if (active) adsp_wait_for_rx(seen, wait_ms);
 	}
 
+	if (adsp_stop_requested) {
+		for (unsigned i = 0; i < adsp_client_count; i++) {
+			struct adsp_client_state *client = &adsp_clients[i];
+			if (!client->active || !client->ops->quiesce) continue;
+			uint64_t end = xu_uptime_ms() + 5500;
+			while (xu_uptime_ms() < end && ace6_adsp_glink_poll()) {
+				unsigned interval = client->ops->quiesce();
+				if (!interval) break;
+				adsp_wait(interval);
+			}
+			if (xu_uptime_ms() >= end) hakios_tl("ace6-adsp: client quiesce timed out\n");
+		}
+	}
 	for (unsigned i = adsp_client_count; i > 0; i--) {
 		struct adsp_client_state *client = &adsp_clients[i - 1];
 		if (client->active) client->ops->stop();

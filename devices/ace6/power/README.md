@@ -262,3 +262,14 @@ action failure paths, including the production SET/GET result contract. The full
 constant-current charging and positive pack current. Host USB re-enumeration
 after charger use, independent hardware FCC readback, physical overheat recovery
 and the stock cooldown-level mapping remain pending.
+
+### QC 2.0 development profile
+
+`--battery-qc2-policy` selects opt-in mode 9. It retains SDP and DCP and adds
+the PLQ110 non-SOCCP QC detection and fixed 5 V / 9 V voltage transitions.
+The PMIC worker checks the actual subtype, applies and verifies a 500 mA
+transition limit, waits 350 ms after SET, and reads VBUS before permitting
+the qualified 9 V AICL budget. The profile retains the normal protection
+sequence, stock QC temperature/gearing votes and 5 V rollback with independent readback at
+normal exit when the QC source remains attached. QC 3.0, 12 V, and protocol
+arbitration with VOOC, SVOOC or UFCS are outside this profile.

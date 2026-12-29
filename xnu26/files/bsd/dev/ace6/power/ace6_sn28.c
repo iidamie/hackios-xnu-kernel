@@ -59,6 +59,7 @@ sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at, boo
 			    sample->cell_mv[0] : sample->cell_mv[1],
 			.soc = sample->soc,
 			.cycles = sample->cycles,
+			.current_ua = sample->current_ua,
 			.pack_verified = verified,
 		};
 	}

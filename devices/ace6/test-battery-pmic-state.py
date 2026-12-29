@@ -176,7 +176,7 @@ test = Path(__file__).with_name('test-battery-pmic-cases.inc').read_text()
 
 def run_cases(cases):
     body = driver.read_text()
-    for include in ('ace6_dcp_aicl.inc', 'ace6_wired_protection.inc'):
+    for include in ('ace6_dcp_aicl.inc', 'ace6_qc2.inc', 'ace6_wired_protection.inc', 'ace6_qc2_exit.inc'):
         body = body.replace(f'#include "{include}"', driver.with_name(include).read_text())
     body = "\n".join(line for line in body.splitlines() if not line.startswith("#include"))
     with tempfile.TemporaryDirectory(prefix="ace6-battery-pmic-state-") as workspace:

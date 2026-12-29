@@ -72,6 +72,11 @@ enum battery_aicl_phase {
 	BATT_AICL_VOLTAGE, BATT_AICL_FINAL, BATT_AICL_READBACK,
 };
 
+enum battery_qc2_phase {
+	BATT_QC2_IDLE, BATT_QC2_CLAMP, BATT_QC2_READ_CLAMP, BATT_QC2_SET,
+	BATT_QC2_SETTLE, BATT_QC2_READ_VBUS,
+};
+
 struct battery_sdp_readback {
 	int32_t icl_ua, output_enabled, fcc_ua, fv_raw;
 	int32_t cid, moisture, firmware_auth, firmware_hmac;
@@ -112,6 +117,22 @@ static struct {
 	bool sdp_reported, native_policy, cv_available;
 	bool dcp_policy, aicl_valid, aicl_waiting;
 	int32_t active_type;
+	bool qc2_policy;
+	struct {
+		enum battery_qc2_phase phase;
+		struct ace6_wired_input input;
+		struct ace6_wired_limits limits;
+		unsigned target_mv, attempts, abnormal;
+		uint64_t due_ms, deadline_ms, retry_ms, detect_until_ms, verify_high_after_ms;
+		bool waiting, detect_attempted, may_be_high, high_verified, low_failed, boost_disabled;
+	} qc2;
+	struct {
+		unsigned step;
+		uint64_t due_ms, deadline_ms;
+		int32_t type;
+		bool started, waiting, dirty;
+	} qc2_exit;
+	uint64_t vbus_sample_ms;
 	enum battery_aicl_phase aicl_phase;
 	struct ace6_dcp_aicl aicl;
 	struct ace6_wired_input aicl_input;
@@ -156,7 +177,10 @@ battery_start(void)
 	unsigned mode = ace6_battery_mode();
 	battery.usb_only = ace6_battery_is_sn28(mode);
 	battery.charge_probe = mode == ACE6_BATTERY_SN28_CHARGE_PROBE;
-	battery.dcp_policy = mode == ACE6_BATTERY_SN28_DCP_POLICY;
+	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY;
+	battery.dcp_policy = mode == ACE6_BATTERY_SN28_DCP_POLICY || battery.qc2_policy;
+	memset(&battery.qc2, 0, sizeof(battery.qc2));
+	memset(&battery.qc2_exit, 0, sizeof(battery.qc2_exit));
 	battery.native_policy = ace6_battery_has_wired_policy(mode);
 	battery.sdp_qualify = battery.native_policy || mode == ACE6_BATTERY_SN28_SDP_QUALIFY;
 	ace6_wired_temp_state_init(&battery.temp_state);
@@ -317,8 +341,10 @@ static bool
 battery_supported_type(void)
 {
 	int32_t type = battery.value[ACE6_USB_TYPE];
-	return battery.dcp_policy ? ace6_wired_plain_type(type, battery.value[ACE6_USB_SUBTYPE]) :
-	    type == ACE6_USB_TYPE_SDP;
+	int32_t subtype = battery.value[ACE6_USB_SUBTYPE];
+	if (!battery.dcp_policy) return type == ACE6_USB_TYPE_SDP;
+	return ace6_wired_plain_type(type, subtype) ||
+	    (battery.qc2_policy && ace6_wired_qc2_type(type, subtype));
 }
 
 static bool
@@ -367,7 +393,9 @@ battery_schedule_sdp_plan(const struct ace6_wired_input *input,
 		return;
 	}
 	struct ace6_wired_limits effective = *limits;
-	if (battery_dcp_type(input->usb_type)) {
+	const bool adjustable_icl = battery_dcp_type(input->usb_type) ||
+	    (input->qc2_allowed && ace6_wired_qc2_type(input->usb_type, input->usb_subtype));
+	if (adjustable_icl) {
 		effective.icl_ua = battery.aicl_valid && battery.aicl_target_ua == limits->icl_ua ?
 		    battery.aicl_result_ua : 500000;
 		if (effective.icl_ua > limits->icl_ua) effective.icl_ua = limits->icl_ua;
@@ -396,7 +424,7 @@ battery_schedule_sdp_plan(const struct ace6_wired_input *input,
 	if (count == 0) return;
 	battery.set_input = *input;
 	battery.set_limits = *limits;
-	if (battery_dcp_type(input->usb_type)) {
+	if (adjustable_icl) {
 		/* Establish load at 500 mA before measuring source capability.
 		 * Only the AICL executor may raise DCP ICL above this value. */
 		for (unsigned i = 0; i < count; i++) {
@@ -526,7 +554,9 @@ battery_poll_sdp_set(uint64_t now)
 }
 
 #include "ace6_dcp_aicl.inc"
+#include "ace6_qc2.inc"
 #include "ace6_wired_protection.inc"
+#include "ace6_qc2_exit.inc"
 
 static bool
 battery_skip_query(unsigned query, uint64_t now)
@@ -549,6 +579,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 			battery.policy_stop_failed = false;
 			battery.policy_enabled_once = false;
 			battery.active_type = -1;
+			memset(&battery.qc2, 0, sizeof(battery.qc2));
 			battery.aicl_retries = ACE6_DCP_RERUN_MAX;
 		}
 		/* Withdraw a previously active protocol when classification changes. */
@@ -578,6 +609,9 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.usb_type = battery.value[ACE6_USB_TYPE],
 		.usb_subtype = battery.dcp_policy ? battery.value[ACE6_USB_SUBTYPE] : 0,
 		.dcp_allowed = battery.dcp_policy,
+		.qc2_allowed = battery.qc2_policy,
+		.qc2_high_verified = battery.qc2.high_verified &&
+		    ace6_wired_qc2_type(battery.value[ACE6_USB_TYPE], battery.value[ACE6_USB_SUBTYPE]),
 		.display_asleep = !__atomic_load_n(&display_on, __ATOMIC_ACQUIRE),
 		.vbus_uv = battery.value[ACE6_USB_VOLTAGE],
 		.port_limit_ua = battery.value[ACE6_USB_PORT_LIMIT],
@@ -642,19 +676,42 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		if (limits.blocked & (ACE6_WIRED_CONNECTOR | ACE6_WIRED_DISCHARGE | ACE6_WIRED_SINK))
 			ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
 		input.votes_allow = ace6_charge_votes_allow(&votes);
+		const bool qc2 = input.qc2_allowed && ace6_wired_qc2_type(input.usb_type, input.usb_subtype);
+		/* A notification during SET requires a new coherent qualification.
+		 * Only accept the pending raise after settle, at the transition ICL. */
+		if (qc2 && battery.qc2.verify_high_after_ms && battery.vbus_sample_ms >= battery.qc2.verify_high_after_ms &&
+		    ace6_wired_qc2_rail(input.vbus_uv, ACE6_QC2_HIGH_MV) &&
+		    battery.value[ACE6_USB_INPUT_LIMIT] > 0 &&
+		    battery.value[ACE6_USB_INPUT_LIMIT] <= ACE6_QC2_TRANSITION_UA) {
+			input.qc2_high_verified = battery.qc2.high_verified = true;
+			battery.qc2.verify_high_after_ms = 0;
+			/* INPUT was the only unavailable vote until VBUS was proven.
+			 * Recalculate the same ICL vote now that the rail is qualified. */
+			ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, ACE6_QC2_ICL_UA);
+			input.votes_allow = ace6_charge_votes_allow(&votes);
+			hakios_tl("ace6-battery: QC2 VBUS target_mV=9000 measured_uV=%d after USB event\n", input.vbus_uv);
+		}
 		limits = ace6_wired_limits(&input);
-		if (battery.active_type != input.usb_type) {
+		if (qc2 && (battery.qc2.low_failed ||
+		    (battery.qc2.may_be_high && input.cell_max_mv >= ACE6_QC2_BUCK_CELL_MV)))
+			limits.blocked |= ACE6_WIRED_INPUT;
+		const int32_t type = qc2 ? ACE6_USB_TYPE_HVDCP : input.usb_type;
+		if (battery.active_type != type) {
 			battery.aicl_valid = false;
 			battery.aicl_retry_ms = 0;
 			if (battery.active_type >= 0 && battery.policy_enabled_once && !battery.policy_stopped) {
 				battery_begin_sdp_stop();
-				battery.active_type = input.usb_type;
+				battery.active_type = type;
 				return;
 			}
-			battery.active_type = input.usb_type;
+			battery.active_type = type;
 		}
+		if (battery_qc2_qualify(&input, &limits, &gauge, now)) return;
+		const bool detecting = !qc2 && battery_qc2_detect(&input, &limits, now);
+		if (battery.qc2.phase != BATT_QC2_IDLE) return;
 		battery_schedule_sdp_plan(&input, &limits);
-		if (battery_dcp_type(input.usb_type) && !limits.blocked && !battery.setting &&
+		if (!detecting && ((qc2 && battery.qc2.high_verified) ||
+		    (!qc2 && battery_dcp_type(input.usb_type))) && !limits.blocked && !battery.setting &&
 		    battery.policy_enabled_once && !battery.policy_stopped &&
 		    battery.value[ACE6_BATT_CHG_EN] == 1 &&
 		    (!battery.aicl_valid || battery.aicl_target_ua != limits.icl_ua ||
@@ -790,6 +847,7 @@ battery_poll(void)
 	if (battery.protection.active) return battery_poll_usb_protection(now);
 	if (battery.setting) return battery_poll_sdp_set(now);
 	if (battery.aicl_phase != BATT_AICL_IDLE) return battery_poll_aicl(now);
+	if (battery.qc2.phase != BATT_QC2_IDLE) return battery_poll_qc2(now);
 	if (battery.dcp_policy && !battery.waiting && battery_start_usb_protection(true)) return 25;
 	battery_check_notice();
 	if (!battery.confirmed && !battery.initial_warned && now >= battery.initial_ms) {
@@ -865,10 +923,14 @@ battery_poll(void)
 				battery.chgr = result.chgr;
 			}
 		}
-		if (!error) battery.value[query] = value;
+		if (!error) {
+			battery.value[query] = value;
+			if (query == ACE6_USB_VOLTAGE) battery.vbus_sample_ms = now;
+		}
 		else if (battery.usb_only || !battery_usb_detail(query)) battery.value[query] = -1;
 		if (battery.sdp_qualify && ((query == ACE6_USB_TYPE && (error ||
-		    (value != ACE6_USB_TYPE_SDP && !battery_dcp_type(value)))) ||
+		    (value != ACE6_USB_TYPE_SDP && !battery_dcp_type(value) &&
+		    !(battery.qc2_policy && value == ACE6_USB_TYPE_HVDCP)))) ||
 		    (query == ACE6_USB_SUBTYPE && !battery_supported_type()) ||
 		    (query == ACE6_USB_POWER_ROLE && !error && value == ACE6_USB_REVERSE) ||
 		    (query == ACE6_USB_IN_STATUS && !error && value == 0))) {
@@ -895,7 +957,11 @@ battery_poll(void)
 					    (unsigned long long)now, value, battery.value[ACE6_BATT_STATUS],
 					    battery.value[ACE6_BATT_CHG_EN], battery.value[ACE6_BATT_CAPACITY]);
 				}
-				battery_restart(battery.setting ? now : now + BATT_PERIOD_MS);
+				uint64_t next = battery.setting ? now : now + BATT_PERIOD_MS;
+				if (battery.qc2.verify_high_after_ms > now &&
+				    battery.qc2.verify_high_after_ms < next)
+					next = battery.qc2.verify_high_after_ms;
+				battery_restart(next);
 			} else {
 				if (battery.sdp_qualify) battery_invalidate_charge_status(true);
 				battery_restart(now + 50);
@@ -942,5 +1008,6 @@ const struct ace6_adsp_client ace6_adsp_battery_client = {
 	.enabled = battery_enabled,
 	.start = battery_start,
 	.poll = battery_poll,
+	.quiesce = battery_qc2_quiesce,
 	.stop = battery_stop,
 };

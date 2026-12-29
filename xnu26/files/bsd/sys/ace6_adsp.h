@@ -6,7 +6,8 @@
 
 /* Callbacks run on the ADSP worker. An enabled client may prepare resources
  * before firmware startup. start and poll run with GLINK available. A zero
- * poll interval ends that client. stop drains host I/O before DSP shutdown;
+ * poll interval ends that client. quiesce may complete bounded on-wire operations
+ * during normal return. stop drains host I/O before DSP shutdown;
  * release follows a safe shutdown or unwinds prepare before firmware startup.
  * A failed start cleans up any app-level state before returning. */
 struct ace6_adsp_client {
@@ -14,6 +15,7 @@ struct ace6_adsp_client {
 	bool (*prepare)(void);
 	bool (*start)(void);
 	unsigned (*poll)(void);
+	unsigned (*quiesce)(void);
 	void (*stop)(void);
 	bool (*release)(void);
 };

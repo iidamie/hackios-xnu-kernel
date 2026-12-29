@@ -785,6 +785,8 @@ def main():
                          help='Enable authenticated PLQ110 SDP charging with native protection votes')
     battery.add_argument('--battery-dcp-policy', action='store_true',
                          help='Enable PLQ110 SDP and 5 V DCP charging with stock AICL and protection votes')
+    battery.add_argument('--battery-qc2-policy', action='store_true',
+                         help='Qualify PLQ110 QC 2.0 at fixed 5 V and 9 V')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
@@ -849,7 +851,7 @@ def main():
     require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
-    battery_policy = args.battery_sdp_policy or args.battery_dcp_policy
+    battery_policy = args.battery_sdp_policy or args.battery_dcp_policy or args.battery_qc2_policy
     battery_geni = args.battery_telemetry or args.battery_sdp_qualify or battery_policy
     require(not battery_policy or args.ufs_root, 'PLQ110 charge policy requires the UFS System root')
     require(not (battery_geni or args.battery_gpio) or args.speaker_firmware,
@@ -1078,9 +1080,12 @@ def main():
             require(b'ace6-ufs: PLQ110 charge CV record' in raw and b'ace6-sn28: AP pack authentication' in raw,
                     'kernel lacks PLQ110 CV record or pack authentication')
             mode = 7
-        if args.battery_dcp_policy:
+        if args.battery_dcp_policy or args.battery_qc2_policy:
             require(b'ace6-battery: DCP AICL' in raw, 'kernel lacks PLQ110 DCP AICL')
             mode = 8
+        if args.battery_qc2_policy:
+            require(b'ace6-battery: QC2 VBUS' in raw, 'kernel lacks the PLQ110 QC 2.0 worker')
+            mode = 9
         cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)
