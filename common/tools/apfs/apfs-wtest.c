@@ -19,6 +19,7 @@
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
+ *   apfs-wtest sync-root IMAGE  register nested sync roots, rename and clear them, then reopen the volume
  *
  * Built by tools/apfs/build-wtest.sh from the kernel's own files.
  */
@@ -1401,9 +1402,105 @@ cmd_purge(const char *path)
 	return 0;
 }
 
+static bool
+sync_root_is(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t expected)
+{
+	uint64_t found;
+	int err = apfs_fs_find_sync_root(v, id, include_self, &found);
+
+	if (err || found != expected) {
+		fprintf(stderr, "sync root lookup: inode %llu, errno %d, got %llu, expected %llu\n",
+		    (unsigned long long)id, err, (unsigned long long)found, (unsigned long long)expected);
+		return false;
+	}
+	return true;
+}
+
+static int
+cmd_sync_root(const char *path)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const char attr[] = "sync root test";
+	char readback[sizeof(attr)];
+	uint64_t outer, inner, leaf, found;
+	uint32_t size;
+	struct apfs_fs_inode st;
+	bool changed, orphan;
+	int result = 1;
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	if (apfs_wvol_open(&w, 0, &v) != 0) {
+		goto out;
+	}
+	v.now = 1764400000000000000ULL;
+	if (apfs_fs_mkdir(&v, root, "outer", 0755, &outer) ||
+	    apfs_fs_mkdir(&v, outer, "inner", 0755, &inner) ||
+	    apfs_fs_create(&v, inner, "leaf", 0644, &leaf) ||
+	    apfs_fs_setxattr(&v, inner, "test.syncroot", attr, sizeof(attr), 0) ||
+	    !sync_root_is(&v, leaf, true, 0) ||
+	    apfs_fs_set_sync_root(&v, leaf, true, &changed) != ENOTDIR || changed ||
+	    apfs_fs_set_sync_root(&v, outer, true, &changed) || !changed ||
+	    apfs_fs_set_sync_root(&v, inner, true, &changed) || !changed ||
+	    apfs_fs_set_sync_root(&v, inner, true, &changed) || changed ||
+	    !sync_root_is(&v, inner, true, inner) || !sync_root_is(&v, inner, false, outer) ||
+	    !sync_root_is(&v, leaf, false, inner)) {
+		goto out;
+	}
+	if (apfs_fs_rename(&v, outer, "inner", 5, root, "moved", 5, 0, false, &found) ||
+	    !sync_root_is(&v, inner, false, 0) || !sync_root_is(&v, leaf, false, inner) ||
+	    apfs_wvol_flush(&v) || apfs_w_commit(&w)) {
+		goto out;
+	}
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	if (apfs_wvol_open(&w, 0, &v) || apfs_fs_stat(&v, inner, &st) ||
+	    !(st.internal_flags & APFS_INODE_IS_SYNC_ROOT) || !sync_root_is(&v, leaf, true, inner) ||
+	    apfs_fs_getxattr(&v, inner, "test.syncroot", readback, sizeof(readback), &size) ||
+	    size != sizeof(attr) || memcmp(attr, readback, sizeof(attr)) ||
+	    apfs_fs_set_sync_root(&v, inner, false, &changed) || !changed ||
+	    apfs_fs_set_sync_root(&v, inner, false, &changed) || changed ||
+	    !sync_root_is(&v, inner, true, 0) || !sync_root_is(&v, outer, true, outer) ||
+	    apfs_fs_remove(&v, root, "outer", 5, false, &orphan) || orphan ||
+	    apfs_fs_find_sync_root(&v, outer, true, &found) != ENOENT ||
+	    apfs_wvol_flush(&v) || apfs_w_commit(&w)) {
+		goto out;
+	}
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	if (apfs_wvol_open(&w, 0, &v) || !sync_root_is(&v, leaf, true, 0) ||
+	    apfs_fs_stat(&v, outer, &st) != ENOENT) {
+		goto out;
+	}
+	result = 0;
+	puts("sync-root: persistence, ancestor selection, rename, deletion and idempotence passed");
+out:
+	if (result != 0) {
+		fprintf(stderr, "sync-root test failed (%s)\n", w.why ? w.why : "unexpected filesystem result");
+	}
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "sync-root") == 0) {
+		return cmd_sync_root(argv[2]);
+	}
 	if (argc >= 3 && strcmp(argv[1], "purge") == 0) {
 		return cmd_purge(argv[2]);
 	}

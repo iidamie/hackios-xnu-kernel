@@ -32,6 +32,7 @@ def compile_unit(unit, args, config, database):
         if unit == "bsd/miscfs/apfs/apfs_rw.c":
             # The cached XNU tree can predate the writer's completion API.
             flags.extend(("-include", str(COMMON / "fs/apfs/apfs_w.h")))
+            flags.extend(("-include", str(COMMON / "fs/apfs/apfs_fsw.h")))
     elif unit == "loader_return.c":
         recipe, flags = "osfmk/arm64/loader_return.c", []
     elif unit == "ace6_usb.c":

@@ -92,6 +92,9 @@ struct apfs_fs_inode {
 
 int apfs_fs_stat(struct apfs_wvol *v, uint64_t id, struct apfs_fs_inode *out);
 int apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct apfs_fs_attr *a);
+int apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *changed);
+/* Nearest marked directory along the inode's primary path. Zero if there is none. */
+int apfs_fs_find_sync_root(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t *root);
 
 /* ---- names ---- */
 

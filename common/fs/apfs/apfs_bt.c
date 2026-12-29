@@ -184,7 +184,7 @@ fs_number(const uint8_t *k, uint32_t kl, uint8_t type)
 {
 	switch (type) {
 	case APFS_TYPE_DIR_REC:
-		return kl >= 12 ? (uint64_t)(rd64(k + 8) & 0xffffffffu & ~0x3ffu) : 0;
+		return kl >= 12 ? rd32(k + 8) & ~(uint32_t)APFS_J_DREC_LEN_MASK : 0;
 	case APFS_TYPE_FILE_EXTENT:
 	case APFS_TYPE_SIBLING_LINK:
 		return kl >= 16 ? rd64(k + 8) : 0;

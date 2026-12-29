@@ -1482,6 +1482,9 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_gid, st.group);
 	VATTR_RETURN(vap, va_mode, st.mode & ALLPERMS);
 	VATTR_RETURN(vap, va_flags, st.bsd_flags);
+	if (node->n_type == VDIR) {
+		VATTR_RETURN(vap, va_extflags, (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) ? EF_IS_SYNC_ROOT : 0);
+	}
 	VATTR_RETURN(vap, va_create_time, ts_of(st.btime));
 	VATTR_RETURN(vap, va_access_time, ts_of(st.atime));
 	VATTR_RETURN(vap, va_modify_time, ts_of(st.mtime));
@@ -2057,10 +2060,47 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
  */
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
+#define RW_APFSIOC_SYNC_ROOT_GET_FLAG   _IOR('J', 72, uint32_t)
+#define RW_APFSIOC_SYNC_ROOT_SET_FLAG   _IOW('J', 72, uint32_t)
+#define RW_APFSIOC_GET_SYNC_ROOT_ID     _IOR('J', 74, uint64_t)
+#define RW_APFSIOC_GET_SYNC_ROOT        _IOR('J', 115, uint64_t)
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
 #define RAMFSIOC_SET_GENCOUNT           _IOW('r', 4, uint32_t)
+
+static int
+rw_set_sync_root(struct apfs_rwnode *node, vfs_context_t ctx, bool enabled)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	bool changed;
+	int error;
+
+	if (node->n_type != VDIR) {
+		return ENOTDIR;
+	}
+	rw_lock(rm);
+	error = vfs_isrdonly(rm->rm_mp) ? EROFS : rw_may_change(rm, 0);
+	if (error == 0) {
+		error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	}
+	if (error == 0 && !vfs_context_issuser(ctx) && kauth_cred_getuid(vfs_context_ucred(ctx)) != st.owner) {
+		error = EPERM;
+	}
+	if (error == 0 && (st.bsd_flags & (IMMUTABLE | APPEND))) {
+		error = EPERM;
+	}
+	if (error == 0 && ((st.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0) != enabled) {
+		rw_begin(rm);
+		error = apfs_fs_set_sync_root(&rm->rm_v, node->n_id, enabled, &changed);
+		if (error || changed) {
+			error = rw_changed(rm, error, "setting a sync root");
+		}
+	}
+	rw_unlock(rm);
+	return error;
+}
 
 static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
@@ -2073,6 +2113,29 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	int error;
 
 	switch (ap->a_command) {
+	case RW_APFSIOC_SYNC_ROOT_SET_FLAG:
+		return value == NULL ? EINVAL : rw_set_sync_root(node, ap->a_context, *value != 0);
+	case RW_APFSIOC_SYNC_ROOT_GET_FLAG:
+		if (value == NULL) {
+			return EINVAL;
+		}
+		rw_lock_shared(rm);
+		error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			*value = node->n_type == VDIR && (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0;
+		}
+		return error;
+	case RW_APFSIOC_GET_SYNC_ROOT_ID:
+	case RW_APFSIOC_GET_SYNC_ROOT:
+		if (ap->a_data == NULL) {
+			return EINVAL;
+		}
+		rw_lock_shared(rm);
+		error = (node->n_gone || node->n_orphan) ? ENOENT : apfs_fs_find_sync_root(&rm->rm_v, node->n_id,
+		    ap->a_command == RW_APFSIOC_GET_SYNC_ROOT, (uint64_t *)(void *)ap->a_data);
+		rw_unlock_shared(rm);
+		return error;
 	case RW_APFSIOC_MARK_PURGEABLE:
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:

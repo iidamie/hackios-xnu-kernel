@@ -551,6 +551,66 @@ apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct ap
 	return op_end(v, err);
 }
 
+int
+apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *changed)
+{
+	struct ino i;
+	int err;
+
+	*changed = false;
+	op_begin(v);
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return op_end(v, err);
+	}
+	if (S_TYPE(IV(&i)->mode) != S_DIR) {
+		err = ENOTDIR;
+	} else if (!!(IV(&i)->internal_flags & APFS_INODE_IS_SYNC_ROOT) != enabled) {
+		if (enabled) {
+			IV(&i)->internal_flags |= APFS_INODE_IS_SYNC_ROOT;
+		} else {
+			IV(&i)->internal_flags &= ~(uint64_t)APFS_INODE_IS_SYNC_ROOT;
+		}
+		IV(&i)->change_time = v->now;
+		err = ino_store(v, &i);
+		*changed = err == 0;
+	}
+	ino_free(v, &i);
+	return op_end(v, err);
+}
+
+int
+apfs_fs_find_sync_root(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t *root)
+{
+	*root = 0;
+	for (unsigned depth = 0; depth < 1024; depth++) {
+		struct apfs_fs_inode st;
+		int err;
+
+		if (id < APFS_ROOT_DIR_INO_NUM || id > APFS_OBJ_ID_MASK) {
+			return EIO;
+		}
+		if ((err = apfs_fs_stat(v, id, &st)) != 0) {
+			return depth == 0 ? err : EIO;
+		}
+		if (depth != 0 && S_TYPE(st.mode) != S_DIR) {
+			return EIO;
+		}
+		if ((include_self || depth != 0) && S_TYPE(st.mode) == S_DIR &&
+		    (st.internal_flags & APFS_INODE_IS_SYNC_ROOT)) {
+			*root = id;
+			return 0;
+		}
+		if (id == APFS_ROOT_DIR_INO_NUM || st.parent == APFS_PRIV_DIR_INO_NUM) {
+			return 0;
+		}
+		if (st.parent == id) {
+			return EIO;
+		}
+		id = st.parent;
+	}
+	return ELOOP;
+}
+
 /* ---- directory records ---- */
 
 struct drec {
