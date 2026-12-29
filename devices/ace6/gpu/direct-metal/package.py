@@ -24,6 +24,7 @@ PROJECT = KERNEL.parent
 USERLAND = PROJECT / 'hackios-xnu-userland/userland/src'
 RUNTIME = USERLAND / 'ace6'
 P = runpy.run_path(str(HERE.parent / 'package-turnip-ios26.py'))
+APPLE_SERVICES = runpy.run_path(str(BOARD / 'apple_services.py'))
 RESIDENT = P['WORK'] / 'ace6-23g90-resident'
 FW = Path(os.environ.get('ACE6_DEVICE_INFO', PROJECT / 'device-info')) / 'gpu-android-v1/firmware'
 VT_SOURCE = KERNEL / 'common/userland/userland/src'
@@ -348,7 +349,7 @@ def restore_resident_powerlog(jobs, original, volume):
 
 
 def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test=False, ipa=None,
-                    battery_usage=False):
+                    battery_usage=False, apple_services=()):
     # Existing UFS installations have the original job cache. Use common's
     # bindfs layout so the board job list can be updated with the RAM payload.
     container = P['Container'](system)
@@ -404,6 +405,8 @@ def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test
                         StandardOutPath='/dev/console', StandardErrorPath='/dev/console')
                 if ipa:
                     ipa['add_job'](jobs)
+                if apple_services:
+                    APPLE_SERVICES['stage'](jobs, original, volume, apple_services)
                 content = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY)
             (target / name).write_bytes(content)
         require((target / 'launchd.plist').is_file(), 'missing launchd cache')
@@ -668,7 +671,7 @@ def stage_wifi_test(tree, credentials):
 def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_taps=False,
               shader_cache=False, extended_cache=False, presentation_perf=False, pipeline_cache=False,
               full_perf=False, wifi=None, original=None, wifi_test=None, ipa=None, trace_screenshot=False,
-              vpu_firmware=None, torch=False, ssc_registry=None, battery_usage=False):
+              vpu_firmware=None, torch=False, ssc_registry=None, battery_usage=False, apple_services=()):
     tree = tmp / 'aux'
     tree.mkdir()
     P['extract_auxiliary'](base / 'auxiliary.apfs', tree)
@@ -686,7 +689,7 @@ def auxiliary(base, build, output, tmp, ufs_root=False, tap_script=None, kernel_
     if ufs_root:
         build_ufs_init(tmp, tree / 'sbin/init', shader_cache, extended_cache, presentation_perf, full_perf, bool(wifi))
         stage_job_cache(base / 'system-23g90.apfs', tree, original, tap_args, wifi,
-                        bool(wifi_test), ipa, battery_usage)
+                        bool(wifi_test), ipa, battery_usage, apple_services)
     require(not any('vulkan' in p.name.lower() or 'HakiosMetal' in p.name or p.name == 'rc.gpu'
                     for p in tree.rglob('*')), 'legacy graphics in base auxiliary image')
     keyboard = runpy.run_path(str(BOARD / 'seed-keyboard-ios26.py'))['seed_keyboard'](tree)
@@ -785,6 +788,8 @@ def main():
                          help='Enable authenticated PLQ110 SDP charging with native protection votes')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
+    parser.add_argument('--apple-services', action='append', default=[], choices=APPLE_SERVICES['GROUPS'],
+                        help='Qualify a 23G90 launchd group on UFS Data (repeat to combine groups)')
     parser.add_argument('--ssc-registry', type=Path,
                         help='Local PLQ110 SSC bundle (defaults to inputs/ace6-ssc.bin or the base bundle)')
     parser.add_argument('--wifi-firmware', type=Path, help='PLQ110 firmware and MAC collected by wifi/read-factory.py')
@@ -845,6 +850,7 @@ def main():
     args = parser.parse_args()
     require(not args.ufs_data or args.ufs_root, '--ufs-data requires --ufs-root')
     require(not args.battery_usage or args.ufs_data, '--battery-usage requires the writable UFS Data volume')
+    require(not args.apple_services or args.ufs_data, '--apple-services requires --ufs-data')
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     battery_geni = args.battery_telemetry or args.battery_sdp_qualify or args.battery_sdp_policy
@@ -1116,7 +1122,7 @@ def main():
                                                 args.joint_perf_full,
                                                 (args.wifi_firmware, wifi) if wifi else None, args.original,
                                                 args.wifi_test, ipa, args.trace_screenshot, args.vpu_firmware, torch,
-                                                registry, args.battery_usage)
+                                                registry, args.battery_usage, args.apple_services)
         if AMBIENT_LIBRARY in graphics:
             require(b'TCS3720 HID registry binding' in raw, 'kernel lacks the PLQ110 environment driver')
         for ext in ('.img', '.json'):
@@ -1156,6 +1162,8 @@ def main():
             metadata['video_toolbox'] = 'annibale-iris-v3.5'
         if ipa_files:
             metadata['trollstore'] = ipa_files
+        if args.apple_services:
+            metadata['apple_services'] = sorted(set(args.apple_services))
         if args.tap_script is not None:
             metadata['tap_script_sha256'] = sha(args.tap_script)
             metadata['tap_input_path'] = 'kernel-touch' if args.kernel_taps else 'direct-hid'
