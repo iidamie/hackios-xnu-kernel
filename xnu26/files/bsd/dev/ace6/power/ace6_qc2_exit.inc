@@ -68,7 +68,7 @@ battery_qc2_quiesce(void)
 			battery.qc2_exit.type = sample.value;
 			break;
 		case QC2_EXIT_SUBTYPE:
-			if (!ace6_wired_qc2_type(battery.qc2_exit.type, sample.value))
+			if (!battery_fixed_qc_type(battery.qc2_exit.type, sample.value))
 				return battery_qc2_exit_failed(ENXIO);
 			break;
 		case QC2_EXIT_ROLE:

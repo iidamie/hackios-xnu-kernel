@@ -58,6 +58,8 @@ battery_poll_qc2(uint64_t now)
 		}
 		battery.qc2.waiting = false;
 		connected = battery_check_notice() && connected;
+		if (phase == BATT_QC2_SET && target == 0)
+			hakios_tl("ace6-battery: QC detection request acknowledged\n");
 		if (phase == BATT_QC2_SET && target == ACE6_QC2_HIGH_MV)
 			battery.qc2.verify_high_after_ms = now + QC2_SETTLE_MS;
 		if (!connected || battery.usb_dirty) return battery_qc2_end(now, 0);
@@ -80,7 +82,8 @@ battery_poll_qc2(uint64_t now)
 			battery.qc2.due_ms = now + QC2_SETTLE_MS;
 			break;
 		case BATT_QC2_READ_VBUS:
-			hakios_tl("ace6-battery: QC2 VBUS target_mV=%u measured_uV=%d\n", target, sample.value);
+			hakios_tl("ace6-battery: QC2 VBUS target_mV=%u measured_uV=%d type=%#x subtype=%d\n",
+			    target, sample.value, (unsigned)battery.qc2.input.usb_type, battery.qc2.input.usb_subtype);
 			if (ace6_wired_qc2_rail(sample.value, target)) {
 				battery.qc2.high_verified = target == ACE6_QC2_HIGH_MV;
 				battery.qc2.may_be_high = battery.qc2.high_verified;
@@ -149,7 +152,7 @@ battery_qc2_qualify(const struct ace6_wired_input *input, const struct ace6_wire
     const struct ace6_charge_gauge *gauge, uint64_t now)
 {
 	if (!battery.qc2_policy) return false;
-	const bool qc2 = ace6_wired_qc2_type(input->usb_type, input->usb_subtype);
+	const bool qc2 = input->fixed_qc;
 	const int32_t current_limit = battery.value[ACE6_USB_INPUT_LIMIT];
 	const bool output_on = battery.value[ACE6_BATT_CHG_EN] == 1;
 	if (qc2 && battery.qc2.high_verified) {

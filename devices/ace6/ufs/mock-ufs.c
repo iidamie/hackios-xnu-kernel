@@ -581,7 +581,7 @@ int main(int argc,char **argv) {
         if (!strncmp(argv[i], "battery=", 8)) {
             char *end;
             unsigned long value = strtoul(argv[i] + 8, &end, 10);
-            assert(argv[i][8] && !*end && value <= ACE6_BATTERY_SN28_QC2_POLICY);
+            assert(argv[i][8] && !*end && value <= ACE6_BATTERY_SN28_QC3_COMPAT_POLICY);
             charge_battery_mode = (uint32_t)value;
         } else if (!strcmp(argv[i], "mutex")) use_mutex = true;
         else if (!strcmp(argv[i], "contiguous")) use_dma_batch = 1;
@@ -616,7 +616,8 @@ int main(int argc,char **argv) {
         bool available = ace6_ufs_charge_cv_record(record);
         bool policy = charge_battery_mode == ACE6_BATTERY_SN28_SDP_POLICY ||
             charge_battery_mode == ACE6_BATTERY_SN28_DCP_POLICY ||
-            charge_battery_mode == ACE6_BATTERY_SN28_QC2_POLICY;
+            charge_battery_mode == ACE6_BATTERY_SN28_QC2_POLICY ||
+            charge_battery_mode == ACE6_BATTERY_SN28_QC3_COMPAT_POLICY;
         assert(available == (policy && IS("charge_ok")));
         assert(lun_blocks == 256 && nodes == 1 && plq->ready && list_base() == plq->dma_pa);
         if (available) {

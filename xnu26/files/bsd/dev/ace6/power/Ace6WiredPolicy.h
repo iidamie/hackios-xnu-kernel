@@ -21,7 +21,8 @@ enum ace6_wired_block {
 
 enum {
 	ACE6_USB_TYPE_SDP = 1, ACE6_USB_TYPE_DCP = 2, ACE6_USB_TYPE_BRICK_ID = 9,
-	ACE6_USB_TYPE_HVDCP = 0x80, ACE6_USB_SUBTYPE_QC = 4,
+	ACE6_USB_TYPE_HVDCP = 0x80, ACE6_USB_TYPE_HVDCP_3 = 0x81, ACE6_USB_TYPE_HVDCP_3P5 = 0x82,
+	ACE6_USB_SUBTYPE_QC = 4,
 	ACE6_QC2_TRANSITION_UA = 500000, ACE6_QC2_ICL_UA = 2000000,
 	ACE6_QC2_LOW_MV = 5000, ACE6_QC2_HIGH_MV = 9000,
 	ACE6_QC2_HIGH_MIN_UV = 8000000, ACE6_QC2_HIGH_MAX_UV = 11000000,
@@ -35,6 +36,22 @@ ace6_wired_qc2_type(int32_t type, int32_t subtype)
 {
 	return (type == ACE6_USB_TYPE_HVDCP && (subtype == 0 || subtype == ACE6_USB_SUBTYPE_QC)) ||
 	    ((type == ACE6_USB_TYPE_DCP || type == ACE6_USB_TYPE_BRICK_ID) && subtype == ACE6_USB_SUBTYPE_QC);
+}
+
+static inline bool
+ace6_wired_qc3_type(int32_t type)
+{
+	return type == ACE6_USB_TYPE_HVDCP_3 || type == ACE6_USB_TYPE_HVDCP_3P5;
+}
+
+/* PLQ110's stock ADSP buck HAL routes these raw types through the
+ * fixed-voltage request only with the QC subtype. Its QC 3.0 SET API
+ * rejects continuous targets. */
+static inline bool
+ace6_wired_fixed_qc_type(int32_t type, int32_t subtype, bool qc3_compat)
+{
+	return ace6_wired_qc2_type(type, subtype) ||
+	    (qc3_compat && ace6_wired_qc3_type(type) && subtype == ACE6_USB_SUBTYPE_QC);
 }
 
 static inline bool
@@ -57,7 +74,7 @@ ace6_wired_plain_type(int32_t type, int32_t subtype)
 struct ace6_wired_input {
 	int32_t first_present, last_present, usb_type;
 	int32_t usb_subtype;
-	bool dcp_allowed, qc2_allowed, qc2_high_verified, display_asleep;
+	bool dcp_allowed, fixed_qc, qc2_high_verified, display_asleep;
 	int32_t vbus_uv, port_limit_ua;
 	int32_t temperature_centi, cell_max_mv, soc;
 	int32_t power_role, charger_status;
@@ -220,7 +237,7 @@ ace6_wired_limits(const struct ace6_wired_input *input)
 	 * candidate to a non-PD 5 V connection (Type-C R2.0 Figure 4-38). */
 	enum { SDP_ICL_UA = 500000, DCP_ICL_UA = 2000000, MIN_UV = 4300000, MAX_UV = 5500000 };
 	struct ace6_wired_limits out = { 0 };
-	const bool qc2 = input->qc2_allowed && ace6_wired_qc2_type(input->usb_type, input->usb_subtype);
+	const bool qc2 = input->fixed_qc;
 	const bool qc2_high = qc2 && input->qc2_high_verified;
 	const bool dcp = input->dcp_allowed && (input->usb_type == ACE6_USB_TYPE_DCP ||
 	    input->usb_type == ACE6_USB_TYPE_BRICK_ID) && !qc2;

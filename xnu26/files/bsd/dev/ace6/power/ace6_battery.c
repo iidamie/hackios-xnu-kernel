@@ -118,6 +118,7 @@ static struct {
 	bool dcp_policy, aicl_valid, aicl_waiting;
 	int32_t active_type;
 	bool qc2_policy;
+	bool qc3_compat;
 	struct {
 		enum battery_qc2_phase phase;
 		struct ace6_wired_input input;
@@ -177,7 +178,9 @@ battery_start(void)
 	unsigned mode = ace6_battery_mode();
 	battery.usb_only = ace6_battery_is_sn28(mode);
 	battery.charge_probe = mode == ACE6_BATTERY_SN28_CHARGE_PROBE;
-	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY;
+	battery.qc3_compat = mode == ACE6_BATTERY_SN28_QC3_COMPAT_POLICY;
+	if (battery.qc3_compat) hakios_tl("ace6-battery: QC3 fixed-voltage qualification\n");
+	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY || battery.qc3_compat;
 	battery.dcp_policy = mode == ACE6_BATTERY_SN28_DCP_POLICY || battery.qc2_policy;
 	memset(&battery.qc2, 0, sizeof(battery.qc2));
 	memset(&battery.qc2_exit, 0, sizeof(battery.qc2_exit));
@@ -338,13 +341,19 @@ static void battery_restart(uint64_t deadline_ms);
 static bool battery_check_notice(void);
 
 static bool
+battery_fixed_qc_type(int32_t type, int32_t subtype)
+{
+	return battery.qc2_policy && ace6_wired_fixed_qc_type(type, subtype, battery.qc3_compat);
+}
+
+static bool
 battery_supported_type(void)
 {
 	int32_t type = battery.value[ACE6_USB_TYPE];
 	int32_t subtype = battery.value[ACE6_USB_SUBTYPE];
 	if (!battery.dcp_policy) return type == ACE6_USB_TYPE_SDP;
 	return ace6_wired_plain_type(type, subtype) ||
-	    (battery.qc2_policy && ace6_wired_qc2_type(type, subtype));
+	    battery_fixed_qc_type(type, subtype);
 }
 
 static bool
@@ -393,8 +402,7 @@ battery_schedule_sdp_plan(const struct ace6_wired_input *input,
 		return;
 	}
 	struct ace6_wired_limits effective = *limits;
-	const bool adjustable_icl = battery_dcp_type(input->usb_type) ||
-	    (input->qc2_allowed && ace6_wired_qc2_type(input->usb_type, input->usb_subtype));
+	const bool adjustable_icl = battery_dcp_type(input->usb_type) || input->fixed_qc;
 	if (adjustable_icl) {
 		effective.icl_ua = battery.aicl_valid && battery.aicl_target_ua == limits->icl_ua ?
 		    battery.aicl_result_ua : 500000;
@@ -609,9 +617,8 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.usb_type = battery.value[ACE6_USB_TYPE],
 		.usb_subtype = battery.dcp_policy ? battery.value[ACE6_USB_SUBTYPE] : 0,
 		.dcp_allowed = battery.dcp_policy,
-		.qc2_allowed = battery.qc2_policy,
-		.qc2_high_verified = battery.qc2.high_verified &&
-		    ace6_wired_qc2_type(battery.value[ACE6_USB_TYPE], battery.value[ACE6_USB_SUBTYPE]),
+		.fixed_qc = battery_fixed_qc_type(battery.value[ACE6_USB_TYPE], battery.value[ACE6_USB_SUBTYPE]),
+		.qc2_high_verified = battery.qc2.high_verified,
 		.display_asleep = !__atomic_load_n(&display_on, __ATOMIC_ACQUIRE),
 		.vbus_uv = battery.value[ACE6_USB_VOLTAGE],
 		.port_limit_ua = battery.value[ACE6_USB_PORT_LIMIT],
@@ -676,7 +683,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		if (limits.blocked & (ACE6_WIRED_CONNECTOR | ACE6_WIRED_DISCHARGE | ACE6_WIRED_SINK))
 			ace6_charge_stop_vote(&votes, ACE6_CHARGE_VOTE_DISABLE, true);
 		input.votes_allow = ace6_charge_votes_allow(&votes);
-		const bool qc2 = input.qc2_allowed && ace6_wired_qc2_type(input.usb_type, input.usb_subtype);
+		const bool qc2 = input.fixed_qc;
 		/* A notification during SET requires a new coherent qualification.
 		 * Only accept the pending raise after settle, at the transition ICL. */
 		if (qc2 && battery.qc2.verify_high_after_ms && battery.vbus_sample_ms >= battery.qc2.verify_high_after_ms &&
@@ -689,7 +696,8 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 			 * Recalculate the same ICL vote now that the rail is qualified. */
 			ace6_charge_min_vote(&votes, ACE6_CHARGE_VOTE_ICL, ACE6_QC2_ICL_UA);
 			input.votes_allow = ace6_charge_votes_allow(&votes);
-			hakios_tl("ace6-battery: QC2 VBUS target_mV=9000 measured_uV=%d after USB event\n", input.vbus_uv);
+			hakios_tl("ace6-battery: QC2 VBUS target_mV=9000 measured_uV=%d type=%#x subtype=%d after USB event\n",
+			    input.vbus_uv, (unsigned)input.usb_type, input.usb_subtype);
 		}
 		limits = ace6_wired_limits(&input);
 		if (qc2 && (battery.qc2.low_failed ||
@@ -930,7 +938,8 @@ battery_poll(void)
 		else if (battery.usb_only || !battery_usb_detail(query)) battery.value[query] = -1;
 		if (battery.sdp_qualify && ((query == ACE6_USB_TYPE && (error ||
 		    (value != ACE6_USB_TYPE_SDP && !battery_dcp_type(value) &&
-		    !(battery.qc2_policy && value == ACE6_USB_TYPE_HVDCP)))) ||
+		    !(battery.qc2_policy && value == ACE6_USB_TYPE_HVDCP) &&
+		    !(battery.qc3_compat && ace6_wired_qc3_type(value))))) ||
 		    (query == ACE6_USB_SUBTYPE && !battery_supported_type()) ||
 		    (query == ACE6_USB_POWER_ROLE && !error && value == ACE6_USB_REVERSE) ||
 		    (query == ACE6_USB_IN_STATUS && !error && value == 0))) {

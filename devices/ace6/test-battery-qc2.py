@@ -1,4 +1,4 @@
-"""Exercise QC 2.0 through the production PMIC worker."""
+"""Exercise fixed-voltage QC through the production PMIC worker."""
 from pathlib import Path
 import runpy
 

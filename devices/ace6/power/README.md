@@ -273,3 +273,12 @@ the qualified 9 V AICL budget. The profile retains the normal protection
 sequence, stock QC temperature/gearing votes and 5 V rollback with independent readback at
 normal exit when the QC source remains attached. QC 3.0, 12 V, and protocol
 arbitration with VOOC, SVOOC or UFCS are outside this profile.
+
+### QC 3.0 adapter development profile
+
+`--battery-qc3-compat` selects mode 10. In addition to the mode 9 inputs,
+it accepts a raw HVDCP_3 or HVDCP_3P5 report with stock QC subtype 4.
+The OnePlus ADSP buck HAL uses the same fixed-voltage requests for these
+adapters. Mode 10 retains the 500 mA transition check, measured VBUS,
+protection votes, AICL and verified 5 V rollback. Continuous voltage
+control requires a confirmed PLQ110 firmware interface.
