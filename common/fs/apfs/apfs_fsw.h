@@ -80,6 +80,13 @@ struct apfs_fs_attr {
 	uint64_t mtime, atime, ctime, btime;    /* nanoseconds since 1970 */
 };
 
+/* BSD inode bits and decmpfs payload used by FPFS. */
+#define APFS_BSD_DATALESS        0x40000000u
+#define APFS_BSD_COMPRESSED      0x00000020u
+#define APFS_DATALESS_FLAGS      (APFS_BSD_DATALESS | APFS_BSD_COMPRESSED)
+#define APFS_DATALESS_FILE_TYPE  0x80000001u
+#define APFS_DATALESS_MAX_ATTR   3802u
+
 /* What an inode says */
 struct apfs_fs_inode {
 	uint64_t id, parent, stream;
@@ -87,12 +94,18 @@ struct apfs_fs_inode {
 	uint32_t owner, group, bsd_flags, pclass, gencount, docid, rdev;
 	int32_t  nlink;         /* a directory: its children */
 	uint64_t btime, mtime, ctime, atime, internal_flags;
-	uint64_t size, alloced, sparse;
+	uint64_t size, alloced, sparse; /* local stream, including during backfill */
+	uint64_t dataless_size;        /* advertised size while APFS_BSD_DATALESS is set */
 	char     name[256];     /* the primary link's */
 };
 
 int apfs_fs_stat(struct apfs_wvol *v, uint64_t id, struct apfs_fs_inode *out);
 int apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct apfs_fs_attr *a);
+/* SET stages an empty, singly linked regular file. UNSET publishes its local stream. */
+int apfs_fs_set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len, bool *changed);
+int apfs_fs_unset_dataless(struct apfs_wvol *v, uint64_t id, bool *changed);
+/* Move the local data stream of a temporary regular file into an empty placeholder. */
+int apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *size);
 int apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *changed);
 /* Nearest marked directory along the inode's primary path. Zero if there is none. */
 int apfs_fs_find_sync_root(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t *root);

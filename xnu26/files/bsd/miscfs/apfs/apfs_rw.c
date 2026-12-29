@@ -42,6 +42,7 @@
  * tries, and leaves the pages dirty for another round when it is held, as ramfs does.
  */
 
+#include <IOKit/IOBSD.h>
 #include <kern/assert.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -51,6 +52,7 @@
 #include <os/atomic_private.h>
 #include <mach/vm_param.h>
 #include <sys/attr.h>
+#include <sys/attr_private.h>
 #include <sys/buf.h>
 #include <sys/content_protection.h>
 #include <sys/dirent.h>
@@ -145,6 +147,10 @@ struct apfs_rwnode {
 	uint32_t             n_vid;
 	uint64_t             n_write_bytes, n_file_bytes;
 	uint32_t             n_writer_state;
+	uint32_t             n_data_state; /* atomic local I/O count and FPFS state */
+	bool                 n_resolving;  /* resolver state under rm_nlock */
+	uint32_t             n_resolver_waiters;
+	int                  n_resolver_error;
 	char                 n_first_writer[32];
 	uint32_t             n_state;
 	bool                 n_orphan;          /* its last name gone while it had this vnode: purged when that goes */
@@ -162,6 +168,12 @@ struct apfs_rwnode {
 };
 #define N_CREATING      0x1
 #define N_WANTED        0x2
+#define RW_DATA_TRANSITION (1u << 31)
+#define RW_DATALESS        (1u << 30)
+#define RW_DATA_MAP_SEEN    (1u << 29)
+#define RW_DATA_IO_MASK    (RW_DATA_MAP_SEEN - 1)
+
+_Static_assert(APFS_BSD_DATALESS == SF_DATALESS && APFS_BSD_COMPRESSED == UF_COMPRESSED, "BSD inode flags");
 
 #define RM(mp)  ((struct apfs_rwmount *)vfs_fsprivate(mp))
 #define NODE(vp) ((struct apfs_rwnode *)vnode_fsnode(vp))
@@ -441,6 +453,119 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 	if (error == 0 && (rm->rm_w.ndirty > APFS_RW_DIRTY_MAX || apfs_w_queues_full(&rm->rm_w))) {
 		rm->rm_commit_now = true;
 		wakeup(&rm->rm_dirty);          /* (the committer: now, whatever the age) */
+	}
+	return error;
+}
+
+/*
+ * Hold a data operation across UBC without taking the mount lock. The SET
+ * and UNSET paths can start a transition only when the count is zero.
+ */
+static int
+rw_data_hold(struct apfs_rwnode *node, uint32_t *state)
+{
+	uint32_t old = os_atomic_load(&node->n_data_state, acquire);
+
+	for (;;) {
+		if ((old & RW_DATA_TRANSITION) || (old & RW_DATA_IO_MASK) == RW_DATA_IO_MASK) {
+			return EBUSY;
+		}
+		if (os_atomic_cmpxchgv(&node->n_data_state, old, old + 1, &old, acquire)) {
+			*state = old;
+			return 0;
+		}
+	}
+}
+
+static int
+rw_data_transition_start(struct apfs_rwnode *node, uint32_t *state)
+{
+	uint32_t old = os_atomic_load(&node->n_data_state, acquire);
+
+	if ((old & (RW_DATA_TRANSITION | RW_DATA_IO_MASK)) != 0 ||
+	    !os_atomic_cmpxchg(&node->n_data_state, old, old | RW_DATA_TRANSITION, acq_rel)) {
+		return EBUSY;
+	}
+	*state = old;
+	return 0;
+}
+
+static void
+rw_data_drop(struct apfs_rwnode *node)
+{
+	os_atomic_dec(&node->n_data_state, release);
+}
+
+/*
+ * Share a request among concurrent faults on this vnode. The resolver may
+ * reenter this filesystem, so neither mount lock is held across the upcall.
+ */
+static int
+rw_resolve_data(vnode_t vp, uint64_t op)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	int error = 0;
+
+	lck_mtx_lock(&rm->rm_nlock);
+	if (node->n_resolving) {
+		node->n_resolver_waiters++;
+		while (node->n_resolving && error == 0) {
+			error = msleep(&node->n_resolving, &rm->rm_nlock, PINOD | PCATCH, "apfs-rw-dataless", NULL);
+		}
+		node->n_resolver_waiters--;
+		if (error == 0) {
+			error = node->n_resolver_error;
+		}
+	} else if (node->n_resolver_waiters != 0) {
+		error = node->n_resolver_error;
+	} else if (os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS) {
+		node->n_resolving = true;
+		lck_mtx_unlock(&rm->rm_nlock);
+		/* This filesystem publishes the whole file, so request an unknown range. */
+		error = vfs_materialize_file(vp, op, -1, -1);
+		lck_mtx_lock(&rm->rm_nlock);
+		node->n_resolver_error = error;
+		node->n_resolving = false;
+		wakeup(&node->n_resolving);
+	}
+	lck_mtx_unlock(&rm->rm_nlock);
+	return error;
+}
+
+static int
+rw_data_enter(vnode_t vp, uint64_t op, vfs_context_t ctx)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	uint32_t state;
+	int error = rw_data_hold(node, &state);
+
+	if (error || !(state & RW_DATALESS)) {
+		return error;
+	}
+	/* XNU allows the resolver to fill/truncate its local data stream without recursion. */
+	error = vfs_context_dataless_materialization_is_prevented(ctx);
+	if (error == EJUSTRETURN && (op == NAMESPACE_HANDLER_WRITE_OP || op == NAMESPACE_HANDLER_TRUNCATE_OP)) {
+		return 0;
+	}
+	rw_data_drop(node);
+	if (error != 0) {
+		return error == EJUSTRETURN ? EBADF : error;
+	}
+
+	error = rw_resolve_data(vp, op);
+	if (error != 0) {
+		return error;
+	}
+	if ((error = rw_data_hold(node, &state)) != 0) {
+		return error;
+	}
+	rw_lock_shared(rm);
+	error = (node->n_gone || node->n_orphan) ? ESTALE : (state & RW_DATALESS) ? ENODATA : 0;
+	rw_unlock_shared(rm);
+	if (error != 0) {
+		rw_data_drop(node);
 	}
 	return error;
 }
@@ -743,6 +868,7 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		node->n_mount = rm;
 		node->n_id = id;
 		node->n_type = vtype_of(st.mode);
+		node->n_data_state = (st.bsd_flags & APFS_BSD_DATALESS) ? RW_DATALESS : 0;
 		node->n_state = N_CREATING;
 		node->n_next = rm->rm_hash[id & (APFS_RW_HASH - 1)];
 		rm->rm_hash[id & (APFS_RW_HASH - 1)] = node;
@@ -765,6 +891,10 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 		uint64_t t0 = mach_absolute_time();
 
 		error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &param, &vp);
+		if (error == 0 && node->n_type == VREG) {
+			/* XNU dispatches F_MOVEDATAEXTENTS only for APFS and HFS vnodes. */
+			vnode_settag(vp, VT_APFS);
+		}
 		rm->rm_t_vcreate += rw_us(t0);
 		rm->rm_n_vcreate++;
 	}
@@ -871,7 +1001,7 @@ rw_attr_from(struct vnode_attr *vap, enum vtype type, uint32_t dir_pclass, struc
 		VATTR_SET_SUPPORTED(vap, va_gid);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
-		a->bsd_flags = vap->va_flags & ~(uint32_t)UF_COMPRESSED;
+		a->bsd_flags = vap->va_flags & ~(uint32_t)(UF_COMPRESSED | SF_DATALESS);
 		mask |= APFS_SET_FLAGS;
 		VATTR_SET_SUPPORTED(vap, va_flags);
 	}
@@ -1178,8 +1308,15 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 	if ((error = rw_may_change(rm, 0)) != 0 || (error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0) {
 		goto out;
 	}
-	if (src->n_type == VREG && (error = rw_may_change(rm, (st.alloced - st.sparse) / 4096)) != 0) {
-		goto out;
+	if (src->n_type == VREG) {
+		if ((error = rw_may_change(rm, (st.alloced - st.sparse) / 4096)) != 0 ||
+		    (error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0) {
+			goto out;
+		}
+		if (st.bsd_flags & APFS_BSD_DATALESS) {
+			error = ENODATA;
+			goto out;
+		}
 	}
 	if (target != NULL && (error = apfs_fs_readlink(&rm->rm_v, src->n_id, target, MAXPATHLEN - 1, &tlen)) != 0) {
 		goto out;
@@ -1457,7 +1594,7 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 		alloc = 4096;
 	} else if (node->n_type == VREG) {
 		/* (the page cache's size: ahead of the inode's for the length of a write) */
-		size = MAX(st.size, (uint64_t)ubc_getsize(vp));
+		size = (st.bsd_flags & SF_DATALESS) ? st.dataless_size : MAX(st.size, (uint64_t)ubc_getsize(vp));
 		alloc = st.alloced - st.sparse;
 	} else {
 		size = st.size;
@@ -1537,6 +1674,10 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		if (node->n_type != VREG) {
 			return EINVAL;
 		}
+		error = rw_data_enter(vp, NAMESPACE_HANDLER_TRUNCATE_OP, ap->a_context);
+		if (error) {
+			return error;
+		}
 		old = (uint64_t)ubc_getsize(vp);
 		if (size < old) {
 			/* the pages past the new end go first (their blocks are given back below) */
@@ -1549,11 +1690,12 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 			map_drop(rm, node);
 		}
 		rw_unlock(rm);
+		if (error == 0 && size > old) {
+			(void)ubc_setsize(vp, (off_t)size);
+		}
+		rw_data_drop(node);
 		if (error) {
 			return error;
-		}
-		if (size > old) {
-			(void)ubc_setsize(vp, (off_t)size);
 		}
 		VATTR_SET_SUPPORTED(vap, va_data_size);
 	}
@@ -1573,8 +1715,8 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 		VATTR_SET_SUPPORTED(vap, va_gid);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
-		/* (UF_COMPRESSED is not kept: a file here is never compressed, and the flag would make it read as empty) */
-		a.bsd_flags = vap->va_flags & ~(uint32_t)UF_COMPRESSED;
+		/* The FPFS ioctls own the dataless and compression bits. */
+		a.bsd_flags = vap->va_flags & ~(uint32_t)(UF_COMPRESSED | SF_DATALESS);
 		mask |= APFS_SET_FLAGS;
 		VATTR_SET_SUPPORTED(vap, va_flags);
 	}
@@ -1630,6 +1772,7 @@ static int
 apfs_rw_read(struct vnop_read_args *ap)
 {
 	vnode_t vp = ap->a_vp;
+	int error;
 
 	if (vnode_isdir(vp)) {
 		return EISDIR;
@@ -1637,7 +1780,15 @@ apfs_rw_read(struct vnop_read_args *ap)
 	if (!vnode_isreg(vp) || uio_offset(ap->a_uio) < 0) {
 		return EINVAL;
 	}
-	return cluster_read(vp, ap->a_uio, ubc_getsize(vp), ap->a_ioflag);
+	if (uio_resid(ap->a_uio) == 0) {
+		return 0;
+	}
+	error = rw_data_enter(vp, NAMESPACE_HANDLER_READ_OP, ap->a_context);
+	if (error == 0) {
+		error = cluster_read(vp, ap->a_uio, ubc_getsize(vp), ap->a_ioflag);
+		rw_data_drop(NODE(vp));
+	}
+	return error;
 }
 
 static int
@@ -1659,6 +1810,10 @@ apfs_rw_write(struct vnop_write_args *ap)
 	if (uio_resid(uio) == 0) {
 		return 0;
 	}
+	error = rw_data_enter(vp, NAMESPACE_HANDLER_WRITE_OP, ap->a_context);
+	if (error != 0) {
+		return error;
+	}
 	rw_lock(rm);
 	error = rm->rm_broken ? EROFS : (node->n_gone ? ENOENT : 0);
 	if (error == 0 && apfs_w_space(&rm->rm_w) < APFS_RW_RESERVE + (uint64_t)uio_resid(uio) / 4096 + 1) {
@@ -1666,6 +1821,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	}
 	rw_unlock(rm);
 	if (error) {
+		rw_data_drop(node);
 		return error;
 	}
 	size = ubc_getsize(vp);
@@ -1708,6 +1864,7 @@ apfs_rw_write(struct vnop_write_args *ap)
 	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
 		error = cluster_push(vp, IO_SYNC);
 	}
+	rw_data_drop(node);
 	return error;
 }
 
@@ -1825,14 +1982,25 @@ static int
 apfs_rw_pagein(struct vnop_pagein_args *ap)
 {
 	vnode_t vp = ap->a_vp;
+	struct apfs_rwnode *node = NODE(vp);
+	uint32_t state;
+	int error = vnode_isreg(vp) ? rw_data_hold(node, &state) : EINVAL;
 
-	if (!vnode_isreg(vp)) {
-		if (!(ap->a_flags & UPL_NOCOMMIT) && ap->a_pl != NULL) {
-			ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size, UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
+	if (error == 0) {
+		/* Pager callbacks cannot wait on userspace. mmap checks before entering VM. */
+		if (!(state & RW_DATALESS)) {
+			error = cluster_pagein(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size,
+			    ubc_getsize(vp), ap->a_flags);
+			rw_data_drop(node);
+			return error;
 		}
-		return EINVAL;
+		rw_data_drop(node);
+		error = ENODATA;
 	}
-	return cluster_pagein(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size, ubc_getsize(vp), ap->a_flags);
+	if (!(ap->a_flags & UPL_NOCOMMIT) && ap->a_pl != NULL) {
+		ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size, UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
+	}
+	return error;
 }
 
 /* Updates through a writable mapping do not go through VNOP_WRITE. */
@@ -1938,6 +2106,21 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 		return rw_commit(rm, false);
 	}
 	return 0;
+}
+
+static int
+apfs_rw_mmap_check(struct vnop_mmap_check_args *ap)
+{
+	int error = rw_data_enter(ap->a_vp, NAMESPACE_HANDLER_READ_OP, ap->a_context);
+
+	if (error == 0) {
+		struct apfs_rwnode *node = NODE(ap->a_vp);
+
+		/* VM installs the mapping after this callback. Avoid staging across that window. */
+		os_atomic_or(&node->n_data_state, RW_DATA_MAP_SEEN, relaxed);
+		rw_data_drop(node);
+	}
+	return error;
 }
 
 static int
@@ -2101,6 +2284,14 @@ _Static_assert(__builtin_offsetof(struct rw_apfs_dir_stats, stats.entries) == 0x
 _Static_assert(__builtin_offsetof(struct rw_apfs_dir_stats, stats.bytes) == 0x18, "23G90 size offset");
 _Static_assert(__builtin_offsetof(struct rw_apfs_dir_stats, stats.generation) == 0x20, "23G90 generation offset");
 
+struct rw_apfs_dataless_req {
+	uint64_t address;
+	uint64_t length;
+};
+_Static_assert(sizeof(struct rw_apfs_dataless_req) == 16, "23G90 dataless ioctl ABI");
+
+#define RW_APFSIOC_SET_DATALESS         _IOW('J', 57, struct rw_apfs_dataless_req)
+#define RW_APFSIOC_UNSET_DATALESS       _IOW('J', 122, uint32_t)
 #define RW_APFSIOC_MAINTAIN_DIR_STATS   _IOW('J', 2, uint64_t)
 #define RW_APFSIOC_GET_DIR_STATS        _IOWR('J', 32, struct rw_apfs_dir_stats)
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
@@ -2180,6 +2371,171 @@ rw_enable_dir_stats(struct apfs_rwnode *node, vfs_context_t ctx)
 }
 
 static int
+rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_req *req)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	void *payload = NULL;
+	uint32_t state;
+	bool changed = false;
+	int error;
+
+	if (vfs_isrdonly(rm->rm_mp)) {
+		return EROFS;
+	}
+	if (!IOTaskHasEntitlement(vfs_context_task(ctx), "com.apple.private.vfs.dataless-manipulation")) {
+		return EPERM;
+	}
+	if (node->n_type != VREG) {
+		return node->n_type == VDIR ? ENOTSUP : EINVAL;
+	}
+	if ((error = vnode_authorize(vp, NULLVP, KAUTH_VNODE_WRITE_DATA, ctx)) != 0) {
+		return error;
+	}
+	if (req != NULL) {
+		if (req->address == 0 || req->length < sizeof(struct apfs_decmpfs_disk_header) ||
+		    req->length > APFS_DATALESS_MAX_ATTR) {
+			return EINVAL;
+		}
+		payload = kalloc_data(req->length, Z_WAITOK);
+		if (payload == NULL) {
+			return ENOMEM;
+		}
+		if ((error = copyin((user_addr_t)req->address, payload, req->length)) != 0) {
+			goto out;
+		}
+	}
+
+	if ((error = rw_data_transition_start(node, &state)) != 0) {
+		goto out;
+	}
+	/* SET stages an empty inode. In-place backfill is flushed before publishing UNSET. */
+	if (payload != NULL && !(state & RW_DATALESS) &&
+	    ((state & RW_DATA_MAP_SEEN) || ubc_getsize(vp) != 0 || ubc_is_mapped(vp, NULL))) {
+		error = EBUSY;
+		goto end_transition;
+	}
+	if (payload == NULL && (state & RW_DATALESS) && ubc_getsize(vp) != 0) {
+		error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+		if (error) {
+			goto end_transition;
+		}
+	}
+	rw_lock(rm);
+	if ((error = rw_may_change(rm, 0)) == 0) {
+		error = node->n_gone || node->n_orphan ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	}
+	if (error == 0 && (st.bsd_flags & (IMMUTABLE | APPEND))) {
+		error = EPERM;
+	}
+	if (error == 0) {
+		rw_begin(rm);
+		error = payload != NULL ? apfs_fs_set_dataless(&rm->rm_v, node->n_id, payload, (uint32_t)req->length, &changed) :
+		    apfs_fs_unset_dataless(&rm->rm_v, node->n_id, &changed);
+		if (changed) {
+			state = (state & RW_DATA_MAP_SEEN) | (payload != NULL ? RW_DATALESS : 0);
+			map_drop(rm, node);
+			rw_mark_dirty(rm);
+		} else if (error == EIO) {
+			error = rw_changed(rm, error, "changing dataless state");
+		}
+	}
+	rw_unlock(rm);
+end_transition:
+	os_atomic_store(&node->n_data_state, state, release);
+out:
+	if (payload != NULL) {
+		kfree_data(payload, req->length);
+	}
+	return error;
+}
+
+static int
+apfs_rw_exchange(struct vnop_exchange_args *ap)
+{
+	vnode_t fvp = ap->a_fvp, tvp = ap->a_tvp;
+	struct apfs_rwnode *src = NODE(fvp), *dst = NODE(tvp);
+	struct apfs_rwmount *rm = src->n_mount;
+	struct apfs_fs_inode from, to;
+	uint32_t src_state, dst_state;
+	uint64_t size = 0;
+	off_t old_size;
+	int error;
+
+	/* XNU's F_MOVEDATAEXTENTS already checked privilege and write access to both vnodes. */
+	if (ap->a_options != FSOPT_EXCHANGE_DATA_ONLY || src == dst || rm != dst->n_mount ||
+	    src->n_type != VREG || dst->n_type != VREG) {
+		return ENOTSUP;
+	}
+	if (vfs_isrdonly(rm->rm_mp)) {
+		return EROFS;
+	}
+	if ((error = rw_data_transition_start(src, &src_state)) != 0) {
+		return error;
+	}
+	if ((error = rw_data_transition_start(dst, &dst_state)) != 0) {
+		goto release_src;
+	}
+	old_size = ubc_getsize(fvp);
+	if ((src_state & RW_DATALESS) || !(dst_state & RW_DATALESS)) {
+		error = ENOTSUP;
+		goto release_dst;
+	}
+	if (((src_state | dst_state) & RW_DATA_MAP_SEEN) || ubc_is_mapped(fvp, NULL) ||
+	    ubc_is_mapped(tvp, NULL) || ubc_getsize(tvp) != 0) {
+		error = EBUSY;
+		goto release_dst;
+	}
+	if (old_size != 0) {
+		error = ubc_msync(fvp, 0, old_size, NULL, UBC_PUSHDIRTY | UBC_SYNC);
+		if (error != 0) {
+			goto release_dst;
+		}
+		error = ubc_setsize_ex(fvp, 0, 0);
+		if (error != 0) {
+			(void)ubc_setsize(fvp, old_size);
+			goto release_dst;
+		}
+	}
+	rw_lock(rm);
+	if ((error = rw_may_change(rm, 0)) == 0) {
+		error = src->n_gone || dst->n_gone || dst->n_orphan ? ENOENT : apfs_fs_stat(&rm->rm_v, src->n_id, &from);
+	}
+	if (error == 0) {
+		error = apfs_fs_stat(&rm->rm_v, dst->n_id, &to);
+	}
+	if (error == 0 && ((from.bsd_flags | to.bsd_flags) & (IMMUTABLE | APPEND))) {
+		error = EPERM;
+	}
+	if (error == 0 && from.size != (uint64_t)old_size) {
+		error = EBUSY;
+	}
+	if (error == 0) {
+		rw_begin(rm);
+		error = apfs_fs_move_dataless(&rm->rm_v, src->n_id, dst->n_id, &size);
+		if (error == 0) {
+			map_drop(rm, src);
+			map_drop(rm, dst);
+			rw_mark_dirty(rm);
+		} else if (error == EIO) {
+			error = rw_changed(rm, error, "moving dataless content");
+		}
+	}
+	rw_unlock(rm);
+	if (error == 0) {
+		(void)ubc_setsize(tvp, (off_t)size);
+	} else if (old_size != 0) {
+		(void)ubc_setsize(fvp, old_size);
+	}
+release_dst:
+	os_atomic_store(&dst->n_data_state, dst_state, release);
+release_src:
+	os_atomic_store(&src->n_data_state, src_state, release);
+	return error;
+}
+
+static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 {
 	struct apfs_rwnode *node = NODE(ap->a_vp);
@@ -2190,6 +2546,12 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	int error;
 
 	switch (ap->a_command) {
+	case RW_APFSIOC_SET_DATALESS:
+		return ap->a_data == NULL ? EINVAL :
+		    rw_change_dataless(ap->a_vp, ap->a_context, (const struct rw_apfs_dataless_req *)(const void *)ap->a_data);
+	case RW_APFSIOC_UNSET_DATALESS:
+		/* The 23G90 handler consumes the ioctl envelope but ignores this word. */
+		return ap->a_data == NULL ? EINVAL : rw_change_dataless(ap->a_vp, ap->a_context, NULL);
 	case RW_APFSIOC_MAINTAIN_DIR_STATS:
 		/* The legacy enable request takes a uint64_t; 23G90 callers pass zero. */
 		return ap->a_data == NULL ? EINVAL : rw_enable_dir_stats(node, ap->a_context);
@@ -2471,6 +2833,11 @@ apfs_rw_removexattr(struct vnop_removexattr_args *ap)
 	if (strcmp(ap->a_name, APFS_SYMLINK_EA_NAME) == 0) {
 		return ENOATTR;
 	}
+	if ((ap->a_options & XATTR_SHOWCOMPRESSION) && strcmp(ap->a_name, APFS_DECMPFS_XATTR_NAME) == 0 &&
+	    (os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS)) {
+		/* FileProvider also publishes a backfill by removing the compression attribute. */
+		return rw_change_dataless(ap->a_vp, ap->a_context, NULL);
+	}
 	rw_lock(rm);
 	if ((error = rw_may_change(rm, 0)) == 0) {
 		rw_begin(rm);
@@ -2562,6 +2929,7 @@ static const struct vnodeopv_entry_desc apfs_rw_vnodeop_entries[] = {
 	{ .opve_op = &vnop_read_desc, .opve_impl = (VOPFUNC)apfs_rw_read },
 	{ .opve_op = &vnop_write_desc, .opve_impl = (VOPFUNC)apfs_rw_write },
 	{ .opve_op = &vnop_ioctl_desc, .opve_impl = (VOPFUNC)apfs_rw_ioctl },
+	{ .opve_op = &vnop_exchange_desc, .opve_impl = (VOPFUNC)apfs_rw_exchange },
 	{ .opve_op = &vnop_fsync_desc, .opve_impl = (VOPFUNC)apfs_rw_fsync },
 	{ .opve_op = &vnop_remove_desc, .opve_impl = (VOPFUNC)apfs_rw_remove },
 	{ .opve_op = &vnop_link_desc, .opve_impl = (VOPFUNC)apfs_rw_link },
@@ -2576,6 +2944,7 @@ static const struct vnodeopv_entry_desc apfs_rw_vnodeop_entries[] = {
 	{ .opve_op = &vnop_inactive_desc, .opve_impl = (VOPFUNC)apfs_rw_inactive },
 	{ .opve_op = &vnop_reclaim_desc, .opve_impl = (VOPFUNC)apfs_rw_reclaim },
 	{ .opve_op = &vnop_pathconf_desc, .opve_impl = (VOPFUNC)apfs_rw_pathconf },
+	{ .opve_op = &vnop_mmap_check_desc, .opve_impl = (VOPFUNC)apfs_rw_mmap_check },
 	{ .opve_op = &vnop_mmap_desc, .opve_impl = (VOPFUNC)apfs_rw_mmap },
 	{ .opve_op = &vnop_mnomap_desc, .opve_impl = (VOPFUNC)apfs_rw_mnomap },
 	{ .opve_op = &vnop_pagein_desc, .opve_impl = (VOPFUNC)apfs_rw_pagein },

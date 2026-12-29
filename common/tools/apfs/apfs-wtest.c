@@ -19,6 +19,7 @@
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
+ *   apfs-wtest dataless IMAGE   check staging, partial backfill, publication and reopen
  *   apfs-wtest dir-stats IMAGE  check maintained FPFS totals and generation across mutations and reopen
  *   apfs-wtest sync-root IMAGE  register nested sync roots, rename and clear them, then reopen the volume
  *
@@ -1713,9 +1714,177 @@ out:
 	return result;
 }
 
+static int
+cmd_dataless(const char *path)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const char contents[] = "downloaded content";
+	struct apfs_decmpfs_disk_header header = {
+		.compression_magic = APFS_DECMPFS_MAGIC,
+		.compression_type = APFS_DATALESS_FILE_TYPE,
+		.uncompressed_size = sizeof(contents)
+	};
+	uint8_t payload[sizeof(header) + 4], xattr[sizeof(payload)];
+	char data[sizeof(contents)];
+	struct apfs_fs_inode st;
+	struct apfs_fs_attr flags = {.bsd_flags = APFS_DATALESS_FLAGS};
+	uint64_t file, sparse, empty, staged, offline, downloads, temp;
+	uint64_t got, generation, before, moved, block, from_block, run;
+	uint32_t len;
+	bool changed;
+	int result = 1;
+
+#define DATALESS_CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "dataless:%d: %s (%s)\n", __LINE__, #expr, w.why ? w.why : "unexpected result"); \
+		goto out; \
+	} \
+} while (0)
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DATALESS_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	v.now = 1764400000000000000ULL;
+	DATALESS_CHECK(apfs_fs_create(&v, root, "cloud", 0644, &file) == 0);
+	DATALESS_CHECK(apfs_fs_create(&v, root, "sparse", 0644, &sparse) == 0);
+	DATALESS_CHECK(apfs_fs_create(&v, root, "empty", 0644, &empty) == 0);
+	DATALESS_CHECK(apfs_fs_grow(&v, sparse, sizeof(contents)) == 0);
+	DATALESS_CHECK(apfs_fs_enable_dir_stats(&v, root, &changed) == 0 && changed);
+	DATALESS_CHECK(stats_match(&v, root, true, 3, 0, &before));
+
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, NULL, sizeof(header), &changed) == EINVAL && !changed);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, &header, 15, &changed) == EINVAL && !changed);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, &header, APFS_DATALESS_MAX_ATTR + 1, &changed) == EINVAL && !changed);
+	header.compression_magic = 0;
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, &header, sizeof(header), &changed) == EINVAL && !changed);
+	header.compression_magic = APFS_DECMPFS_MAGIC;
+	header.compression_type = 0x80000002;
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, &header, sizeof(header), &changed) == EINVAL && !changed);
+	header.compression_type = APFS_DATALESS_FILE_TYPE;
+	header.uncompressed_size = UINT64_MAX;
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, &header, sizeof(header), &changed) == EINVAL && !changed);
+	header.uncompressed_size = sizeof(contents);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, root, &header, sizeof(header), &changed) == ENOTSUP && !changed);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, sparse, &header, sizeof(header), &changed) == EBUSY && !changed);
+	DATALESS_CHECK(stats_match(&v, root, true, 3, 0, &generation) && generation == before);
+
+	DATALESS_CHECK(apfs_fs_setattr(&v, file, APFS_SET_FLAGS, &flags) == 0);
+	DATALESS_CHECK(apfs_fs_stat(&v, file, &st) == 0 && !(st.bsd_flags & APFS_BSD_DATALESS));
+	flags.bsd_flags = 0;
+	DATALESS_CHECK(apfs_fs_setattr(&v, file, APFS_SET_FLAGS, &flags) == 0);
+	memcpy(payload, &header, sizeof(header));
+	memcpy(payload + sizeof(header), "FPFS", 4);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, payload, sizeof(payload), &changed) == 0 && changed);
+	DATALESS_CHECK(stats_match(&v, root, true, 3, 0, &generation) && generation != before);
+	before = generation;
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, payload, sizeof(payload), &changed) == 0 && !changed);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, &header, sizeof(header), &changed) == EEXIST && !changed);
+	DATALESS_CHECK(stats_match(&v, root, true, 3, 0, &generation) && generation == before);
+	DATALESS_CHECK(apfs_fs_setattr(&v, file, APFS_SET_FLAGS, &flags) == 0);
+	DATALESS_CHECK(apfs_fs_setxattr(&v, file, APFS_DECMPFS_XATTR_NAME, &header, sizeof(header), 0) == EPERM);
+	DATALESS_CHECK(apfs_fs_removexattr(&v, file, APFS_DECMPFS_XATTR_NAME) == EPERM);
+	DATALESS_CHECK(apfs_fs_copy_data(&v, file, empty) == ENODATA);
+	DATALESS_CHECK(apfs_fs_copy_xattrs(&v, file, empty, true) == ENODATA);
+	DATALESS_CHECK(apfs_fs_copy_xattrs(&v, empty, file, true) == ENODATA);
+	DATALESS_CHECK(apfs_fs_read(&v, file, 0, data, sizeof(data), &got) == ENODATA && got == 0);
+	DATALESS_CHECK(apfs_fs_read(&v, sparse, 0, data, sizeof(data), &got) == 0 && got == sizeof(data));
+	for (size_t i = 0; i < sizeof(data); i++) {
+		DATALESS_CHECK(data[i] == 0);
+	}
+	DATALESS_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DATALESS_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	DATALESS_CHECK(apfs_fs_stat(&v, file, &st) == 0 && st.dataless_size == sizeof(contents) &&
+	    st.size == 0 && st.alloced == 0 && (st.bsd_flags & APFS_DATALESS_FLAGS) == APFS_DATALESS_FLAGS);
+	DATALESS_CHECK(apfs_fs_getxattr(&v, file, APFS_DECMPFS_XATTR_NAME, xattr, sizeof(xattr), &len) == 0 &&
+	    len == sizeof(payload) && memcmp(xattr, payload, len) == 0);
+	DATALESS_CHECK(apfs_fs_write(&v, file, 0, contents, 3) == 0);
+	DATALESS_CHECK(apfs_fs_read(&v, file, 0, data, sizeof(data), &got) == ENODATA && got == 0);
+	DATALESS_CHECK(apfs_fs_stat(&v, file, &st) == 0 && st.dataless_size == sizeof(contents) && st.size == 3);
+	DATALESS_CHECK(stats_match(&v, root, true, 3, BS, &generation) && generation != before);
+	DATALESS_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DATALESS_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	DATALESS_CHECK(apfs_fs_read(&v, file, 0, data, sizeof(data), &got) == ENODATA && got == 0);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, file, payload, sizeof(payload), &changed) == 0 && !changed);
+	DATALESS_CHECK(apfs_fs_write(&v, file, 3, contents + 3, sizeof(contents) - 3) == 0);
+	DATALESS_CHECK(apfs_fs_unset_dataless(&v, file, &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_fs_unset_dataless(&v, file, &changed) == 0 && !changed);
+	DATALESS_CHECK(apfs_fs_read(&v, file, 0, data, sizeof(data), &got) == 0 &&
+	    got == sizeof(contents) && memcmp(data, contents, sizeof(contents)) == 0);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, empty, payload, sizeof(payload), &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_fs_unset_dataless(&v, empty, &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_fs_read(&v, empty, 0, data, sizeof(data), &got) == 0 && got == 0);
+	DATALESS_CHECK(apfs_fs_create(&v, root, "staged", 0644, &staged) == 0);
+	header.uncompressed_size = BS + 5;
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, staged, &header, sizeof(header), &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_fs_mkdir(&v, root, "downloads", 0755, &downloads) == 0);
+	DATALESS_CHECK(apfs_fs_create(&v, downloads, "temp", 0644, &temp) == 0);
+	DATALESS_CHECK(apfs_fs_enable_dir_stats(&v, downloads, &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_fs_write(&v, temp, BS + 2, contents, 3) == 0);
+	DATALESS_CHECK(stats_match(&v, downloads, true, 1, BS, &before));
+	DATALESS_CHECK(apfs_fs_map(&v, temp, 1, 1, false, &from_block, &run) == 0 && from_block != 0);
+	DATALESS_CHECK(apfs_fs_move_dataless(&v, temp, file, &moved) == EINVAL);
+	DATALESS_CHECK(apfs_fs_move_dataless(&v, staged, staged, &moved) == EINVAL);
+	DATALESS_CHECK(apfs_fs_move_dataless(&v, temp, staged, &moved) == 0 && moved == BS + 5);
+	DATALESS_CHECK(apfs_fs_stat(&v, temp, &st) == 0 && st.size == 0 && st.alloced == 0);
+	DATALESS_CHECK(apfs_fs_map(&v, staged, 1, 1, false, &block, &run) == 0 && block == from_block);
+	DATALESS_CHECK(apfs_fs_map(&v, temp, 1, 1, false, &block, &run) == 0 && block == 0);
+	DATALESS_CHECK(apfs_fs_move_dataless(&v, temp, staged, &moved) == EBUSY);
+	DATALESS_CHECK(apfs_fs_read(&v, staged, BS, data, sizeof(data), &got) == ENODATA && got == 0);
+	DATALESS_CHECK(stats_match(&v, downloads, true, 1, 0, &generation) && generation != before);
+	DATALESS_CHECK(apfs_fs_unset_dataless(&v, staged, &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_fs_create(&v, root, "offline", 0644, &offline) == 0);
+	DATALESS_CHECK(apfs_fs_set_dataless(&v, offline, payload, sizeof(payload), &changed) == 0 && changed);
+	DATALESS_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DATALESS_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	DATALESS_CHECK(apfs_fs_stat(&v, file, &st) == 0 && !(st.bsd_flags & APFS_DATALESS_FLAGS) &&
+	    st.dataless_size == 0 && st.size == sizeof(contents) && st.alloced - st.sparse == BS);
+	DATALESS_CHECK(apfs_fs_getxattr(&v, file, APFS_DECMPFS_XATTR_NAME, NULL, 0, &len) != 0);
+	DATALESS_CHECK(apfs_fs_read(&v, file, 0, data, sizeof(data), &got) == 0 &&
+	    got == sizeof(contents) && memcmp(data, contents, sizeof(contents)) == 0);
+	DATALESS_CHECK(apfs_fs_read(&v, offline, 0, data, sizeof(data), &got) == ENODATA && got == 0);
+	DATALESS_CHECK(apfs_fs_read(&v, staged, BS, data, sizeof(data), &got) == 0 &&
+	    got == 5 && data[0] == 0 && data[1] == 0 && memcmp(data + 2, contents, 3) == 0);
+	DATALESS_CHECK(stats_match(&v, root, true, 7, 2 * BS, &generation));
+	puts("dataless: staging, payload, sparse distinction, in-place backfill, extent move and reopen passed");
+	result = 0;
+out:
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+#undef DATALESS_CHECK
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "dataless") == 0) {
+		return cmd_dataless(argv[2]);
+	}
 	if (argc == 3 && strcmp(argv[1], "dir-stats") == 0) {
 		return cmd_dir_stats(argv[2]);
 	}

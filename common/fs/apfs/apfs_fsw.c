@@ -494,6 +494,7 @@ apfs_fs_stat(struct apfs_wvol *v, uint64_t id, struct apfs_fs_inode *o)
 	o->atime = IV(&i)->access_time;
 	o->internal_flags = IV(&i)->internal_flags;
 	o->size = i.has_ds ? i.ds.size : 0;
+	o->dataless_size = (o->bsd_flags & APFS_BSD_DATALESS) ? IV(&i)->uncompressed_size : 0;
 	o->alloced = i.has_ds ? i.ds.alloced_size : 0;
 	o->sparse = i.sparse;
 	if (i.has_name) {
@@ -523,7 +524,9 @@ apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct ap
 		IV(&i)->group = a->group;
 	}
 	if (mask & APFS_SET_FLAGS) {
-		IV(&i)->bsd_flags = a->bsd_flags;
+		uint32_t preserved = (IV(&i)->bsd_flags & APFS_BSD_DATALESS) ? APFS_DATALESS_FLAGS : APFS_BSD_DATALESS;
+
+		IV(&i)->bsd_flags = (IV(&i)->bsd_flags & preserved) | (a->bsd_flags & ~preserved);
 	}
 	if (mask & APFS_SET_PCLASS) {
 		IV(&i)->default_protection_class = a->pclass;
@@ -1331,6 +1334,94 @@ stats_file_write(struct apfs_wvol *v, struct ino *i, uint64_t old_bytes, bool *c
 }
 
 int
+apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *size)
+{
+	struct ino from, to;
+	struct extents ex;
+	uint64_t old_bytes;
+	int err;
+
+	if (src == dst) {
+		return EINVAL;
+	}
+	if ((err = ino_load(v, src, &from)) != 0) {
+		return err;
+	}
+	if ((err = ino_load(v, dst, &to)) != 0) {
+		ino_free(v, &from);
+		return err;
+	}
+	if (S_TYPE(IV(&from)->mode) != S_REG || S_TYPE(IV(&to)->mode) != S_REG ||
+	    (IV(&from)->bsd_flags & APFS_DATALESS_FLAGS) || !(IV(&to)->bsd_flags & APFS_BSD_DATALESS)) {
+		err = EINVAL;
+		goto out;
+	}
+	if (IV(&from)->nlink > 1 || IV(&to)->nlink != 1 || to.ds.size != 0 || to.ds.alloced_size != 0 ||
+	    IV(&from)->private_id != src || IV(&to)->private_id != dst) {
+		err = EBUSY;
+		goto out;
+	}
+	err = extents_read(v, src, &ex);
+	if (err != 0) {
+		goto out;
+	}
+	/* The writer owns these extents outright. Validate that before changing their keys. */
+	for (uint32_t k = 0; k < ex.n; k++) {
+		const struct extent *e = &ex.e[k];
+		struct apfs_j_phys_ext_val ref;
+		uint64_t key = jkey(e->phys, APFS_TYPE_EXTENT);
+		uint32_t len;
+
+		if (e->phys != 0 && (apfs_bt_get(&v->extref, &key, 8, &ref, sizeof(ref), &len) != 0 ||
+		    len != sizeof(ref) || ref.refcnt != 1 || ref.owning_obj_id != src ||
+		    (ref.len_and_kind & APFS_PEXT_LEN_MASK) != e->length / v->w->bs)) {
+			err = ENOTSUP;
+			goto free_extents;
+		}
+	}
+
+	op_begin(v);
+	for (uint32_t k = 0; k < ex.n && err == 0; k++) {
+		const struct extent *e = &ex.e[k];
+
+		if ((err = ext_del(v, src, e->logical)) == 0 &&
+		    (err = ext_put(v, dst, e->logical, e->length, e->phys)) == 0 && e->phys != 0) {
+			err = ref_put(v, e->phys, e->length / v->w->bs, dst);
+		}
+	}
+	if (err == 0 && from.ds.alloced_size != 0 && (err = dsid_put(v, src, false)) == 0) {
+		err = dsid_put(v, dst, true);
+	}
+	if (err == 0) {
+		bool changed;
+
+		old_bytes = ino_data_bytes(&from);
+		to.ds = from.ds;
+		to.sparse = from.sparse;
+		to.has_ds = from.has_ds;
+		memset(&from.ds, 0, sizeof(from.ds));
+		from.sparse = 0;
+		from.has_ds = false;
+		touch(v, &from, true);
+		touch(v, &to, true);
+		if ((err = ino_store(v, &from)) == 0 && (err = ino_store(v, &to)) == 0 &&
+		    (err = stats_file_write(v, &from, old_bytes, &changed)) == 0) {
+			err = stats_file_write(v, &to, 0, &changed);
+		}
+		if (err == 0) {
+			*size = to.ds.size;
+		}
+	}
+	err = op_end(v, err ? EIO : 0);
+free_extents:
+	extents_free(&ex);
+out:
+	ino_free(v, &to);
+	ino_free(v, &from);
+	return err;
+}
+
+int
 apfs_fs_note_file_write(struct apfs_wvol *v, uint64_t id, bool *changed)
 {
 	struct ino i;
@@ -1545,6 +1636,9 @@ apfs_fs_read(struct apfs_wvol *v, uint64_t id, uint64_t off, void *buf, uint64_t
 	if ((err = apfs_fs_stat(v, id, &st)) != 0) {
 		return err;
 	}
+	if (st.bsd_flags & APFS_BSD_DATALESS) {
+		return ENODATA;
+	}
 	if (off >= st.size) {
 		return 0;
 	}
@@ -1567,7 +1661,13 @@ apfs_fs_copy_data(struct apfs_wvol *v, uint64_t src, uint64_t dst)
 	int err;
 
 	op_begin(v);
-	if ((err = apfs_fs_stat(v, src, &st)) != 0 || (err = extents_read(v, st.stream, &ex)) != 0) {
+	if ((err = apfs_fs_stat(v, src, &st)) != 0) {
+		return op_end(v, err);
+	}
+	if (st.bsd_flags & APFS_BSD_DATALESS) {
+		return op_end(v, ENODATA);
+	}
+	if ((err = extents_read(v, st.stream, &ex)) != 0) {
 		return op_end(v, err);
 	}
 	if ((buf = apfs_alloc(chunk * bs)) == NULL) {
@@ -1771,6 +1871,22 @@ xattr_flags_sync(struct apfs_wvol *v, struct ino *i)
 	return 0;
 }
 
+static int
+xattr_check_mutable(struct apfs_wvol *v, uint64_t id, const char *name)
+{
+	struct apfs_fs_inode st;
+	int err;
+
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
+		return EPERM;
+	}
+	if (strcmp(name, APFS_DECMPFS_XATTR_NAME) != 0) {
+		return 0;
+	}
+	err = apfs_fs_stat(v, id, &st);
+	return err ? err : (st.bsd_flags & APFS_BSD_DATALESS) ? EPERM : 0;
+}
+
 int
 apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void *val, uint32_t len, int xflags)
 {
@@ -1780,8 +1896,8 @@ apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void 
 	bool exists;
 	int err;
 
-	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
-		return EPERM;
+	if ((err = xattr_check_mutable(v, id, name)) != 0) {
+		return err;
 	}
 	if (klen == 0) {
 		return ENAMETOOLONG;
@@ -1837,8 +1953,8 @@ apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name)
 	struct ino i;
 	int err;
 
-	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
-		return EPERM;
+	if ((err = xattr_check_mutable(v, id, name)) != 0) {
+		return err;
 	}
 	op_begin(v);
 	if ((err = xattr_remove(v, id, name)) == 0 && (err = ino_load(v, id, &i)) == 0) {
@@ -1854,6 +1970,113 @@ apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name)
 		ino_free(v, &i);
 	}
 	return op_end(v, err);
+}
+
+/*
+ * The caller serializes stream I/O with these transitions. Keep the raw FPFS
+ * payload, the advertised size, both BSD bits and directory generation in
+ * the same transaction. The data stream continues to describe resident bytes.
+ */
+static int
+set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len, bool *changed)
+{
+	struct apfs_decmpfs_disk_header header;
+	struct ino i;
+	bool setting = payload != NULL;
+	int err;
+
+	*changed = false;
+	if (setting) {
+		if (len < sizeof(header) || len > APFS_DATALESS_MAX_ATTR) {
+			return EINVAL;
+		}
+		memcpy(&header, payload, sizeof(header));
+		if (header.compression_magic != APFS_DECMPFS_MAGIC || header.compression_type != APFS_DATALESS_FILE_TYPE ||
+		    header.uncompressed_size > INT64_MAX) {
+			return EINVAL;
+		}
+	}
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return err;
+	}
+	if (S_TYPE(IV(&i)->mode) != S_REG) {
+		err = S_TYPE(IV(&i)->mode) == S_DIR ? ENOTSUP : EINVAL;
+		goto out;
+	}
+	if (setting) {
+		uint8_t key[XATTR_KEY_MAX];
+		uint32_t klen = xattr_key(id, APFS_DECMPFS_XATTR_NAME, key);
+		struct xrec *old = apfs_alloc(sizeof(*old));
+
+		if (old == NULL) {
+			err = ENOMEM;
+			goto out;
+		}
+		err = xrec_get(v, key, klen, old);
+		if (err == 0) {
+			bool identical = (IV(&i)->bsd_flags & APFS_BSD_DATALESS) &&
+			    (old->flags & APFS_XATTR_DATA_EMBEDDED) && old->len == len && memcmp(old->data, payload, len) == 0;
+
+			err = identical ? 0 : EEXIST;
+			apfs_free(old, sizeof(*old));
+			goto out;
+		}
+		apfs_free(old, sizeof(*old));
+		if (err != ENOENT) {
+			goto out;
+		}
+		if (IV(&i)->nlink != 1 || i.ds.size != 0 || i.ds.alloced_size != 0 ||
+		    (IV(&i)->bsd_flags & APFS_DATALESS_FLAGS)) {
+			err = EBUSY;
+			goto out;
+		}
+	} else if (!(IV(&i)->bsd_flags & APFS_BSD_DATALESS)) {
+		err = 0;
+		goto out;
+	}
+
+	op_begin(v);
+	if (setting) {
+		err = xattr_set(v, id, APFS_DECMPFS_XATTR_NAME, payload, len, 0);
+		IV(&i)->bsd_flags |= APFS_DATALESS_FLAGS;
+		IV(&i)->internal_flags |= APFS_INODE_HAS_UNCOMPRESSED_SIZE;
+		IV(&i)->uncompressed_size = header.uncompressed_size;
+	} else {
+		err = xattr_remove(v, id, APFS_DECMPFS_XATTR_NAME);
+		IV(&i)->bsd_flags &= ~APFS_DATALESS_FLAGS;
+		IV(&i)->internal_flags &= ~APFS_INODE_HAS_UNCOMPRESSED_SIZE;
+		IV(&i)->uncompressed_size = 0;
+	}
+	if (err == 0) {
+		bool stats_changed;
+
+		touch(v, &i, false);
+		if ((err = ino_store(v, &i)) == 0) {
+			err = stats_file_write(v, &i, ino_data_bytes(&i), &stats_changed);
+		}
+	}
+	/* Once a mutation starts, the writer must discard a failed transaction. */
+	err = op_end(v, err ? EIO : 0);
+	*changed = err == 0;
+out:
+	ino_free(v, &i);
+	return err;
+}
+
+int
+apfs_fs_set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len, bool *changed)
+{
+	if (payload == NULL) {
+		*changed = false;
+		return EINVAL;
+	}
+	return set_dataless(v, id, payload, len, changed);
+}
+
+int
+apfs_fs_unset_dataless(struct apfs_wvol *v, uint64_t id, bool *changed)
+{
+	return set_dataless(v, id, NULL, 0, changed);
 }
 
 int
@@ -2024,8 +2247,15 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 	struct xl_ctx xl = { .id = src, .all = false, .room = 16384 };
 	uint8_t *buf = NULL;
 	const uint32_t room = 16u << 20;
-	int err = 0;
+	struct apfs_fs_inode src_st, dst_st;
+	int err;
 
+	if ((err = apfs_fs_stat(v, src, &src_st)) != 0 || (err = apfs_fs_stat(v, dst, &dst_st)) != 0) {
+		return err;
+	}
+	if ((src_st.bsd_flags | dst_st.bsd_flags) & APFS_BSD_DATALESS) {
+		return ENODATA;
+	}
 	if ((xl.names = apfs_alloc(xl.room)) == NULL) {
 		return ENOMEM;
 	}
@@ -2176,7 +2406,7 @@ apfs_fs_make(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len,
 		IV(&i)->internal_flags |= APFS_INODE_PROT_CLASS_EXPLICIT;
 	}
 	IV(&i)->write_generation_counter = (mask & APFS_SET_GENCOUNT) ? a->gencount : 1;
-	IV(&i)->bsd_flags = (mask & APFS_SET_FLAGS) ? a->bsd_flags : 0;
+	IV(&i)->bsd_flags = (mask & APFS_SET_FLAGS) ? a->bsd_flags & ~APFS_BSD_DATALESS : 0;
 	IV(&i)->owner = (mask & APFS_SET_OWNER) ? a->owner : 0;
 	IV(&i)->group = (mask & APFS_SET_GROUP) ? a->group : 0;
 	IV(&i)->mode = mode;
