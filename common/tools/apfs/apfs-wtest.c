@@ -19,6 +19,7 @@
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
+ *   apfs-wtest dir-stats IMAGE  check maintained FPFS totals and generation across mutations and reopen
  *   apfs-wtest sync-root IMAGE  register nested sync roots, rename and clear them, then reopen the volume
  *
  * Built by tools/apfs/build-wtest.sh from the kernel's own files.
@@ -892,6 +893,56 @@ n2_remove(int n, bool keep)
 	}
 }
 
+/* Compare every maintained directory to the namespace model and its files' allocations. */
+static int
+ops2_dir_stats(struct apfs_wvol *v)
+{
+	struct apfs_fs_dir_stats expected[I_MAX] = { 0 };
+
+	for (int i = 1; i < I_MAX; i++) {
+		struct apfs_fs_inode st;
+		int parent;
+
+		if (!I2[i].used || I2[i].orphan || (I2[i].type != APFS_DT_REG && I2[i].type != APFS_DT_DIR)) {
+			continue;
+		}
+		if (apfs_fs_stat(v, I2[i].id, &st) || st.alloced < st.sparse) {
+			return EIO;
+		}
+		for (parent = 0; parent < I_MAX && i2_id(parent) != st.parent; parent++) {
+		}
+		int entry = parent == I_MAX ? -1 : n2_find(parent, st.name);
+
+		if (entry < 0 || N2[entry].ino != i) {
+			return EIO;
+		}
+		for (int dir = parent;; dir = N2[name_of_dir(dir)].parent) {
+			expected[dir].entries++;
+			expected[dir].bytes += st.alloced - st.sparse;
+			if (dir == 0) {
+				break;
+			}
+		}
+	}
+	for (int dir = 0; dir < I_MAX; dir++) {
+		struct apfs_fs_dir_stats got = { 0 };
+		int err;
+
+		if (!I2[dir].used || I2[dir].type != APFS_DT_DIR) {
+			continue;
+		}
+		err = apfs_fs_get_dir_stats(v, i2_id(dir), true, &got);
+		if (err != 0 || !got.generation || got.entries != expected[dir].entries || got.bytes != expected[dir].bytes) {
+			fprintf(stderr, "ops2: stats for inode %llu: error %d, entries %llu/%llu, bytes %llu/%llu\n",
+			    (unsigned long long)i2_id(dir), err, (unsigned long long)got.entries,
+			    (unsigned long long)expected[dir].entries, (unsigned long long)got.bytes,
+			    (unsigned long long)expected[dir].bytes);
+			return EIO;
+		}
+	}
+	return 0;
+}
+
 #define TR(...) do { if (getenv("APFS_WTEST_TRACE")) { printf("op %d: ", op); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static int
@@ -900,6 +951,7 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 	static struct apfs_w w;
 	static struct apfs_wvol v;
 	int err, op = 0, counter = 0;
+	bool dir_stats = getenv("APFS_WTEST_DIR_STATS") != NULL;
 
 	rng = seed ? seed : 1;
 	memset(I2, 0, sizeof(I2));
@@ -914,6 +966,11 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 		if ((err = apfs_wvol_open(&w, 0, &v)) != 0) {
 			fprintf(stderr, "apfs_wvol_open: %d (%s)\n", err, w.why ? w.why : "");
 			return 1;
+		}
+		if (dir_stats && op == 0) {
+			bool changed;
+
+			CHECK(apfs_fs_enable_dir_stats(&v, APFS_ROOT_DIR_INO_NUM, &changed));
 		}
 		for (int k = 0; k < per && op < n && !apfs_w_queues_full(&w); k++, op++) {
 			uint32_t what = rnd() % 100;
@@ -934,6 +991,11 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 					continue;
 				}
 				CHECK(apfs_fs_mkdir(&v, i2_id(d), name, 0755, &I2[i].id));
+				if (dir_stats) {
+					bool changed;
+
+					CHECK(apfs_fs_enable_dir_stats(&v, I2[i].id, &changed));
+				}
 				TR("mkdir %s in %d -> inode %d", name, d, i);
 				I2[i].type = APFS_DT_DIR;
 				I2[i].mode = 040755;
@@ -1287,6 +1349,10 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 				return 1;
 			}
 		}
+		if (dir_stats && ops2_dir_stats(&v) != 0) {
+			fprintf(stderr, "ops2: directory statistics differ after %d operations\n", op);
+			return 1;
+		}
 		if ((err = apfs_wvol_flush(&v)) != 0 || (err = apfs_w_commit(&w)) != 0) {
 			fprintf(stderr, "flush/commit: %d (%s)\n", err, w.why ? w.why : "");
 			return 1;
@@ -1316,6 +1382,12 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 			}
 		}
 		apfs_w_trim(&w, getenv("APFS_WTEST_KEEP") ? (uint64_t)atoi(getenv("APFS_WTEST_KEEP")) : 1u << 30);
+	}
+	if (dir_stats) {
+		CHECK(apfs_wvol_open(&w, 0, &v));
+		CHECK(ops2_dir_stats(&v));
+		apfs_wvol_close(&v);
+		puts("ops2: maintained directory statistics match the model after each batch and reopen");
 	}
 	apfs_w_close(&w);
 	close(fd_dev);
@@ -1495,9 +1567,158 @@ out:
 	return result;
 }
 
+static bool
+stats_match(struct apfs_wvol *v, uint64_t dir, bool maintained, uint64_t entries, uint64_t bytes, uint64_t *generation)
+{
+	struct apfs_fs_dir_stats got = { 0 };
+	uint64_t attr = 0;
+	int err = apfs_fs_get_dir_stats(v, dir, maintained, &got);
+
+	if (err != 0 || apfs_fs_recursive_gencount(v, dir, &attr) != 0 ||
+	    (attr != 0) != maintained || got.generation != attr || got.entries != entries || got.bytes != bytes) {
+		fprintf(stderr, "dir-stats: inode %llu, error %d, entries %llu/%llu, bytes %llu/%llu, generation %llu\n",
+		    (unsigned long long)dir, err, (unsigned long long)got.entries, (unsigned long long)entries,
+		    (unsigned long long)got.bytes, (unsigned long long)bytes, (unsigned long long)got.generation);
+		return false;
+	}
+	*generation = attr;
+	return true;
+}
+
+static int
+cmd_dir_stats(const char *path)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const char byte = 'f';
+	uint64_t left, right, inner, file, symlink, clone, spare, loose, data, target;
+	uint64_t gl, gr, gi, gt, tmp, physical, run, replaced;
+	uint32_t len;
+	bool changed, orphan;
+	int result = 1;
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+#define STATS_CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "dir-stats:%d: %s (%s)\n", __LINE__, #expr, w.why ? w.why : "unexpected result"); \
+		goto out; \
+	} \
+} while (0)
+	STATS_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	v.now = 1764400000000000000ULL;
+	STATS_CHECK(apfs_fs_mkdir(&v, root, "left", 0755, &left) == 0);
+	STATS_CHECK(apfs_fs_mkdir(&v, root, "right", 0755, &right) == 0);
+	STATS_CHECK(apfs_fs_mkdir(&v, left, "inner", 0755, &inner) == 0);
+	STATS_CHECK(apfs_fs_create(&v, inner, "file", 0644, &file) == 0);
+	STATS_CHECK(apfs_fs_write(&v, file, 3 * BS + 7, &byte, 1) == 0);
+	STATS_CHECK(apfs_fs_symlink(&v, inner, "link", "file", &symlink) == 0);
+	STATS_CHECK(apfs_fs_link(&v, file, right, "alias", 5) == 0);
+	STATS_CHECK(apfs_fs_link(&v, file, inner, "secondary", 9) == 0);
+	struct apfs_fs_dir_stats stats;
+	STATS_CHECK(apfs_fs_get_dir_stats(&v, inner, true, &stats) == ENOTSUP);
+	STATS_CHECK(apfs_fs_enable_dir_stats(&v, file, &changed) == EINVAL && !changed);
+	STATS_CHECK(stats_match(&v, left, false, 2, BS, &tmp));
+	STATS_CHECK(stats_match(&v, right, false, 0, 0, &tmp));
+	STATS_CHECK(apfs_fs_enable_dir_stats(&v, left, &changed) == 0 && changed);
+	STATS_CHECK(apfs_fs_enable_dir_stats(&v, right, &changed) == 0 && changed);
+	STATS_CHECK(apfs_fs_enable_dir_stats(&v, inner, &changed) == 0 && changed);
+	STATS_CHECK(apfs_fs_get_dir_stats(&v, root, true, &stats) == ENOTSUP);
+	STATS_CHECK(stats_match(&v, root, false, 4, BS, &tmp));
+	STATS_CHECK(apfs_fs_enable_dir_stats(&v, root, &changed) == 0 && changed);
+	STATS_CHECK(stats_match(&v, left, true, 2, BS, &gl));
+	STATS_CHECK(stats_match(&v, right, true, 0, 0, &gr));
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &gi));
+	STATS_CHECK(apfs_fs_enable_dir_stats(&v, inner, &changed) == 0 && !changed);
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &tmp) && tmp == gi);
+	STATS_CHECK(apfs_fs_getxattr(&v, inner, "com.hakios.ace6.dir-stats", NULL, 0, &len) != 0);
+	STATS_CHECK(apfs_fs_setxattr(&v, inner, "com.hakios.ace6.dir-stats", &byte, 1, 0) == EPERM);
+	STATS_CHECK(apfs_fs_removexattr(&v, inner, "com.hakios.ace6.dir-stats") == EPERM);
+
+	STATS_CHECK(apfs_fs_written(&v, file, 3 * BS + 8) == 0);
+	STATS_CHECK(stats_match(&v, left, true, 2, BS, &tmp) && tmp > gl);
+	STATS_CHECK(stats_match(&v, right, true, 0, 0, &tmp) && tmp > gr);
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &tmp) && tmp > gi);
+	gi = tmp;
+	STATS_CHECK(apfs_fs_setxattr(&v, file, "test.user", &byte, 1, 0) == 0);
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &tmp) && tmp == gi);
+	STATS_CHECK(apfs_fs_setxattr(&v, file, APFS_RSRC_FORK_XATTR_NAME, &byte, 1, 0) == 0);
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &tmp) && tmp > gi);
+	gi = tmp;
+	STATS_CHECK(apfs_fs_note_file_write(&v, file, &changed) == 0 && changed);
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &tmp) && tmp > gi);
+	STATS_CHECK(apfs_fs_map(&v, file, 0, 1, true, &physical, &run) == 0 && physical != 0 && run == 1);
+	STATS_CHECK(stats_match(&v, inner, true, 1, 2 * BS, &tmp));
+	STATS_CHECK(apfs_fs_truncate(&v, file, BS) == 0);
+	STATS_CHECK(stats_match(&v, inner, true, 1, BS, &tmp));
+	STATS_CHECK(apfs_fs_create(&v, right, "clone", 0644, &clone) == 0);
+	STATS_CHECK(apfs_fs_copy_data(&v, file, clone) == 0);
+	STATS_CHECK(stats_match(&v, right, true, 1, BS, &tmp));
+	STATS_CHECK(apfs_fs_unlink(&v, right, "clone") == 0);
+
+	STATS_CHECK(apfs_fs_mkdir(&v, left, "spare", 0755, &spare) == 0);
+	STATS_CHECK(apfs_fs_mkdir(&v, left, "loose", 0755, &loose) == 0);
+	STATS_CHECK(apfs_fs_create(&v, loose, "data", 0644, &data) == 0);
+	STATS_CHECK(apfs_fs_write(&v, data, 0, &byte, 1) == 0);
+	STATS_CHECK(apfs_fs_rename(&v, left, "loose", 5, right, "loose", 5, 0, false, &replaced) == 0);
+	STATS_CHECK(stats_match(&v, right, true, 2, BS, &tmp));
+	STATS_CHECK(apfs_fs_rename(&v, left, "inner", 5, right, "inner", 5, 0, false, &replaced) == 0);
+	STATS_CHECK(stats_match(&v, left, true, 1, 0, &tmp));
+	STATS_CHECK(stats_match(&v, right, true, 4, 2 * BS, &tmp));
+	STATS_CHECK(apfs_fs_unlink(&v, inner, "file") == 0);
+	STATS_CHECK(stats_match(&v, inner, true, 0, 0, &tmp));
+	STATS_CHECK(stats_match(&v, right, true, 4, 2 * BS, &tmp));
+	STATS_CHECK(apfs_fs_rename(&v, inner, "secondary", 9, left, "secondary", 9, 0, false, &replaced) == 0);
+	STATS_CHECK(apfs_fs_unlink(&v, right, "alias") == 0);
+	STATS_CHECK(stats_match(&v, left, true, 2, BS, &tmp));
+	STATS_CHECK(stats_match(&v, right, true, 3, BS, &tmp));
+	STATS_CHECK(apfs_fs_rename(&v, left, "spare", 5, right, "loose", 5, APFS_RENAME_SWAP, false, &replaced) == 0);
+	STATS_CHECK(stats_match(&v, left, true, 3, 2 * BS, &tmp));
+	STATS_CHECK(stats_match(&v, right, true, 2, 0, &tmp));
+
+	STATS_CHECK(apfs_fs_create(&v, right, "target", 0644, &target) == 0);
+	STATS_CHECK(apfs_fs_write(&v, target, 0, &byte, 1) == 0);
+	STATS_CHECK(apfs_fs_rename(&v, left, "secondary", 9, right, "target", 6, 0, true, &replaced) == 0 && replaced == target);
+	STATS_CHECK(stats_match(&v, right, true, 3, BS, &gr));
+	STATS_CHECK(apfs_fs_write(&v, target, 2 * BS, &byte, 1) == 0);
+	STATS_CHECK(stats_match(&v, right, true, 3, BS, &tmp) && tmp == gr);
+	STATS_CHECK(apfs_fs_purge(&v, target) == 0);
+	STATS_CHECK(apfs_fs_unlink(&v, inner, "link") == 0);
+	STATS_CHECK(apfs_fs_remove(&v, right, "inner", 5, false, &orphan) == 0 && !orphan);
+	STATS_CHECK(apfs_fs_get_dir_stats(&v, inner, true, &stats) == ENOENT);
+	STATS_CHECK(stats_match(&v, left, true, 2, BS, &gl));
+	STATS_CHECK(stats_match(&v, right, true, 2, BS, &gr));
+	STATS_CHECK(stats_match(&v, root, true, 6, 2 * BS, &gt));
+	STATS_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	STATS_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	STATS_CHECK(stats_match(&v, root, true, 6, 2 * BS, &tmp) && tmp == gt);
+	STATS_CHECK(stats_match(&v, left, true, 2, BS, &tmp) && tmp == gl);
+	STATS_CHECK(stats_match(&v, right, true, 2, BS, &tmp) && tmp == gr);
+	result = 0;
+	puts("dir-stats: totals, generations, nested roots, hard links, sparse allocation, rename and reopen passed");
+out:
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+#undef STATS_CHECK
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "dir-stats") == 0) {
+		return cmd_dir_stats(argv[2]);
+	}
 	if (argc == 3 && strcmp(argv[1], "sync-root") == 0) {
 		return cmd_sync_root(argv[2]);
 	}

@@ -118,6 +118,10 @@ def main():
     config = json.loads((SOURCE.parent / "direct-metal.json").read_text())
     units = config["units"]
     replaced = set(config["replaced"])
+    # The cached base can predate this APFS writer unit.
+    base_objects = {Path(path).name for path in (args.obj / "link.filelist").read_text().splitlines()}
+    if "apfs_dir_stats.o" in base_objects:
+        replaced.add("apfs_dir_stats.o")
     ath12k = None
     if args.wifi_source:
         ath12k = args.wifi_source.resolve() / "xnu-deps/build/ath12k/out/ath12k.o"

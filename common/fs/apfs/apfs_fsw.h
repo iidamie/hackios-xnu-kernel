@@ -43,6 +43,7 @@ struct apfs_wvol {
 	struct apfs_wtree  nx_omap;             /* the container's object map's tree */
 	uint8_t           *nx_omap_phys;
 	uint64_t           nx_omap_addr;
+	bool               dir_stats_active;
 	bool               case_fold;           /* names compared case-insensitively (and so hashed) */
 	uint64_t           now;                 /* nanoseconds since 1970, for the times written */
 	/* (the blocks an operation allocates and frees, counted to the volume: apfs_fsw.c's op_begin/op_end) */
@@ -95,6 +96,18 @@ int apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struc
 int apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *changed);
 /* Nearest marked directory along the inode's primary path. Zero if there is none. */
 int apfs_fs_find_sync_root(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t *root);
+
+/* Directory statistics as returned by the 23G90 fsctl. */
+struct apfs_fs_dir_stats {
+	uint64_t entries;       /* regular files (primary names) and subdirectories */
+	uint64_t bytes;         /* allocated data bytes, excluding holes */
+	uint64_t generation;    /* zero for a directory without maintenance */
+};
+
+int apfs_fs_enable_dir_stats(struct apfs_wvol *v, uint64_t dir, bool *changed);
+int apfs_fs_get_dir_stats(struct apfs_wvol *v, uint64_t dir, bool maintained_only, struct apfs_fs_dir_stats *out);
+int apfs_fs_recursive_gencount(struct apfs_wvol *v, uint64_t dir, uint64_t *out);
+int apfs_fs_note_file_write(struct apfs_wvol *v, uint64_t id, bool *changed);
 
 /* ---- names ---- */
 

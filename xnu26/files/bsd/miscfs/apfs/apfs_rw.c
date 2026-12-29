@@ -1440,11 +1440,14 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	struct apfs_fs_inode st;
-	uint64_t size, alloc;
+	uint64_t size, alloc, recursive_gencount = 0;
 	int error;
 
 	rw_lock_shared(rm);
 	error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	if (error == 0 && node->n_type == VDIR && VATTR_IS_ACTIVE(vap, va_recursive_gencount)) {
+		error = apfs_fs_recursive_gencount(&rm->rm_v, node->n_id, &recursive_gencount);
+	}
 	rw_unlock_shared(rm);
 	if (error) {
 		return error;
@@ -1484,6 +1487,7 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_flags, st.bsd_flags);
 	if (node->n_type == VDIR) {
 		VATTR_RETURN(vap, va_extflags, (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) ? EF_IS_SYNC_ROOT : 0);
+		VATTR_RETURN(vap, va_recursive_gencount, recursive_gencount);
 	}
 	VATTR_RETURN(vap, va_create_time, ts_of(st.btime));
 	VATTR_RETURN(vap, va_access_time, ts_of(st.atime));
@@ -1831,6 +1835,24 @@ apfs_rw_pagein(struct vnop_pagein_args *ap)
 	return cluster_pagein(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size, ubc_getsize(vp), ap->a_flags);
 }
 
+/* Updates through a writable mapping do not go through VNOP_WRITE. */
+static int
+rw_note_pageout(struct apfs_rwmount *rm, struct apfs_rwnode *node)
+{
+	bool changed;
+	int error;
+
+	if (!rm->rm_v.dir_stats_active || node->n_gone || node->n_orphan) {
+		return 0;
+	}
+	if (rm->rm_broken) {
+		return EROFS;
+	}
+	rw_begin(rm);
+	error = apfs_fs_note_file_write(&rm->rm_v, node->n_id, &changed);
+	return error || changed ? rw_changed(rm, error, "noting a mapped write") : 0;
+}
+
 static int
 apfs_rw_pageout(struct vnop_pageout_args *ap)
 {
@@ -1838,6 +1860,7 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	off_t filesize = ubc_getsize(vp);
+	int error;
 
 	if (!vnode_isreg(vp) || ap->a_pl == NULL) {
 		if (!(ap->a_flags & UPL_NOCOMMIT) && ap->a_pl != NULL) {
@@ -1854,7 +1877,8 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 	if (hakios_vm_privileged()) {
 		const uint64_t bs = 4096;
 		uint64_t first = (uint64_t)ap->a_f_offset / bs, end;
-		int error = 0;
+
+		error = 0;
 
 		end = (uint64_t)MIN((off_t)(ap->a_f_offset + ap->a_size), filesize);
 		end = (end + bs - 1) / bs;
@@ -1876,13 +1900,21 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 				b += run;
 			}
 		}
-		rw_unlock(rm);
-		if (error != 0) {
-			if (!(ap->a_flags & UPL_NOCOMMIT)) {
-				ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size, UPL_ABORT_FREE_ON_EMPTY);
-			}
-			return error;
+		if (error == 0 && first < end) {
+			error = rw_note_pageout(rm, node);
 		}
+		rw_unlock(rm);
+	} else {
+		rw_lock(rm);
+		error = ap->a_f_offset < filesize ? rw_note_pageout(rm, node) : 0;
+		rw_unlock(rm);
+	}
+	if (error != 0) {
+		if (!(ap->a_flags & UPL_NOCOMMIT)) {
+			ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size,
+			    UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
+		}
+		return error;
 	}
 	return cluster_pageout(vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size, filesize, ap->a_flags);
 }
@@ -2059,6 +2091,18 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
  * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
  */
+struct rw_apfs_dir_stats {
+	uint64_t flags;
+	uint64_t reserved;
+	struct apfs_fs_dir_stats stats;
+};
+_Static_assert(sizeof(struct rw_apfs_dir_stats) == 40, "23G90 GET_DIR_STATS ABI");
+_Static_assert(__builtin_offsetof(struct rw_apfs_dir_stats, stats.entries) == 0x10, "23G90 count offset");
+_Static_assert(__builtin_offsetof(struct rw_apfs_dir_stats, stats.bytes) == 0x18, "23G90 size offset");
+_Static_assert(__builtin_offsetof(struct rw_apfs_dir_stats, stats.generation) == 0x20, "23G90 generation offset");
+
+#define RW_APFSIOC_MAINTAIN_DIR_STATS   _IOW('J', 2, uint64_t)
+#define RW_APFSIOC_GET_DIR_STATS        _IOWR('J', 32, struct rw_apfs_dir_stats)
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 #define RW_APFSIOC_SYNC_ROOT_GET_FLAG   _IOR('J', 72, uint32_t)
 #define RW_APFSIOC_SYNC_ROOT_SET_FLAG   _IOW('J', 72, uint32_t)
@@ -2068,6 +2112,24 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
 #define RAMFSIOC_SET_GENCOUNT           _IOW('r', 4, uint32_t)
+
+static int
+rw_authorize_dir_metadata(struct apfs_rwnode *node, vfs_context_t ctx, struct apfs_fs_inode *st)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	int error = vfs_isrdonly(rm->rm_mp) ? EROFS : rw_may_change(rm, 0);
+
+	if (error == 0) {
+		error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, st);
+	}
+	if (error == 0 && !vfs_context_issuser(ctx) && kauth_cred_getuid(vfs_context_ucred(ctx)) != st->owner) {
+		error = EPERM;
+	}
+	if (error == 0 && (st->bsd_flags & (IMMUTABLE | APPEND))) {
+		error = EPERM;
+	}
+	return error;
+}
 
 static int
 rw_set_sync_root(struct apfs_rwnode *node, vfs_context_t ctx, bool enabled)
@@ -2081,21 +2143,36 @@ rw_set_sync_root(struct apfs_rwnode *node, vfs_context_t ctx, bool enabled)
 		return ENOTDIR;
 	}
 	rw_lock(rm);
-	error = vfs_isrdonly(rm->rm_mp) ? EROFS : rw_may_change(rm, 0);
-	if (error == 0) {
-		error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
-	}
-	if (error == 0 && !vfs_context_issuser(ctx) && kauth_cred_getuid(vfs_context_ucred(ctx)) != st.owner) {
-		error = EPERM;
-	}
-	if (error == 0 && (st.bsd_flags & (IMMUTABLE | APPEND))) {
-		error = EPERM;
-	}
+	error = rw_authorize_dir_metadata(node, ctx, &st);
 	if (error == 0 && ((st.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0) != enabled) {
 		rw_begin(rm);
 		error = apfs_fs_set_sync_root(&rm->rm_v, node->n_id, enabled, &changed);
 		if (error || changed) {
 			error = rw_changed(rm, error, "setting a sync root");
+		}
+	}
+	rw_unlock(rm);
+	return error;
+}
+
+static int
+rw_enable_dir_stats(struct apfs_rwnode *node, vfs_context_t ctx)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	bool changed;
+	int error;
+
+	if (node->n_type != VDIR) {
+		return EINVAL;
+	}
+	rw_lock(rm);
+	error = rw_authorize_dir_metadata(node, ctx, &st);
+	if (error == 0) {
+		rw_begin(rm);
+		error = apfs_fs_enable_dir_stats(&rm->rm_v, node->n_id, &changed);
+		if (error || changed) {
+			error = rw_changed(rm, error, "enabling directory statistics");
 		}
 	}
 	rw_unlock(rm);
@@ -2113,6 +2190,20 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	int error;
 
 	switch (ap->a_command) {
+	case RW_APFSIOC_MAINTAIN_DIR_STATS:
+		/* The legacy enable request takes a uint64_t; 23G90 callers pass zero. */
+		return ap->a_data == NULL ? EINVAL : rw_enable_dir_stats(node, ap->a_context);
+	case RW_APFSIOC_GET_DIR_STATS: {
+		struct rw_apfs_dir_stats *req = (struct rw_apfs_dir_stats *)(void *)ap->a_data;
+
+		if (req == NULL || node->n_type != VDIR) {
+			return EINVAL;
+		}
+		rw_lock_shared(rm);
+		error = node->n_gone ? ENOENT : apfs_fs_get_dir_stats(&rm->rm_v, node->n_id, (req->flags & 1) != 0, &req->stats);
+		rw_unlock_shared(rm);
+		return error;
+	}
 	case RW_APFSIOC_SYNC_ROOT_SET_FLAG:
 		return value == NULL ? EINVAL : rw_set_sync_root(node, ap->a_context, *value != 0);
 	case RW_APFSIOC_SYNC_ROOT_GET_FLAG:

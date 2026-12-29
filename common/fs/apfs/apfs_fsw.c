@@ -2,7 +2,7 @@
  * Writing APFS: a volume's files. See apfs_fsw.h.
  */
 
-#include "apfs_fsw.h"
+#include "apfs_dir_stats.h"
 
 #define VSB(v)  ((struct apfs_superblock *)(void *)(v)->vsb)
 
@@ -96,7 +96,9 @@ apfs_wvol_open(struct apfs_w *w, uint32_t index, struct apfs_wvol *v)
 		.root = vsb->apfs_root_tree_oid, .cmp = apfs_cmp_fs };
 	v->extref = (struct apfs_wtree){ .w = w, .subtype = APFS_OBJECT_TYPE_BLOCKREFTREE, .physical = true,
 		.root = vsb->apfs_extentref_tree_oid, .cmp = apfs_cmp_fs };
-	return 0;
+	if ((err = apfs_dir_stats_open(v)) == 0) {
+		return 0;
+	}
 out:
 	apfs_wvol_close(v);
 	return err;
@@ -575,6 +577,16 @@ apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *chan
 		*changed = err == 0;
 	}
 	ino_free(v, &i);
+	return op_end(v, err);
+}
+
+int
+apfs_fs_enable_dir_stats(struct apfs_wvol *v, uint64_t dir, bool *changed)
+{
+	int err;
+
+	op_begin(v);
+	err = apfs_dir_stats_enable(v, dir, changed);
 	return op_end(v, err);
 }
 
@@ -1302,10 +1314,45 @@ file_stream(struct apfs_wvol *v, struct ino *i, struct stream *s)
 	return 0;
 }
 
+static uint64_t
+ino_data_bytes(const struct ino *i)
+{
+	return i->has_ds && i->ds.alloced_size >= i->sparse ? i->ds.alloced_size - i->sparse : 0;
+}
+
+static int
+stats_file_write(struct apfs_wvol *v, struct ino *i, uint64_t old_bytes, bool *changed)
+{
+	*changed = false;
+	if (S_TYPE(IV(i)->mode) != S_REG || (IV(i)->internal_flags & APFS_INODE_IS_APFS_PRIVATE)) {
+		return 0;
+	}
+	return apfs_dir_stats_write(v, i->id, IV(i)->parent_id, IV(i)->nlink, old_bytes, ino_data_bytes(i), changed);
+}
+
+int
+apfs_fs_note_file_write(struct apfs_wvol *v, uint64_t id, bool *changed)
+{
+	struct ino i;
+	int err;
+
+	*changed = false;
+	if (!v->dir_stats_active) {
+		return 0;
+	}
+	op_begin(v);
+	if ((err = ino_load(v, id, &i)) == 0) {
+		err = stats_file_write(v, &i, ino_data_bytes(&i), changed);
+		ino_free(v, &i);
+	}
+	return op_end(v, err);
+}
+
 int
 apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool alloc, uint64_t *pblk, uint64_t *run)
 {
 	uint32_t bs = v->w->bs;
+	uint64_t old_bytes;
 	struct stream s;
 	struct extent e;
 	struct ino i;
@@ -1337,10 +1384,15 @@ apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool
 	if ((err = ino_load(v, id, &i)) != 0) {
 		return op_end(v, err);
 	}
+	old_bytes = ino_data_bytes(&i);
 	if ((err = file_stream(v, &i, &s)) == 0 && (err = stream_extend(v, &s, lblk + want)) == 0 &&
 	    (err = stream_fill(v, &s, lblk, want, pblk, run)) == 0) {
 		i.has_ds = true;
-		err = ino_store(v, &i);
+		if ((err = ino_store(v, &i)) == 0 && old_bytes != ino_data_bytes(&i)) {
+			bool changed;
+
+			err = stats_file_write(v, &i, old_bytes, &changed);
+		}
 	}
 	ino_free(v, &i);
 	return op_end(v, err);
@@ -1350,6 +1402,7 @@ static int
 resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_always)
 {
 	uint32_t bs = v->w->bs;
+	uint64_t old_bytes;
 	struct stream s;
 	struct ino i;
 	int err;
@@ -1358,6 +1411,7 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 	if ((err = ino_load(v, id, &i)) != 0) {
 		return op_end(v, err);
 	}
+	old_bytes = ino_data_bytes(&i);
 	if ((err = file_stream(v, &i, &s)) != 0) {
 		goto out;
 	}
@@ -1389,10 +1443,14 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 		size = i.ds.size;               /* (written within: the length stays) */
 	}
 	if (err == 0) {
+		bool changed;
+
 		i.ds.size = size;
 		i.has_ds = i.ds.size != 0 || i.ds.alloced_size != 0;
 		touch(v, &i, true);
-		err = ino_store(v, &i);
+		if ((err = ino_store(v, &i)) == 0) {
+			err = stats_file_write(v, &i, old_bytes, &changed);
+		}
 	}
 out:
 	ino_free(v, &i);
@@ -1459,13 +1517,17 @@ apfs_fs_write(struct apfs_wvol *v, uint64_t id, uint64_t off, const void *buf, u
 			struct ino i;
 
 			if ((err = ino_load(v, id, &i)) == 0) {
+				bool changed;
+
 				if (off + len > i.ds.size) {
 					i.ds.size = off + len;
 				}
 				i.ds.total_bytes_written += len;
 				i.has_ds = true;
 				touch(v, &i, true);
-				err = ino_store(v, &i);
+				if ((err = ino_store(v, &i)) == 0) {
+					err = stats_file_write(v, &i, ino_data_bytes(&i), &changed);
+				}
 				ino_free(v, &i);
 			}
 		}
@@ -1718,6 +1780,9 @@ apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void 
 	bool exists;
 	int err;
 
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
+		return EPERM;
+	}
 	if (klen == 0) {
 		return ENAMETOOLONG;
 	}
@@ -1733,6 +1798,11 @@ apfs_fs_setxattr(struct apfs_wvol *v, uint64_t id, const char *name, const void 
 		touch(v, &i, false);
 		if ((err = xattr_flags_sync(v, &i)) == 0) {
 			err = ino_store(v, &i);
+			if (err == 0 && strcmp(name, APFS_RSRC_FORK_XATTR_NAME) == 0) {
+				bool changed;
+
+				err = stats_file_write(v, &i, ino_data_bytes(&i), &changed);
+			}
 		}
 		ino_free(v, &i);
 	}
@@ -1767,11 +1837,19 @@ apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name)
 	struct ino i;
 	int err;
 
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
+		return EPERM;
+	}
 	op_begin(v);
 	if ((err = xattr_remove(v, id, name)) == 0 && (err = ino_load(v, id, &i)) == 0) {
 		touch(v, &i, false);
 		if ((err = xattr_flags_sync(v, &i)) == 0) {
 			err = ino_store(v, &i);
+			if (err == 0 && strcmp(name, APFS_RSRC_FORK_XATTR_NAME) == 0) {
+				bool changed;
+
+				err = stats_file_write(v, &i, ino_data_bytes(&i), &changed);
+			}
 		}
 		ino_free(v, &i);
 	}
@@ -1786,6 +1864,9 @@ apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, 
 	struct xrec *x;
 	int err;
 
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
+		return ENOATTR_APFS;
+	}
 	if (klen == 0) {
 		return ENAMETOOLONG;
 	}
@@ -2131,6 +2212,9 @@ apfs_fs_make(struct apfs_wvol *v, uint64_t parent, const char *name, size_t len,
 	if ((err = ino_store(v, &p)) != 0) {
 		goto out;
 	}
+	if ((err = apfs_dir_stats_move(v, 0, parent, S_TYPE(mode) == S_DIR || S_TYPE(mode) == S_REG, 0)) != 0) {
+		goto out;
+	}
 	count_kind(v, mode, 1);
 	*out = id;
 out:
@@ -2224,8 +2308,8 @@ apfs_fs_link(struct apfs_wvol *v, uint64_t id, uint64_t parent, const char *name
 	}
 	IV(&i)->nlink++;
 	touch(v, &i, false);
-	if ((err = ino_store(v, &i)) == 0) {
-		err = dir_count(v, parent, 1);
+	if ((err = ino_store(v, &i)) == 0 && (err = dir_count(v, parent, 1)) == 0) {
+		err = apfs_dir_stats_move(v, 0, parent, 0, 0);
 	}
 out:
 	ino_free(v, &i);
@@ -2300,6 +2384,8 @@ static int
 unname(struct apfs_wvol *v, uint64_t parent, const char *name, const uint8_t *key, uint32_t klen, const struct drec *d,
     struct ino *i, bool keep, bool *orphaned)
 {
+	uint64_t old_primary = IV(i)->parent_id;
+	bool regular = S_TYPE(IV(i)->mode) == S_REG && !(IV(i)->internal_flags & APFS_INODE_IS_APFS_PRIVATE);
 	int err;
 
 	*orphaned = false;
@@ -2307,7 +2393,8 @@ unname(struct apfs_wvol *v, uint64_t parent, const char *name, const uint8_t *ke
 		return err;
 	}
 	if (S_TYPE(IV(i)->mode) == S_DIR) {
-		return destroy(v, i, true);
+		err = apfs_dir_stats_move(v, parent, 0, 1, 0);
+		return err == 0 ? destroy(v, i, true) : err;
 	}
 	if (d->sibling != 0) {
 		struct sib_first sf;
@@ -2316,6 +2403,16 @@ unname(struct apfs_wvol *v, uint64_t parent, const char *name, const uint8_t *ke
 			return err;
 		}
 		sib_primary(i, &sf);
+	}
+	if (regular && IV(i)->nlink == 1) {
+		err = apfs_dir_stats_move(v, old_primary, 0, 1, ino_data_bytes(i));
+	} else if (regular && old_primary != IV(i)->parent_id) {
+		err = apfs_dir_stats_move(v, old_primary, IV(i)->parent_id, 1, ino_data_bytes(i));
+	} else {
+		err = apfs_dir_stats_move(v, parent, 0, 0, 0);
+	}
+	if (err != 0) {
+		return err;
 	}
 	if (IV(i)->nlink > 1) {
 		IV(i)->nlink--;
@@ -2458,8 +2555,9 @@ apfs_fs_orphans(struct apfs_wvol *v, int (*cb)(void *ctx, uint64_t id), void *ct
 
 /* Inode I's name NAME in PARENT moved to DNAME in DPARENT (its record D): the inode's or its sibling's record told */
 static int
-renamed(struct apfs_wvol *v, struct ino *i, const struct drec *d, uint64_t dparent, const char *dname)
+renamed(struct apfs_wvol *v, struct ino *i, const struct drec *d, uint64_t sparent, uint64_t dparent, const char *dname)
 {
+	uint64_t old_primary = IV(i)->parent_id;
 	int err;
 
 	if (d->sibling != 0) {
@@ -2475,7 +2573,17 @@ renamed(struct apfs_wvol *v, struct ino *i, const struct drec *d, uint64_t dpare
 		i->has_name = true;
 	}
 	touch(v, i, false);
-	return ino_store(v, i);
+	if ((err = ino_store(v, i)) != 0) {
+		return err;
+	}
+	if (S_TYPE(IV(i)->mode) == S_DIR) {
+		return apfs_dir_stats_move_directory(v, sparent, dparent, i->id);
+	}
+	if (S_TYPE(IV(i)->mode) == S_REG && old_primary != IV(i)->parent_id &&
+	    !(IV(i)->internal_flags & APFS_INODE_IS_APFS_PRIVATE)) {
+		return apfs_dir_stats_move(v, old_primary, IV(i)->parent_id, 1, ino_data_bytes(i));
+	}
+	return apfs_dir_stats_move(v, sparent, dparent, 0, 0);
 }
 
 int
@@ -2530,7 +2638,7 @@ apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t 
 			if ((err = drec_put(v, dkey, dl, &a)) != 0 || (err = drec_put(v, skey, sl, &b)) != 0) {
 				goto out;
 			}
-			if ((err = renamed(v, &si, &sd, dparent, dn)) != 0 || (err = renamed(v, &di, &dd, sparent, sn)) != 0) {
+			if ((err = renamed(v, &si, &sd, sparent, dparent, dn)) != 0 || (err = renamed(v, &di, &dd, dparent, sparent, sn)) != 0) {
 				goto out;
 			}
 		}
@@ -2578,7 +2686,7 @@ apfs_fs_rename(struct apfs_wvol *v, uint64_t sparent, const char *sname, size_t 
 		goto out;
 	}
 	sd.date_added = v->now;
-	if ((err = drec_put(v, dkey, dl, &sd)) != 0 || (err = renamed(v, &si, &sd, dparent, dn)) != 0) {
+	if ((err = drec_put(v, dkey, dl, &sd)) != 0 || (err = renamed(v, &si, &sd, sparent, dparent, dn)) != 0) {
 		goto out;
 	}
 	if (sparent != dparent) {
