@@ -24,6 +24,7 @@ preamble = r'''
 #include "dev/ace6/power/Ace6DcpAicl.h"
 #include "dev/ace6/power/Ace6ChargeCv.h"
 #include "dev/ace6/power/Ace6ChargeVotes.h"
+#include "dev/ace6/power/Ace6UfcsLimits.h"
 #include "dev/ace6/power/Ace6Sn28Auth.h"
 #include "Sm8750SocInfo.h"
 #include "dev/ace6/power/Ace6SdpActuation.h"
@@ -41,6 +42,15 @@ static uint64_t now = 100;
 static unsigned wakeups, sent, query, probes, ufcs_notices;
 static struct ace6_ufcs_pdo mock_pdo;
 static uint64_t mock_ufcs_word;
+static bool mock_pump_active;
+static int mock_pump_error;
+
+int ace6_sc8517_read_enabled(bool *enabled)
+{
+    if (mock_pump_error) return mock_pump_error;
+    *enabled = mock_pump_active;
+    return 0;
+}
 static unsigned usbtemp_requests, usbtemp_invalidations;
 static unsigned mode = ACE6_BATTERY_SN28_GENI;
 static int last_probe[4];

@@ -694,6 +694,7 @@ loader_return(void)
 	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
 	if (!ace6_adsp_can_return()) loader_reset_unquiesced();
 	if (!ace6_sn28_can_return()) loader_reset_unquiesced();
+	if (!ace6_power_i2c_can_return()) loader_reset_unquiesced();
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */

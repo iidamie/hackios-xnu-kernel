@@ -8,6 +8,8 @@ ufcs_reset(void)
     assert(battery.ufcs_probe && battery.cv_available && battery.dcp_policy && !battery.qc2_policy);
     battery.policy_enabled_once = true;
     ufcs_notices = 0;
+    mock_pump_active = false;
+    mock_pump_error = 0;
     wired_round(ACE6_USB_TYPE_BRICK_ID, 0, 1, 500000, 5000000);
     assert(battery.ufcs.phase == BATT_UFCS_CHECK_IDLE && !battery.setting);
 }
@@ -51,7 +53,9 @@ ufcs_complete_exit(void)
     now = battery.ufcs.due_ms - 1;
     assert(battery_poll() && !set_pending);
     now++;
-    assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM && set_value == 0);
+    assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
+    ufcs_reply(0);
+    assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM && set_value == 0);
     ufcs_reply(0);
     assert(!battery.ufcs.owns_session && battery.ufcs.phase == BATT_UFCS_IDLE && battery.ufcs.attempted);
 }
@@ -105,7 +109,7 @@ test_ufcs_capabilities(void)
     assert(battery_poll());
     ufcs_read_source();
     ufcs_reply(1);
-    assert(battery.ufcs.mos_active && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(0);
     assert(!pending && battery.ufcs.phase == BATT_UFCS_EXIT_MOS);
@@ -121,7 +125,7 @@ test_ufcs_capabilities(void)
     ufcs_reply(0);
     assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
     ufcs_reply(0);
-    assert(battery.ufcs.phase == BATT_UFCS_IDLE && !battery.ufcs.mos_active);
+    assert(battery.ufcs.phase == BATT_UFCS_IDLE);
 
     ufcs_read_pdo(ACE6_UFCS_EMARK_READY);
     assert(pending && query == ACE6_UFCS_EMARK);
@@ -171,10 +175,93 @@ test_ufcs_probe(void)
     puts("UFCS worker: asynchronous handshake, PDO read, verified release, stale events and interruption passed");
 }
 
+static void
+test_ufcs_pump_interlocks(void)
+{
+    ufcs_reset();
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    mock_pump_error = EIO;
+    ufcs_reply(0);
+    assert(battery.ufcs.foreign_session && !set_pending);
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    mock_pump_error = 0;
+    mock_pump_active = true;
+    ufcs_reply(0);
+    assert(battery.ufcs.foreign_session && !set_pending);
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    mock_pump_active = false;
+    ufcs_reply(0);
+    assert(battery.ufcs.phase == BATT_UFCS_IDLE && !set_pending);
+
+    ufcs_reset();
+    ufcs_start_request();
+    ufcs_reply(0);
+    now = battery.ufcs.deadline_ms;
+    assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+    const int failures[] = { EIO, 0, 0 };
+    for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        now = battery.ufcs.due_ms;
+        assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+        ufcs_reply(0);
+        now = battery.ufcs.due_ms;
+        assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
+        mock_pump_error = failures[i];
+        mock_pump_active = i == 1;
+        ufcs_reply(0);
+        assert(battery.ufcs.owns_session);
+        assert(set_pending == (i == 2));
+    }
+    assert(set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
+    ufcs_reply(0);
+    assert(battery.ufcs.phase == BATT_UFCS_IDLE && !battery.ufcs.owns_session);
+    puts("UFCS pump: unknown/active preflight and independent ADSP and SC8517 shutdown checks passed");
+}
+
+static void
+test_ufcs_source_ceiling(void)
+{
+    const uint64_t mark = (UINT64_C(2) << 40) | (UINT64_C(7) << 32) | (UINT64_C(1100) << 16) | 1200;
+    const uint64_t vendor = (UINT64_C(1100) << 16) | 1095;
+    const uint64_t short_voltage = (UINT64_C(1099) << 16) | 1200;
+    const uint64_t words[] = { vendor, short_voltage, vendor | (UINT64_C(1) << 32) };
+    assert(ace6_ufcs_vendor_limit(words + 1, 2) == 0);
+    assert(ace6_ufcs_vendor_limit(words, 3) == 10950);
+    assert(ace6_ufcs_vendor_limit(words, ACE6_UFCS_PDO_MAX + 1) == 0);
+
+    struct ace6_ufcs_caps caps = {
+        .pdo = { { 5000, 11000, 500, 10950, 20, 50, 2 } }, .pdo_count = 1,
+        .vendor_limit_ma = ace6_ufcs_vendor_limit(words, 3),
+    };
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    caps.emark = mark ^ (UINT64_C(3) << 40);
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    caps.emark = (mark & ~UINT64_C(0xffff0000)) | (UINT64_C(1099) << 16);
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    caps.emark = mark;
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000) == 10950);
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 10990));
+    caps.vendor_limit_ma = 8240;
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000) == 8200);
+    caps.emark &= ~(UINT64_C(7) << 32);
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000) == 6500);
+    caps.pdo[0].step_ma = 0;
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    caps.pdo_count = ACE6_UFCS_PDO_MAX + 1;
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    assert(ace6_ufcs_bypass_start_mv(3889) == 8150);
+    assert(!ace6_ufcs_bypass_start_mv(0));
+    assert(!ace6_ufcs_bypass_start_mv(INT32_MAX));
+    puts("UFCS source ceiling: vendor and cable ratings, PDO steps and 2S startup threshold passed");
+}
+
 int
 main(void)
 {
     test_ufcs_capabilities();
     test_ufcs_probe();
+    test_ufcs_pump_interlocks();
+    test_ufcs_source_ceiling();
     return 0;
 }

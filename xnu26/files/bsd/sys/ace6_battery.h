@@ -57,5 +57,6 @@ void ace6_sn28_usb_changed(void);
 void ace6_sn28_init(void);
 void ace6_sn28_stop(void);
 bool ace6_sn28_can_return(void);
+bool ace6_power_i2c_can_return(void);
 
 #endif

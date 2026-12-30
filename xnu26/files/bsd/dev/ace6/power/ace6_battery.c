@@ -14,8 +14,10 @@
 #include "Ace6DcpAicl.h"
 #include "Ace6ChargeCv.h"
 #include "Ace6ChargeVotes.h"
+#include "Ace6UfcsLimits.h"
 #include "ace6_usbtemp.h"
 #include "ace6_usbdischg.h"
+#include "ace6_power_i2c.h"
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
@@ -91,15 +93,16 @@ enum battery_ufcs_phase {
 	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_WAIT_EMARK, BATT_UFCS_READ_EMARK,
 	BATT_UFCS_WAIT_POWER, BATT_UFCS_READ_POWER, BATT_UFCS_SOURCE_LOW, BATT_UFCS_SOURCE_HIGH,
 	BATT_UFCS_READ_ADSP_MOS,
-	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_RELEASE_DPDM,
+	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP, BATT_UFCS_RELEASE_DPDM,
 };
 
 struct battery_ufcs {
 	enum battery_ufcs_phase phase;
+	struct ace6_ufcs_caps caps;
 	unsigned notices, exit_polls;
 	uint32_t info_low;
 	uint64_t due_ms, deadline_ms;
-	bool attempted, waiting, owns_session, exit_sent, foreign_session, mos_active;
+	bool attempted, waiting, owns_session, exit_sent, foreign_session;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */

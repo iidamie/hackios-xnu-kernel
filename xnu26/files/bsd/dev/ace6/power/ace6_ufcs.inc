@@ -62,6 +62,14 @@ battery_ufcs_safe(uint64_t now)
 	    ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified;
 }
 
+static bool
+battery_ufcs_attachment_ok(uint64_t now)
+{
+	battery.ufcs.notices |= ace6_adsp_pmic_take_ufcs_notices();
+	return battery_check_notice() && !(battery.ufcs.notices &
+	    (ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_FIRMWARE_EXIT)) && battery_ufcs_safe(now);
+}
+
 static unsigned
 battery_poll_ufcs(uint64_t now, bool stopping)
 {
@@ -91,7 +99,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(ufcs->phase == BATT_UFCS_START ? now + UFCS_EVENT_MS : now, ECANCELED);
 		}
 		switch (ufcs->phase) {
-		case BATT_UFCS_CHECK_IDLE:
+		case BATT_UFCS_CHECK_IDLE: {
 			if (sample.value != 0) {
 				/* Keep the buck path at its initial limit while an
 				 * existing firmware session still owns DP/DM. */
@@ -100,9 +108,20 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
 				break;
 			}
+			bool pump_active;
+			int pump_error = ace6_sc8517_read_enabled(&pump_active);
+			if (pump_error || pump_active) {
+				if (!ufcs->foreign_session) hakios_tl("ace6-battery: SC8517 idle unconfirmed error=%d\n", pump_error);
+				ufcs->foreign_session = true;
+				battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, battery_now_ms() + BATT_PERIOD_MS);
+				break;
+			}
+			now = battery_now_ms();
 			if (ufcs->foreign_session) return battery_ufcs_end(now, 0);
+			if (!battery_ufcs_attachment_ok(now)) return battery_ufcs_end(now, ECANCELED);
 			battery_ufcs_advance(BATT_UFCS_DPDM, now);
 			break;
+		}
 		case BATT_UFCS_DPDM:
 			battery_ufcs_advance(BATT_UFCS_START, now);
 			break;
@@ -121,8 +140,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			ufcs->deadline_ms = now + UFCS_EVENT_MS;
 			break;
 		case BATT_UFCS_READ_PDO:
+			if (sample.value < 1 || sample.value > ACE6_UFCS_PDO_MAX)
+				return battery_ufcs_end(now, EPROTO);
+			ufcs->caps.pdo_count = sample.value;
 			for (int32_t i = 0; i < sample.value; i++) {
 				const struct ace6_ufcs_pdo *pdo = &sample.pdo[i];
+				ufcs->caps.pdo[i] = *pdo;
 				hakios_tl("ace6-battery: UFCS PDO %u mV=%u-%u step=%u mA=%u-%u step=%u\n",
 				    (unsigned)pdo->index, pdo->min_mv, pdo->max_mv, (unsigned)pdo->step_mv,
 				    pdo->min_ma, pdo->max_ma, (unsigned)pdo->step_ma);
@@ -132,6 +155,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			break;
 		case BATT_UFCS_READ_EMARK: {
 			uint64_t mark = sample.ufcs_words[0];
+			ufcs->caps.emark = mark;
 			hakios_tl("ace6-battery: UFCS e-marker type=%u version=%u max_mV=%u max_mA=%u\n",
 			    (unsigned)((mark >> 40) & 3), (unsigned)((mark >> 32) & 0xff),
 			    (unsigned)((mark >> 16) & 0xffff) * 10, (unsigned)(mark & 0xffff) * 10);
@@ -139,6 +163,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			break;
 		}
 		case BATT_UFCS_READ_POWER:
+			if (sample.value < 1 || sample.value > ACE6_UFCS_PDO_MAX)
+				return battery_ufcs_end(now, EPROTO);
+			ufcs->caps.vendor_limit_ma = ace6_ufcs_vendor_limit(sample.ufcs_words, sample.value);
 			for (int32_t i = 0; i < sample.value; i++) {
 				uint64_t info = sample.ufcs_words[i];
 				hakios_tl("ace6-battery: UFCS vendor power index=%u type=%u max_mV=%u max_mA=%u\n",
@@ -164,15 +191,21 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_READ_ADSP_MOS, now);
 			break;
 		}
-		case BATT_UFCS_READ_ADSP_MOS:
-			ufcs->mos_active = sample.value != 0;
+		case BATT_UFCS_READ_ADSP_MOS: {
 			hakios_tl("ace6-battery: UFCS ADSP MOS=%d verify_ready=%u\n",
 			    sample.value, (unsigned)((ufcs->notices & ACE6_UFCS_VERIFY_READY) != 0));
+			struct ace6_charge_gauge gauge;
+			if (ace6_sn28_charge_snapshot(&gauge, now)) {
+				uint32_t start_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);
+				uint32_t ceiling_ma = ace6_ufcs_source_ceiling_ma(&ufcs->caps, ACE6_UFCS_TARGET_MV);
+				hakios_tl("ace6-battery: UFCS bypass threshold_mV=%u source ceiling_mV=%u ceiling_mA=%u\n",
+				    start_mv, ACE6_UFCS_TARGET_MV, ceiling_ma);
+			}
 			return battery_ufcs_end(now, 0);
+		}
 		case BATT_UFCS_EXIT_CHECK:
 			if (sample.value == 0) {
-				battery_ufcs_advance(ufcs->mos_active ? BATT_UFCS_EXIT_MOS : BATT_UFCS_RELEASE_DPDM,
-				    now + UFCS_EXIT_SETTLE_MS);
+				battery_ufcs_advance(BATT_UFCS_EXIT_MOS, now + UFCS_EXIT_SETTLE_MS);
 			} else if (!ufcs->exit_sent) {
 				battery_ufcs_advance(BATT_UFCS_EXIT, now);
 			} else if (++ufcs->exit_polls == UFCS_EXIT_POLLS) {
@@ -186,11 +219,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, now);
 			break;
 		case BATT_UFCS_EXIT_MOS:
-			/* If the firmware enabled MOS during negotiation, keep
-			 * the buck path at its initial limit until it drops. */
+			/* An early abort may have missed MOS becoming active. Require
+			 * an independent off sample on every exit that we own. */
 			if (sample.value != 0) return battery_ufcs_end(now, EBUSY);
-			ufcs->mos_active = false;
-			battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
+			battery_ufcs_advance(BATT_UFCS_EXIT_PUMP, now);
 			break;
 		case BATT_UFCS_RELEASE_DPDM:
 			ufcs->owns_session = false;
@@ -234,6 +266,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
 	}
 	if (now < ufcs->due_ms) return 10;
+	if (ufcs->phase == BATT_UFCS_EXIT_PUMP) {
+		bool pump_active;
+		int pump_error = ace6_sc8517_read_enabled(&pump_active);
+		if (pump_error || pump_active) return battery_ufcs_end(now, pump_error ? pump_error : EBUSY);
+		hakios_tl("ace6-battery: SC8517 output disabled\n");
+		battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
+	}
 	int error;
 	switch (ufcs->phase) {
 	case BATT_UFCS_CHECK_IDLE:

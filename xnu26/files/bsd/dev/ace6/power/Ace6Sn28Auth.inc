@@ -13,7 +13,7 @@ sn28_auth_smem_read(void *context, uint32_t offset, uint32_t *value)
 static bool
 sn28_auth_write(void *context, uint8_t reg, const uint8_t *bytes, unsigned count)
 {
-    struct xg_geni *geni = context;
+    struct ace6_hub_i2c *geni = context;
     return !hakios_geni_i2c_write_reg(&geni->i2c, XgAddress, reg, bytes, count);
 }
 
@@ -31,7 +31,7 @@ sn28_auth_wait(__unused void *context, unsigned ms)
 }
 
 static bool
-sn28_verify_pack(struct xg_geni *geni)
+sn28_verify_pack(struct ace6_hub_i2c *geni)
 {
     /* The OnePlus provider uses only the two bootloader slots from the
      * global SMEM item. Keep the hardware's responses and inputs private. */

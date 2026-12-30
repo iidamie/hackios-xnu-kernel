@@ -8,10 +8,12 @@ static uint32_t rd(vm_offset_t address);
 static void wr(vm_offset_t address, uint32_t value);
 #define KERNEL 1
 #include "power/Sn28Geni.h"
+#include "power/Ace6Sc8517.h"
 #undef KERNEL
 
 enum { TEST_PIN_SDA = 0x1000, TEST_PIN_SCL = 0x2000 };
-static uint32_t gcc_votes, rcg, pin_cfg[2];
+static uint32_t gcc_votes, se8_votes, rcg, pin_cfg[2];
+static const struct ace6_hub_port *active_port;
 static unsigned no_clock, command_delays;
 static uint64_t wire_time;
 static bool stop_requested;
@@ -28,11 +30,13 @@ ace6_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
 enum ace6_rpmh_bcm_result
 ace6_rpmh_bcm_batch(uint32_t client, const struct ace6_rpmh_bcm_vote *votes, unsigned count)
 {
-	assert(client == ACE6_RPMH_CLIENT_SN28 && count == 3);
+	assert(client == ACE6_RPMH_CLIENT_POWER_I2C && count == 3);
 	assert(strcmp(votes[0].name, "QUP0") == 0 && votes[0].x == votes[0].y);
 	assert(strcmp(votes[1].name, "CN0") == 0 && votes[1].keepalive_mask == 1 && !votes[1].x);
 	assert(strcmp(votes[2].name, "CN1") == 0 && votes[2].x == votes[0].x && votes[2].y == votes[0].y);
-	assert((gcc_votes & ((1u << 8) | (1u << 11))) == 0);
+	assert((gcc_votes & ((1u << 8) | (1u << 11))) == 0 ||
+	    active_port == &sc8517_hub_port);
+	assert((se8_votes & (1u << 14)) == 0);
 	if (votes[0].x && icc_acquire_result == ACE6_RPMH_BCM_NOT_SUBMITTED) return icc_acquire_result;
 	icc_active = votes[0].x != 0;
 	return icc_active ? icc_acquire_result : ACE6_RPMH_BCM_COMPLETED;
@@ -43,7 +47,8 @@ rd(vm_offset_t address)
 {
 	if (address >= GENI_MODEL_BASE) {
 		assert(icc_active);
-		assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
+		assert((gcc_votes & 0x180) == 0x180);
+		assert((active_port == &sn28_hub_port ? gcc_votes : se8_votes) & (1u << active_port->bit));
 		assert(address != GENI_MODEL_BASE + GENI_SE_CLK_SEL);
 		assert(address != GENI_MODEL_BASE + GENI_SE_S_CLK_CFG);
 		return geni_model_rd(address);
@@ -51,17 +56,18 @@ rd(vm_offset_t address)
 	switch (address) {
 	case TEST_PIN_SDA: return pin_cfg[0];
 	case TEST_PIN_SCL: return pin_cfg[1];
-	case SN28_GCC_BASE + SN28_GCC_VOTE: return gcc_votes;
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_CFG: return rcg;
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG: return 0;
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_M:
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_N:
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_D: return 0;
-	case SN28_GCC_BASE + SN28_GCC_AHB: return CC_CBCR_OFF | CC_CBCR_HW_CTL;
-	case SN28_GCC_BASE + SN28_GCC_CORE: return no_clock == 8 ? CC_CBCR_OFF : 0;
-	case SN28_GCC_BASE + SN28_GCC_SE: return no_clock == 11 ? CC_CBCR_OFF : 0;
-	default: assert(false); return 0;
+	case ACE6_HUB_GCC_BASE + ACE6_HUB_GCC_VOTE: return gcc_votes;
+	case ACE6_HUB_GCC_BASE + 0x52010: return se8_votes;
+	case ACE6_HUB_GCC_BASE + ACE6_HUB_GCC_AHB: return CC_CBCR_OFF | CC_CBCR_HW_CTL;
+	case ACE6_HUB_GCC_BASE + ACE6_HUB_GCC_CORE: return no_clock == 8 ? CC_CBCR_OFF : 0;
+	default: break;
 	}
+	uint32_t offset = address - ACE6_HUB_GCC_BASE;
+	if (offset == active_port->branch) return no_clock == active_port->bit ? CC_CBCR_OFF : 0;
+	if (offset == active_port->rcg + CC_RCG_CFG) return rcg;
+	assert(offset == active_port->rcg || offset == active_port->rcg + CC_RCG_M ||
+	    offset == active_port->rcg + CC_RCG_N || offset == active_port->rcg + CC_RCG_D);
+	return 0;
 }
 
 static void
@@ -69,7 +75,8 @@ wr(vm_offset_t address, uint32_t value)
 {
 	if (address >= GENI_MODEL_BASE) {
 		assert(icc_active);
-		assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
+		assert((gcc_votes & 0x180) == 0x180);
+		assert((active_port == &sn28_hub_port ? gcc_votes : se8_votes) & (1u << active_port->bit));
 		assert(address != GENI_MODEL_BASE + GENI_SE_CLK_SEL);
 		assert(address != GENI_MODEL_BASE + GENI_SE_S_CLK_CFG);
 		geni_model_wr(address, value);
@@ -78,17 +85,20 @@ wr(vm_offset_t address, uint32_t value)
 	switch (address) {
 	case TEST_PIN_SDA: pin_cfg[0] = value; break;
 	case TEST_PIN_SCL: pin_cfg[1] = value; break;
-	case SN28_GCC_BASE + SN28_GCC_VOTE: gcc_votes = value; break;
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG + CC_RCG_CFG: rcg = value; break;
-	case SN28_GCC_BASE + SN28_GCC_SE_RCG: break;
-	default: assert(false);
+	case ACE6_HUB_GCC_BASE + ACE6_HUB_GCC_VOTE: gcc_votes = value; break;
+	case ACE6_HUB_GCC_BASE + 0x52010: se8_votes = value; break;
+	default:
+		if (address == ACE6_HUB_GCC_BASE + active_port->rcg + CC_RCG_CFG) rcg = value;
+		else assert(address == ACE6_HUB_GCC_BASE + active_port->rcg);
 	}
 }
 
-static struct xg_geni
+static struct ace6_hub_i2c
 setup(void)
 {
 	geni_model_reset(GENI_SE_I2C);
+	active_port = &sn28_hub_port;
+	se8_votes = 1u << 5;
 	geni.dev.addr = XgAddress;
 	*geni_reg(GENI_I2C_IO_STATUS) = 3;
 	*geni_reg(GENI_I2C_SCL_COUNTERS) = 0x123;
@@ -101,10 +111,11 @@ setup(void)
 	stop_requested = false;
 	icc_active = false;
 	icc_acquire_result = ACE6_RPMH_BCM_COMPLETED;
-	return (struct xg_geni){
-		.gcc = { .name = "gcc", .base = SN28_GCC_BASE },
+	return (struct ace6_hub_i2c){
+		.gcc = { .name = "gcc", .base = ACE6_HUB_GCC_BASE },
 		.i2c = { .se = { .name = "hub S1", .base = GENI_MODEL_BASE, .i2c_hub = true }, .source_hz = 19200000 },
 		.pins = { TEST_PIN_SDA, TEST_PIN_SCL },
+		.port = active_port,
 	};
 }
 
@@ -151,14 +162,48 @@ restored(void)
 	assert(*geni_reg(GENI_I2C_SCL_COUNTERS) == 0x123);
 }
 
+static void
+test_sc8517(void)
+{
+	struct ace6_hub_i2c device = setup();
+	device.port = active_port = &sc8517_hub_port;
+	geni.dev.addr = 0x69;
+	geni.dev.reg[2] = 0x81;
+	/* Existing S1 and AHB votes belong to another owner. */
+	gcc_votes |= 1u << 11;
+	assert(ace6_hub_i2c_begin(&device) == NULL);
+	assert(*geni_reg(GENI_I2C_SCL_COUNTERS) == ((7u << 20) | (10u << 10) | 24));
+	bool enabled = false;
+	assert(!ace6_sc8517_read_work_status(&device.i2c, &enabled) && enabled);
+	geni.dev.reg[2] = 0x80;
+	assert(!ace6_sc8517_read_work_status(&device.i2c, &enabled) && !enabled);
+	assert(geni.commands == 4 && geni.stops == 2 && geni.dev.reg[2] == 0x80);
+	geni.dev.addr = 0x55;
+	enabled = true;
+	assert(ace6_sc8517_read_work_status(&device.i2c, &enabled) && enabled);
+	assert(ace6_hub_i2c_wait_complete(&device));
+	assert(ace6_hub_i2c_end(&device));
+	assert(se8_votes == (1u << 5) && (gcc_votes & (1u << 11)));
+	gcc_votes &= ~(1u << 11);
+	restored();
+
+	device = setup();
+	device.port = active_port = &sc8517_hub_port;
+	no_clock = sc8517_hub_port.bit;
+	assert(ace6_hub_i2c_begin(&device) && !geni.reads);
+	assert(ace6_hub_i2c_end(&device));
+	assert(se8_votes == (1u << 5));
+	restored();
+}
+
 int
 main(void)
 {
-	struct xg_geni device = setup();
-	assert(xg_geni_begin(&device) == NULL);
+	struct ace6_hub_i2c device = setup();
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	assert(*geni_reg(GENI_I2C_SCL_COUNTERS) == ((10u << 20) | (11u << 10) | 26));
 	assert(*geni_reg(GENI_SE_M_CLK_CFG) == (7u << 4 | 1));
-	assert(pin_cfg[0] == SN28_PIN_I2C && pin_cfg[1] == SN28_PIN_I2C);
+	assert(pin_cfg[0] == ACE6_HUB_PIN_I2C && pin_cfg[1] == ACE6_HUB_PIN_I2C);
 	word(XgMac + 2, 3861);
 	word(XgMac + 4, 3856);
 	word(0x08, 7717);
@@ -177,16 +222,16 @@ main(void)
 	assert(sample.remaining_mah == 2218 && sample.full_mah == 3191 && sample.cycles == 374);
 	assert(sample.soh_percent == 94);
 	assert(command_delays == 1 && geni.commands == 19 && geni.stops == 10);
-	assert(xg_geni_wait_complete(&device));
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_wait_complete(&device));
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 	/* The status left by the first sample must not veto the next transfer. */
 	*geni_reg(GENI_I2C_IO_STATUS) = 2;
-	assert(xg_geni_begin(&device) == NULL);
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	uint16_t capacity = 0;
 	assert(xg_gauge_read_word(&io, XgFullCapacity, &capacity) == XgOk && capacity == 3191);
-	assert(xg_geni_wait_complete(&device));
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_wait_complete(&device));
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	/* A target completing beyond the former 1 ms margin is still within
@@ -194,18 +239,18 @@ main(void)
 	device = setup();
 	device.i2c.now_us = test_now_us;
 	device.i2c.wait_us = test_wait_us;
-	assert(xg_geni_begin(&device) == NULL);
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	geni.dev.holds = true;
 	assert(xg_geni_select_mac(&device, XgDaStatus1) == XgOk);
 	assert(wire_time >= 3000 && geni.cancels == 0);
 	geni.dev.holds = stop_requested = true;
 	assert(xg_geni_select_mac(&device, XgDaStatus1) == XgIo);
-	assert(geni.cancels == 1 && xg_geni_wait_complete(&device));
-	assert(xg_geni_end(&device));
+	assert(geni.cancels == 1 && ace6_hub_i2c_wait_complete(&device));
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
-	assert(xg_geni_begin(&device) == NULL);
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	const uint16_t leap_day = (2024 - 1980) << 9 | 2 << 5 | 29;
 	word(XgMac + 22, leap_day);
 	geni.dev.reg[XgMac + 24] = (uint8_t)(0xff - (leap_day & 0xff) - (leap_day >> 8));
@@ -214,27 +259,27 @@ main(void)
 	struct xg_eco_details details = xg_gauge_read_eco_details(&io);
 	assert(details.first_use_yyyymmdd == 20240229 && details.ui_soh_percent == 93);
 	assert(command_delays == 1 && geni.commands == 3 && geni.stops == 2);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
-	assert(xg_geni_begin(&device) == NULL);
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	word(XgMac + 2, 3608);
 	word(XgMac + 4, 3605);
 	uint16_t qmax_mah[2] = { 0 };
 	assert(xg_gauge_read_qmax(&io, qmax_mah) == XgOk);
 	assert(qmax_mah[0] == 3608 && qmax_mah[1] == 3605);
 	assert(command_delays == 1 && geni.commands == 3 && geni.stops == 2);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
-	assert(xg_geni_begin(&device) == NULL);
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	word(XgMac + 2, 3599);
 	word(XgMac + 4, 12001);
 	assert(xg_gauge_read_qmax(&io, qmax_mah) == XgData);
 	assert(qmax_mah[0] == 3608 && qmax_mah[1] == 3605);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	uint8_t invalid_eco[27] = { 0 };
@@ -252,35 +297,38 @@ main(void)
 
 	device = setup();
 	icc_acquire_result = ACE6_RPMH_BCM_UNCONFIRMED;
-	assert(xg_geni_begin(&device) && icc_active && geni.reads == 0);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_begin(&device) && icc_active && geni.reads == 0);
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
 	icc_acquire_result = ACE6_RPMH_BCM_NOT_SUBMITTED;
-	assert(xg_geni_begin(&device) && !icc_active && geni.reads == 0);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_begin(&device) && !icc_active && geni.reads == 0);
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
 	no_clock = 11;
-	assert(xg_geni_begin(&device) && geni.reads == 0);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_begin(&device) && geni.reads == 0);
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
 	geni.protocol = GENI_SE_SPI;
-	assert(xg_geni_begin(&device) && geni.writes == 0);
-	assert(xg_geni_end(&device));
+	assert(ace6_hub_i2c_begin(&device) && geni.writes == 0);
+	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	device = setup();
-	assert(xg_geni_begin(&device) == NULL);
+	assert(ace6_hub_i2c_begin(&device) == NULL);
 	geni.dev.holds = geni.deaf = true;
 	assert(xg_gauge_read_pack(&io, &sample) == XgIo);
-	assert(!xg_geni_wait_complete(&device));
-	assert(geni.cancels == 1 && geni.aborts == 1 && !xg_geni_end(&device));
-	assert((gcc_votes & SN28_CLOCK_VOTES) == SN28_CLOCK_VOTES);
+	assert(!ace6_hub_i2c_wait_complete(&device));
+	assert(geni.cancels == 1 && geni.aborts == 1 && !ace6_hub_i2c_end(&device));
+	assert((gcc_votes & 0x180) == 0x180);
+		assert((active_port == &sn28_hub_port ? gcc_votes : se8_votes) & (1u << active_port->bit));
+	test_sc8517();
+	puts("SC8517 GENI 400 kHz, status reads, bus errors and shared clock restoration PASS");
 	puts("SN28 GENI register timing, full sample and resource lifecycle PASS");
 	return 0;
 }

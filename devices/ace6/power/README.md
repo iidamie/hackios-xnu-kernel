@@ -289,9 +289,11 @@ control requires a confirmed PLQ110 firmware interface.
 the PMIC worker uses the stock ADSP to identify the adapter, reads device
 info, PDOs, vendor e-marker capability, vendor power data, and measured
 adapter output. The firmware's verify-ready indication and ADSP MOS readback
-are separate observations. A MOS observed active must clear after UFCS exits
-before normal DCP AICL can resume. Existing connector protections and the
-initial ICL remain active.
+are separate observations. The worker checks the physical SC8517 over GENI
+SE8, serialized with the SN28 controller's hub accesses. It confirms firmware
+exit, ADSP MOS off and SC8517 off before normal DCP AICL can resume. Existing
+connector protections and the initial ICL remain active. The reported source
+ceiling combines the board current limit, PDO, cable and vendor capabilities.
 
 This profile performs capability discovery at 5 V. Genuine adapter
 authentication, physical SC8517 control, and dynamic UFCS voltage/current

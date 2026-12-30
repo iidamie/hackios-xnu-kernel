@@ -66,7 +66,7 @@ def compile_unit(unit, args, config, database):
                 "bsd/dev/ace6/power/ace6_sn28.c"}:
         flags.extend(("-include", "stdbool.h", "-include", "sys/types.h",
                       "-include", str(COMMON / "include/board/input.h")))
-    if path.name == "ace6_sn28.c":
+    if path.name in {"ace6_sn28.c", "ace6_power_i2c.c"}:
         flags.extend((f"-I{BOARD / 'power'}", "-iquote", str(COMMON / "drivers/board")))
     for option, name in (
         (args.full_performance, "ACE6_FULL_PERFORMANCE"),

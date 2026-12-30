@@ -17,6 +17,7 @@
 #define HAKIOS_CC_JOURNAL_SIZE 4
 #include "mmio.h"
 #include "Sn28Geni.h"
+#include "ace6_power_i2c.h"
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
@@ -145,12 +146,13 @@ sn28_sample_gpio(struct sn28_gpio *gpio, struct xg_pack *sample)
 #include "Ace6Sn28Auth.inc"
 
 static enum xg_result
-sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_details *details,
+sn28_sample_geni(struct ace6_hub_i2c *geni, struct xg_pack *sample, struct xg_eco_details *details,
     uint16_t qmax_mah[2], bool first_sample, bool log_setup_error, bool *verified)
 {
 	const struct xg_gauge_io io = { geni, xg_geni_read, xg_geni_select_mac, sn28_delay };
+	if (!ace6_power_i2c_claim()) return XgRestore;
 	sn28_bus_safe = false;
-	const char *error = xg_geni_begin(geni);
+	const char *error = ace6_hub_i2c_begin(geni);
 	if (error) {
 		if (log_setup_error) hakios_tl("ace6-sn28: GENI setup: %s\n", error);
 	} else if (first_sample) {
@@ -164,13 +166,15 @@ sn28_sample_geni(struct xg_geni *geni, struct xg_pack *sample, struct xg_eco_det
 		xg_gauge_read_qmax(&io, qmax_mah);
 	}
 	if (!result && verified) *verified = sn28_verify_pack(geni);
-	bool idle = error || xg_geni_wait_complete(geni);
+	bool idle = error || ace6_hub_i2c_wait_complete(geni);
 	if (!idle) {
 		hakios_tl("ace6-sn28: GENI idle timeout status=%#x io=%#x\n",
 		    hakios_geni_se_rd(&geni->i2c.se, GENI_SE_STATUS),
 		    hakios_geni_se_rd(&geni->i2c.se, GENI_I2C_IO_STATUS));
 	}
-	if (!xg_geni_end(geni)) {
+	bool restored = ace6_hub_i2c_end(geni);
+	ace6_power_i2c_release(restored);
+	if (!restored) {
 		hakios_tl("ace6-sn28: GENI resource restoration failed\n");
 		return XgRestore;
 	}
@@ -225,10 +229,11 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	uint64_t details_at = 0, details_period, auth_retry_at = 0;
 	bool pack_verified = false;
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &details_period);
-	struct xg_geni geni = {
+	struct ace6_hub_i2c geni = {
 		.gcc = { .name = "gcc" },
 		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000,
 		    .now_us = sn28_geni_now_us, .wait_us = sn28_geni_wait_us },
+		.port = &sn28_hub_port,
 	};
 	struct sn28_gpio gpio = {
 		.physical = trunc_page(xg_pin(XgSda)),
@@ -242,7 +247,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	if (!gpio.mapping) hakios_tl("ace6-sn28: cannot map gauge GPIO\n");
 	bool mapped = gpio.mapping != 0;
 	if (mapped && hardware) {
-		geni.gcc.base = ml_io_map_unmappable(SN28_GCC_BASE, round_page(SN28_GCC_BYTES), VM_WIMG_IO);
+		geni.gcc.base = ml_io_map_unmappable(ACE6_HUB_GCC_BASE, round_page(ACE6_HUB_GCC_BYTES), VM_WIMG_IO);
 		geni.i2c.se.base = ml_io_map_unmappable(SN28_GENI_BASE, GENI_SE_SIZE, VM_WIMG_IO);
 		for (unsigned pin = 0; pin < 2; pin++) geni.pins[pin] = gpio.mapping + xg_pin(pin) - gpio.physical;
 		mapped = geni.gcc.base && geni.i2c.se.base;
@@ -305,7 +310,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	}
 	if (qualify) sn28_record_charge_sample(NULL, 0, false);
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
-	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, round_page(SN28_GCC_BYTES));
+	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, round_page(ACE6_HUB_GCC_BYTES));
 	if (gpio.mapping) ml_io_unmap(gpio.mapping, bytes);
 	sn28_live = false;
 	thread_terminate(current_thread());
