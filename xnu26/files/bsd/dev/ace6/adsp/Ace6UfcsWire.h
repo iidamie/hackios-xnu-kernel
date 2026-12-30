@@ -11,6 +11,7 @@ enum {
 	ACE6_UFCS_BUFFER = 0x10005, ACE6_UFCS_BUFFER_REQ_BYTES = 20,
 	ACE6_UFCS_BUFFER_OFFSET = 16, ACE6_UFCS_BUFFER_BYTES = 128,
 	ACE6_UFCS_BUFFER_REPLY_BYTES = ACE6_UFCS_BUFFER_OFFSET + ACE6_UFCS_BUFFER_BYTES + 8,
+	ACE6_UFCS_VERIFY_MESSAGE_ID = 3,
 	ACE6_UFCS_HANDSHAKE = 1u << 0, ACE6_UFCS_PDO_READY = 1u << 1,
 	ACE6_UFCS_FIRMWARE_EXIT = 1u << 2, ACE6_UFCS_ATTACHMENT_CHANGED = 1u << 3,
 	ACE6_UFCS_VERIFY_READY = 1u << 4, ACE6_UFCS_EMARK_READY = 1u << 5,
@@ -19,6 +20,46 @@ enum {
 	    ACE6_UFCS_VERIFY_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY,
 	ACE6_UFCS_SESSION_ABORT = ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_FIRMWARE_EXIT,
 };
+
+enum ace6_ufcs_verdict {
+	ACE6_UFCS_NO_VERDICT, ACE6_UFCS_INVALID_VERDICT, ACE6_UFCS_DENIED, ACE6_UFCS_VERIFIED,
+};
+
+struct ace6_ufcs_session_id {
+	uint64_t attachment, transport;
+};
+
+static inline bool
+ace6_ufcs_same_session(struct ace6_ufcs_session_id a, struct ace6_ufcs_session_id b)
+{
+	return a.attachment && a.transport && a.attachment == b.attachment && a.transport == b.transport;
+}
+
+static inline bool
+ace6_ufcs_same_transport(struct ace6_ufcs_session_id a, struct ace6_ufcs_session_id b)
+{
+	return a.transport && a.transport == b.transport;
+}
+
+/* Reply to an in-flight adapter verification on the serialized PMIC slot.
+ * The request owner supplies its saved attachment and channel lifetime,
+ * and must retire the slot on timeout or invalidation before issuing another.
+ * Notification 0x75 and the provider's ioctl have no verdict semantics. */
+static inline enum ace6_ufcs_verdict
+ace6_ufcs_decode_verdict(struct ace6_ufcs_session_id request, struct ace6_ufcs_session_id live,
+    const uint8_t *data, size_t size)
+{
+	if (!ace6_ufcs_same_session(request, live) || size != ACE6_UFCS_BUFFER_REPLY_BYTES ||
+	    ace6_battery_word(data) != ACE6_BATT_OWNER || ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
+	    ace6_battery_word(data + 8) != ACE6_UFCS_BUFFER ||
+	    ace6_battery_word(data + ACE6_UFCS_BUFFER_REPLY_BYTES - 4) != ACE6_UFCS_VERIFY_MESSAGE_ID)
+		return ACE6_UFCS_NO_VERDICT;
+	uint32_t bytes = ace6_battery_word(data + ACE6_UFCS_BUFFER_REPLY_BYTES - 8);
+	if (bytes < sizeof(uint64_t) || bytes > ACE6_UFCS_BUFFER_BYTES) return ACE6_UFCS_INVALID_VERDICT;
+
+	const uint8_t *word = data + ACE6_UFCS_BUFFER_OFFSET;
+	return (ace6_battery_word(word) | ace6_battery_word(word + 4)) ? ACE6_UFCS_VERIFIED : ACE6_UFCS_DENIED;
+}
 
 static inline void
 ace6_ufcs_encode_buffer(unsigned query, uint8_t out[ACE6_UFCS_BUFFER_REQ_BYTES])

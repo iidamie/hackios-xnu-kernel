@@ -583,8 +583,8 @@ test_ufcs_wire(void)
 	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
 	ace6_battery_put(message + 12, 0x74);
 	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
-	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_PDO_READY);
-	assert(ace6_adsp_pmic_take_ufcs_notices() == 0);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_PDO_READY);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == 0);
 	assert(ace6_adsp_pmic_result(&sample) == EAGAIN);
 	receive_ufcs_buffer(frame);
 	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 2 && sample.pdo[1].max_ma == 10950);
@@ -599,7 +599,7 @@ test_ufcs_wire(void)
 		ace6_battery_put(message + 12, code);
 		assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
 	}
-	assert(ace6_adsp_pmic_take_ufcs_notices() ==
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) ==
 	    (ACE6_UFCS_VERIFY_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY));
 	memset(frame + 16, 0, sizeof(frame) - 16);
 	ace6_battery_put(frame + 16, (1100u << 16) | 1200);
@@ -633,17 +633,17 @@ test_ufcs_wire(void)
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == ECANCELED);
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PREPARE_DPDM, 0) == ECANCELED);
 	assert(available && !pmic.pending);
-	assert(ace6_adsp_pmic_take_ufcs_notices() ==
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) ==
 	    (ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED));
 	pmic.ufcs_notices = ACE6_UFCS_FIRMWARE_EXIT;
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == ECANCELED);
 	assert(available && !pmic.pending);
-	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_FIRMWARE_EXIT);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_FIRMWARE_EXIT);
 
 	/* A new START drops old ready events but preserves a new handshake. */
 	pmic.ufcs_notices = ACE6_UFCS_SESSION_READY;
 	assert(!ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1));
-	assert(ace6_adsp_pmic_take_ufcs_notices() == 0);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == 0);
 	ace6_battery_put(message, ACE6_BATT_OWNER);
 	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
 	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
@@ -652,7 +652,28 @@ test_ufcs_wire(void)
 	make_set_reply(message, 0x33, 0x36, 0);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
 	assert(!ace6_adsp_pmic_result(NULL));
-	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_HANDSHAKE);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_HANDSHAKE);
+	struct ace6_ufcs_session_id previous, live;
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&previous));
+	ace6_battery_put(message, ACE6_BATT_OWNER);
+	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
+	ace6_battery_put(message + 12, 0x50);
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_ATTACHMENT_CHANGED);
+	assert(!ace6_ufcs_same_session(previous, live) && ace6_ufcs_same_transport(previous, live));
+	previous = live;
+	pmic_finish_close(); /* An unsolicited close ACK cannot replace a live channel. */
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&live) && ace6_ufcs_same_session(previous, live));
+	ace6_adsp_pmic_reconnect();
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&live) && !live.transport);
+	pmic.close_ack = true;
+	pmic.remote = 0;
+	pmic_finish_close();
+	pmic.open_sent = pmic.opened = true;
+	pmic.remote = 17;
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&live));
+	assert(live.attachment == previous.attachment && live.transport != previous.transport);
 
 	uint8_t wire[ACE6_BATT_BYTES];
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 1, wire));

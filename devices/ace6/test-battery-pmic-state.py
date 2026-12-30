@@ -40,6 +40,7 @@ struct hakios_battery_state {
 };
 static uint64_t now = 100;
 static unsigned wakeups, sent, query, probes, ufcs_notices;
+static struct ace6_ufcs_session_id mock_ufcs_session = { 1, 1 };
 static struct ace6_ufcs_pdo mock_pdo;
 static uint64_t mock_ufcs_word;
 static bool mock_pump_active;
@@ -155,10 +156,12 @@ bool ace6_adsp_pmic_take_usb_notice(bool *connected)
     if (connected) *connected = !disconnected && !peer_closed;
     return result;
 }
-unsigned ace6_adsp_pmic_take_ufcs_notices(void)
+unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
 {
     unsigned result = ufcs_notices;
     ufcs_notices = 0;
+    if (result & ACE6_UFCS_SESSION_ABORT) mock_ufcs_session.attachment++;
+    if (session) *session = disconnected || peer_closed ? (struct ace6_ufcs_session_id){ 0 } : mock_ufcs_session;
     return result;
 }
 int ace6_adsp_pmic_send(unsigned requested) { if (disconnected) return ENXIO; assert(!pending); query = requested; sent++; pending = true; return 0; }

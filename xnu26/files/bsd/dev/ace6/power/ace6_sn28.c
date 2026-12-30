@@ -56,6 +56,8 @@ sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at, boo
 		sn28_charge_ms = ns / NSEC_PER_MSEC;
 		sn28_charge_sample = (struct ace6_charge_gauge){
 			.temperature_centi = sample->temperature_centi,
+			.cell_min_mv = sample->cell_mv[0] < sample->cell_mv[1] ?
+			    sample->cell_mv[0] : sample->cell_mv[1],
 			.cell_max_mv = sample->cell_mv[0] > sample->cell_mv[1] ?
 			    sample->cell_mv[0] : sample->cell_mv[1],
 			.soc = sample->soc,

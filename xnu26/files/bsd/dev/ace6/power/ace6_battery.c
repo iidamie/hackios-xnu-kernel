@@ -100,10 +100,11 @@ enum battery_ufcs_phase {
 struct battery_ufcs {
 	enum battery_ufcs_phase phase;
 	struct ace6_ufcs_caps caps;
+	struct ace6_ufcs_session_id session;
 	unsigned notices, exit_polls;
 	uint32_t info_low;
 	uint64_t due_ms, deadline_ms;
-	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
+	bool attempted, waiting, owns_dpdm, owns_session, exit_sent, foreign_session, exit_input_present;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
@@ -1052,7 +1053,7 @@ static bool
 battery_release(void)
 {
 	/* ADSP requests a hardware reset when the client cannot hand off. */
-	return !battery.ufcs.owns_session && !battery.ufcs.foreign_session;
+	return !battery.ufcs.owns_dpdm && !battery.ufcs.foreign_session;
 }
 
 const struct ace6_adsp_client ace6_adsp_battery_client = {

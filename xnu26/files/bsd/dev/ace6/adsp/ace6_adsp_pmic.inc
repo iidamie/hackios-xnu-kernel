@@ -25,6 +25,8 @@ static struct {
 	enum ace6_battery_reply reply;
 	struct ace6_pmic_sample sample;
 } pmic;
+/* Kept outside pmic so a channel reset cannot reuse an old session ID. */
+static struct ace6_ufcs_session_id pmic_ufcs_session = { .attachment = 1, .transport = 1 };
 
 static bool
 pmic_advertise_intent(void)
@@ -46,6 +48,7 @@ pmic_intent_request(uint32_t size)
 static void
 pmic_reset_channel(void)
 {
+	pmic_ufcs_session.transport++;
 	while (pmic.intents.head)
 		glink_complete_their_intent(&pmic.intents, pmic.intents.head->id, false);
 	bool wanted = pmic.wanted;
@@ -67,7 +70,7 @@ pmic_begin_close(void)
 static void
 pmic_finish_close(void)
 {
-	if (!pmic.remote && (!pmic.open_sent || pmic.close_ack)) pmic_reset_channel();
+	if (pmic.closing && !pmic.remote && (!pmic.open_sent || pmic.close_ack)) pmic_reset_channel();
 }
 
 static bool
@@ -96,7 +99,11 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 	if (!left) {
 		/* On retry the same bytes are written again at the uncommitted offset. */
 		if (!glink_send_cmd2(GLINK_DONE_REUSE, PMIC_CID, id)) return false;
-		if (pmic.subscribe_usb && !pmic.closing) pmic.ufcs_notices |= ace6_ufcs_notice(frame->data, total);
+		if (pmic.subscribe_usb && !pmic.closing) {
+			unsigned notice = ace6_ufcs_notice(frame->data, total);
+			if (notice & ACE6_UFCS_SESSION_ABORT) pmic_ufcs_session.attachment++;
+			pmic.ufcs_notices |= notice;
+		}
 		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
@@ -173,11 +180,15 @@ pmic_send_payload(const uint8_t *data, unsigned bytes)
 }
 
 unsigned
-ace6_adsp_pmic_take_ufcs_notices(void)
+ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
 {
 	lck_mtx_lock(&glink_rx_lock);
 	unsigned notices = pmic.ufcs_notices;
 	pmic.ufcs_notices = 0;
+	if (session != NULL) {
+		bool live = adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing;
+		*session = live ? pmic_ufcs_session : (struct ace6_ufcs_session_id){ 0 };
+	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return notices;
 }

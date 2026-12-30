@@ -32,7 +32,7 @@ battery_ufcs_qualify(const struct ace6_wired_input *input, const struct ace6_wir
 	if (!battery.policy_enabled_once || battery.policy_stopped ||
 	    battery.value[ACE6_BATT_CHG_EN] != 1 || icl <= 0 || icl > 500000) return true;
 	battery.ufcs = (struct battery_ufcs){ .attempted = true };
-	ace6_adsp_pmic_take_ufcs_notices();
+	ace6_adsp_pmic_take_ufcs_notices(&battery.ufcs.session);
 	battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now);
 	return true;
 }
@@ -42,7 +42,7 @@ battery_ufcs_end(uint64_t now, int error)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	if (error) hakios_tl("ace6-battery: UFCS phase=%u error=%d\n", ufcs->phase, error);
-	if (ufcs->owns_session) {
+	if (ufcs->owns_dpdm) {
 		bool retry = ufcs->phase >= BATT_UFCS_EXIT_CHECK;
 		ufcs->exit_polls = 0;
 		ufcs->exit_sent = false;
@@ -69,8 +69,10 @@ battery_ufcs_safe(uint64_t now)
 static bool
 battery_ufcs_attachment_ok(uint64_t now)
 {
-	battery.ufcs.notices |= ace6_adsp_pmic_take_ufcs_notices();
-	return battery_check_notice() && !(battery.ufcs.notices & ACE6_UFCS_SESSION_ABORT) && battery_ufcs_safe(now);
+	struct ace6_ufcs_session_id live;
+	battery.ufcs.notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
+	return battery_check_notice() && ace6_ufcs_same_session(battery.ufcs.session, live) &&
+	    !(battery.ufcs.notices & ACE6_UFCS_SESSION_ABORT) && battery_ufcs_safe(now);
 }
 
 static void
@@ -85,10 +87,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	bool connected = battery_check_notice();
-	ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices();
+	struct ace6_ufcs_session_id live;
+	ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
 	bool exiting = ufcs->phase >= BATT_UFCS_EXIT_CHECK;
 	bool abort_probe = !exiting && !ufcs->foreign_session &&
-	    (stopping || !connected || !battery_ufcs_safe(now) || (ufcs->notices & ACE6_UFCS_SESSION_ABORT));
+	    (stopping || !connected || !ace6_ufcs_same_session(ufcs->session, live) ||
+	    !battery_ufcs_safe(now) || (ufcs->notices & ACE6_UFCS_SESSION_ABORT));
 	bool set = ufcs->phase == BATT_UFCS_DPDM || ufcs->phase == BATT_UFCS_START ||
 	    ufcs->phase == BATT_UFCS_EXIT || ufcs->phase == BATT_UFCS_RELEASE_DPDM;
 	if (ufcs->waiting) {
@@ -105,6 +109,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			}
 			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 		}
+		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
+		if (!exiting && !ufcs->foreign_session &&
+		    (!ace6_ufcs_same_session(ufcs->session, live) || (ufcs->notices & ACE6_UFCS_SESSION_ABORT)))
+			abort_probe = true;
 		if (ufcs->phase >= BATT_UFCS_EXIT_INPUT && (ufcs->notices & ACE6_UFCS_ATTACHMENT_CHANGED))
 			return battery_ufcs_end(now, ECANCELED);
 		if (abort_probe && ufcs->phase != BATT_UFCS_CHECK_IDLE && ufcs->phase != BATT_UFCS_CHECK_MOS) {
@@ -229,6 +237,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		case BATT_UFCS_EXIT_CHECK:
 			if (sample.value == 0) {
 				battery_ufcs_advance(BATT_UFCS_EXIT_MOS, now + UFCS_EXIT_SETTLE_MS);
+			} else if (!ufcs->owns_session || !ace6_ufcs_same_transport(ufcs->session, live)) {
+				return battery_ufcs_end(now, EBUSY);
 			} else if (!ufcs->exit_sent) {
 				battery_ufcs_advance(BATT_UFCS_EXIT, now);
 			} else if (++ufcs->exit_polls == UFCS_EXIT_POLLS) {
@@ -267,6 +277,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
 			break;
 		case BATT_UFCS_RELEASE_DPDM:
+			ufcs->owns_dpdm = false;
 			ufcs->owns_session = false;
 			hakios_tl("ace6-battery: UFCS exit confirmed by ADSP\n");
 			return battery_ufcs_end(now, 0);
@@ -326,6 +337,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	case BATT_UFCS_DPDM:
 	case BATT_UFCS_RELEASE_DPDM:
 		error = ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PREPARE_DPDM, 0);
+		/* Once PREPARE is sent, an aborted or unacknowledged START
+		 * still needs the same verified handoff back to the buck path. */
+		if (!error && ufcs->phase == BATT_UFCS_DPDM) ufcs->owns_dpdm = true;
 		break;
 	case BATT_UFCS_START:
 		error = ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1);

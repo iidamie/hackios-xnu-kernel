@@ -14,7 +14,7 @@ int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value);
 /* Pass a result pointer for GET or NULL for a SET acknowledgement. */
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample);
 bool ace6_adsp_pmic_take_usb_notice(bool *connected);
-unsigned ace6_adsp_pmic_take_ufcs_notices(void);
+unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session);
 void ace6_adsp_pmic_reconnect(void);
 
 #endif
