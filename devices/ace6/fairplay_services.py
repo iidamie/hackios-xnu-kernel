@@ -21,19 +21,32 @@ REFERENCE_REPOSITORY = 'https://github.com/GIT-LINCC/nx789j-hakios-ios26'
 REFERENCE_COMMIT = 'f8cc66343be075d99d8eba204110374ce1972001'
 LEGACY_PROFILE = 'identity-apns'
 LEGACY_SCHEMA = 1
-PROFILE = 'identity-apns-ids'
-SCHEMA = 2
+IDS_PROFILE = 'identity-apns-ids'
+IDS_SCHEMA = 2
+PROFILE = 'identity-apns-ids-appstore'
+SCHEMA = 3
 MAX_ARTIFACT = 64 << 20
 MAX_MANIFEST = 64 << 10
 MAX_INJECT = 4096
 ROOT = 'fairplay'
 KEY = 'fairplay_services'
 
-INJECT_PATH = f'/{ROOT}/lib/fairplay/libredwood26_store.dylib'
+STORE_INJECT_PATH = f'/{ROOT}/lib/fairplay/libredwood26_store.dylib'
+INSTALLER_INJECT_PATH = f'/{ROOT}/lib/fairplay/libredwood26_fp.dylib'
+INJECT_PATH = STORE_INJECT_PATH
 LEGACY_INJECT_TARGETS = ('accountsd', 'akd', 'appleaccountd', 'Preferences')
-INJECT_TARGETS = LEGACY_INJECT_TARGETS + ('identityservicesd',)
-INJECT_LINE = f"{INJECT_PATH} {' '.join(INJECT_TARGETS)}\n"
-LEGACY_INJECT_LINE = f"{INJECT_PATH} {' '.join(LEGACY_INJECT_TARGETS)}\n"
+IDS_INJECT_TARGETS = LEGACY_INJECT_TARGETS + ('identityservicesd',)
+INJECT_TARGETS = IDS_INJECT_TARGETS + (
+    'AppStore', 'appstored', 'amsaccountsd', 'amsengagementd',
+    'storekitd', 'itunesstored', 'jetpackassetd',
+)
+INSTALLER_INJECT_TARGETS = ('installd',)
+STORE_INJECT_LINE = f"{STORE_INJECT_PATH} {' '.join(INJECT_TARGETS)}\n"
+INSTALLER_INJECT_LINE = (
+    f"{INSTALLER_INJECT_PATH} {' '.join(INSTALLER_INJECT_TARGETS)}\n")
+IDS_INJECT_LINE = f"{STORE_INJECT_PATH} {' '.join(IDS_INJECT_TARGETS)}\n"
+LEGACY_INJECT_LINE = f"{STORE_INJECT_PATH} {' '.join(LEGACY_INJECT_TARGETS)}\n"
+INJECT_LINE = STORE_INJECT_LINE
 MARKER = '/private/var/hakios_sapd/anisette_url.txt'
 LOOPBACK_URL = 'http://127.0.0.1:6969'
 
@@ -65,12 +78,23 @@ SYSTEM_JOBS = {
 PROFILE_SPECS = {
     (LEGACY_SCHEMA, LEGACY_PROFILE): {
         'targets': LEGACY_INJECT_TARGETS,
-        'inject_line': LEGACY_INJECT_LINE,
+        'inject_lines': {STORE_INJECT_PATH: LEGACY_INJECT_LINE},
+        'upgrade_schemas': (),
         'protected_jobs': (),
+    },
+    (IDS_SCHEMA, IDS_PROFILE): {
+        'targets': IDS_INJECT_TARGETS,
+        'inject_lines': {STORE_INJECT_PATH: IDS_INJECT_LINE},
+        'upgrade_schemas': (LEGACY_SCHEMA,),
+        'protected_jobs': tuple(SYSTEM_JOBS),
     },
     (SCHEMA, PROFILE): {
         'targets': INJECT_TARGETS,
-        'inject_line': INJECT_LINE,
+        'inject_lines': {
+            STORE_INJECT_PATH: STORE_INJECT_LINE,
+            INSTALLER_INJECT_PATH: INSTALLER_INJECT_LINE,
+        },
+        'upgrade_schemas': (LEGACY_SCHEMA, IDS_SCHEMA),
         'protected_jobs': tuple(SYSTEM_JOBS),
     },
 }
@@ -150,6 +174,59 @@ ROLES = {
             b'handleResponseDictionary:',
         ),
     },
+    'fpdec': {
+        'name': 'redwood_fpdec',
+        'path': f'bin/{ROOT}/redwood_fpdec',
+        'runtime': f'/{ROOT}/bin/fairplay/redwood_fpdec',
+        'kind': MH_EXECUTE,
+        'abi': 'arm64e',
+        'mode': 0o755,
+        'markers': (
+            b'/dev/hakios_fp',
+            b'--scan-installed',
+            b'--kernel-register',
+            b'fpsenr1',
+            b'fpsenr2',
+            b'/private/var/hakios/fairplay',
+        ),
+    },
+    'installer': {
+        'name': 'libredwood26_fp.dylib',
+        'path': f'lib/{ROOT}/libredwood26_fp.dylib',
+        'runtime': f'/{ROOT}/lib/fairplay/libredwood26_fp.dylib',
+        'kind': MH_DYLIB,
+        'abi': 'arm64e',
+        'mode': 0o644,
+        'markers': (
+            b'/v1/fairplay/decrypt',
+            b'.rw_fpdec_req_',
+            b'.rw_fpdec_armed',
+            b'finalizeInstallationWithError:',
+            b'validateSinfWithError:',
+        ),
+    },
+}
+
+ROLE_SETS = {
+    LEGACY_SCHEMA: ('anisette', 'nac', 'identity'),
+    IDS_SCHEMA: ('anisette', 'nac', 'identity'),
+    SCHEMA: ('anisette', 'nac', 'identity', 'fpdec', 'installer'),
+}
+
+SCHEMA_ROLE_MARKERS = {
+    (SCHEMA, 'anisette'): (
+        b'/v1/fairplay/decrypt',
+        f"/{ROOT}/bin/fairplay/redwood_fpdec".encode('ascii'),
+    ),
+    (SCHEMA, 'identity'): (
+        b'/v1/fairplay/auto_enroll',
+        b'plaintext IPA rewrite OK',
+        b'AppInstallDownloadTask plaintext IPA fallback armed',
+        b'AppInstallInstallTask injected rewritten SINF',
+        b'ClonedAppStoreBuy',
+        b'rw_sinf_',
+    ),
+    (SCHEMA, 'installer'): (b'ace6-native-apfs-preserve-clones',),
 }
 
 ENABLE_PATH = f'bin/{ROOT}/enable'
@@ -187,6 +264,13 @@ def _profile_spec(schema, profile):
     try:
         return PROFILE_SPECS[(schema, profile)]
     except (KeyError, TypeError) as error:
+        raise ValueError('Unsupported FairPlay suite schema or profile') from error
+
+
+def _roles_for_schema(schema):
+    try:
+        return ROLE_SETS[schema]
+    except KeyError as error:
         raise ValueError('Unsupported FairPlay suite schema or profile') from error
 
 
@@ -269,7 +353,7 @@ def _allowed_library(path, rpaths):
         'PrivateFrameworks' not in path
 
 
-def inspect_macho(data, role):
+def inspect_macho(data, role, schema=SCHEMA):
     """Check the architecture, linkage and signature constraints of one role."""
     spec = ROLES[role]
     if len(data) < 32:
@@ -342,7 +426,8 @@ def inspect_macho(data, role):
     for dependency in dependencies:
         if not _allowed_library(dependency, rpaths):
             raise ValueError(f'Unsupported dynamic dependency for FairPlay role {role}: {dependency}')
-    missing = [marker.decode('ascii') for marker in spec['markers'] if marker not in data]
+    markers = spec['markers'] + SCHEMA_ROLE_MARKERS.get((schema, role), ())
+    missing = [marker.decode('ascii') for marker in markers if marker not in data]
     if missing:
         raise ValueError(
             f'FairPlay role lacks the pinned reference behavior marker: {role} ({", ".join(missing)})')
@@ -369,12 +454,15 @@ def load_suite(manifest_path):
     if not isinstance(reference, dict) or reference != {
             'repository': REFERENCE_REPOSITORY, 'commit': REFERENCE_COMMIT}:
         raise ValueError('FairPlay suite does not match the pinned reference implementation')
+    schema = manifest['schema']
+    roles = _roles_for_schema(schema)
     artifacts = manifest['artifacts']
-    if not isinstance(artifacts, dict) or set(artifacts) != set(ROLES):
-        raise ValueError('FairPlay suite must provide exactly the three service roles')
+    if not isinstance(artifacts, dict) or set(artifacts) != set(roles):
+        raise ValueError('FairPlay suite artifact roles do not match its schema')
     root = manifest_path.parent
     loaded = {}
-    for role, spec in ROLES.items():
+    for role in roles:
+        spec = ROLES[role]
         item = artifacts[role]
         if not isinstance(item, dict) or set(item) != {'file', 'bytes', 'sha256'}:
             raise ValueError(f'Invalid FairPlay artifact record: {role}')
@@ -390,7 +478,7 @@ def load_suite(manifest_path):
         data = path.read_bytes()
         if sha256(data) != digest:
             raise ValueError(f'FairPlay artifact digest mismatch: {role}')
-        inspection = inspect_macho(data, role)
+        inspection = inspect_macho(data, role, schema)
         loaded[role] = {
             'file': item['file'],
             'bytes': size,
@@ -405,7 +493,7 @@ def load_suite(manifest_path):
         'profile': manifest['profile'],
         'reference': reference.copy(),
         'artifacts': loaded,
-        'files': {spec['path']: loaded[role]['data'] for role, spec in ROLES.items()},
+        'files': {ROLES[role]['path']: loaded[role]['data'] for role in roles},
     }
 
 
@@ -463,20 +551,48 @@ def _runtime_files(suite):
     return files
 
 
-def _updated_inject(content, path, profile_spec, *, allow_legacy=False):
+def _updated_inject(content, path, profile_spec, *, allow_upgrade=False):
     try:
         text = content.decode('utf8')
     except UnicodeDecodeError as error:
         raise ValueError('FairPlay injection configuration is not UTF-8') from error
-    existing = [line for line in text.splitlines() if line.split(maxsplit=1)[:1] == [INJECT_PATH]]
-    expected = profile_spec['inject_line'].rstrip('\n')
-    accepted = {expected}
-    if allow_legacy:
-        accepted.add(LEGACY_INJECT_LINE.rstrip('\n'))
-    if existing and (len(existing) != 1 or existing[0] not in accepted):
-        raise ValueError('Conflicting FairPlay identity injection configuration')
-    lines = [line for line in text.splitlines() if line.split(maxsplit=1)[:1] != [INJECT_PATH]]
-    lines.append(expected)
+    expected = {
+        inject_path: line.rstrip('\n')
+        for inject_path, line in profile_spec['inject_lines'].items()
+    }
+    managed = {
+        inject_path
+        for previous in PROFILE_SPECS.values()
+        for inject_path in previous['inject_lines']
+    }
+    accepted = {inject_path: {line} for inject_path, line in expected.items()}
+    if allow_upgrade:
+        for (previous_schema, _), previous in PROFILE_SPECS.items():
+            if previous_schema not in profile_spec['upgrade_schemas']:
+                continue
+            for inject_path, line in previous['inject_lines'].items():
+                if inject_path in accepted:
+                    accepted[inject_path].add(line.rstrip('\n'))
+
+    source_lines = text.splitlines()
+    for inject_path in managed:
+        existing = [
+            line for line in source_lines
+            if line.split(maxsplit=1)[:1] == [inject_path]
+        ]
+        if inject_path not in accepted:
+            if existing:
+                raise ValueError('Conflicting FairPlay identity injection configuration')
+            continue
+        if len(existing) > 1 or (existing and existing[0] not in accepted[inject_path]):
+            raise ValueError('Conflicting FairPlay identity injection configuration')
+
+    lines = []
+    for line in source_lines:
+        fields = line.split(maxsplit=1)
+        if not fields or fields[0] not in managed:
+            lines.append(line)
+    lines.extend(expected.values())
     result = ''.join(line + '\n' for line in lines).encode('utf8')
     if len(result) >= MAX_INJECT:
         raise ValueError(f'FairPlay {path} exceeds the XNU configuration buffer')
@@ -552,7 +668,7 @@ def stage(tree, jobs, suite):
         raise ValueError('FairPlay auxiliary image is missing etc/inject.conf')
     inject = _updated_inject(
         conf_path.read_bytes(), 'inject.conf', profile_spec,
-        allow_legacy=suite['profile'] == PROFILE)
+        allow_upgrade=bool(profile_spec['upgrade_schemas']))
     system_updates = _system_job_updates(jobs, profile_spec)
 
     for relative, data in files.items():
@@ -601,7 +717,8 @@ def _check_metadata(value):
         raise ValueError('Unsupported packaged FairPlay metadata')
     profile_spec = _profile_spec(value['schema'], value['profile'])
     files = value['files']
-    required = {spec['path'] for spec in ROLES.values()} | {ENABLE_PATH}
+    roles = _roles_for_schema(value['schema'])
+    required = {ROLES[role]['path'] for role in roles} | {ENABLE_PATH}
     if not isinstance(files, dict) or set(files) != required:
         raise ValueError('Packaged FairPlay file list is incomplete')
     for digest in files.values():
@@ -681,7 +798,7 @@ class VolumePath:
 
 
 def create_manifest(directory, output):
-    """Describe a local reference build after validating all three artifacts."""
+    """Describe a local reference build after validating all current artifacts."""
     directory = Path(directory)
     output = Path(output)
     manifest_root = output.parent.resolve()
@@ -689,12 +806,13 @@ def create_manifest(directory, output):
     if not resolved_directory.is_relative_to(manifest_root):
         raise ValueError('FairPlay build outputs must be below the manifest directory')
     artifacts = {}
-    for role, spec in ROLES.items():
+    for role in _roles_for_schema(SCHEMA):
+        spec = ROLES[role]
         path, info = _artifact_file(directory, spec['name'])
         data = path.read_bytes()
         if not 32 < len(data) <= MAX_ARTIFACT:
             raise ValueError(f'Invalid FairPlay artifact size: {role}')
-        inspect_macho(data, role)
+        inspect_macho(data, role, SCHEMA)
         artifacts[role] = {
             'file': path.resolve().relative_to(manifest_root).as_posix(),
             'bytes': len(data),
@@ -714,7 +832,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     make = commands.add_parser('manifest', help='validate local build outputs and write a suite manifest')
-    make.add_argument('directory', type=Path, help='directory with the three compiled reference tools')
+    make.add_argument('directory', type=Path, help='directory with the five compiled reference tools')
     make.add_argument('output', type=Path, help='suite.json to create')
     check = commands.add_parser('check', help='validate a suite manifest without staging it')
     check.add_argument('manifest', type=Path)

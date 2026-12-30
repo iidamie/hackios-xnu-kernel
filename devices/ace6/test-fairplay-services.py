@@ -32,8 +32,10 @@ def string_command(command, name, header):
     return result + raw + b'\0' * (size - header - len(raw))
 
 
-def macho(role, *, abi=None, dependency='/System/Library/Frameworks/Foundation.framework/Foundation',
+def macho(role, *, schema=None, abi=None,
+          dependency='/System/Library/Frameworks/Foundation.framework/Foundation',
           signed=True, markers=None, filetype=None):
+    schema = F['SCHEMA'] if schema is None else schema
     spec = ROLES[role]
     abi = abi or spec['abi']
     if abi == 'arm64e':
@@ -61,18 +63,21 @@ def macho(role, *, abi=None, dependency='/System/Library/Frameworks/Foundation.f
         image += struct.pack('>III', 0xfade0cc0, 28, 1)
         image += struct.pack('>II', 0, 20)
         image += struct.pack('>II', 0xfade0c02, 8)
-    for marker in markers if markers is not None else spec['markers']:
+    default_markers = spec['markers'] + F['SCHEMA_ROLE_MARKERS'].get((schema, role), ())
+    for marker in markers if markers is not None else default_markers:
         image += marker + b'\0'
     return image
 
 
-def write_suite(directory, *, changes=None):
+def write_suite(directory, *, schema=None, changes=None):
     changes = changes or {}
+    schema = F['SCHEMA'] if schema is None else schema
     directory.mkdir(parents=True, exist_ok=True)
     artifacts = {}
-    for role, spec in ROLES.items():
+    for role in F['ROLE_SETS'][schema]:
+        spec = ROLES[role]
         options = changes.get(role, {})
-        data = options.get('data', macho(role))
+        data = options.get('data', macho(role, schema=schema))
         path = directory / spec['name']
         path.write_bytes(data)
         artifacts[role] = {
@@ -81,8 +86,12 @@ def write_suite(directory, *, changes=None):
             'sha256': F['sha256'](data),
         }
     manifest = {
-        'schema': F['SCHEMA'],
-        'profile': F['PROFILE'],
+        'schema': schema,
+        'profile': {
+            F['LEGACY_SCHEMA']: F['LEGACY_PROFILE'],
+            F['IDS_SCHEMA']: F['IDS_PROFILE'],
+            F['SCHEMA']: F['PROFILE'],
+        }[schema],
         'reference': {
             'repository': F['REFERENCE_REPOSITORY'],
             'commit': F['REFERENCE_COMMIT'],
@@ -130,6 +139,8 @@ def check_bad_inputs(work):
         ('identity',
          {'dependency': '/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit'},
          'Unsupported dynamic dependency'),
+        ('fpdec', {'abi': 'arm64'}, 'not arm64e PAC ABI'),
+        ('installer', {'abi': 'arm64'}, 'not arm64e PAC ABI'),
         ('inside', {'signed': False}, 'Unsigned or malformed Mach-O'),
     ):
         if role == 'inside':
@@ -148,6 +159,28 @@ def check_bad_inputs(work):
     bad = work / 'marker'
     write_suite(bad, changes={'nac': {'data': macho('nac', markers=(b'nac-sign',))}})
     rejects(lambda: F['load_suite'](bad / 'suite.json'), 'behavior marker')
+
+    bad = work / 'missing-fpdec'
+    loaded = write_suite(bad)
+    record = json.loads(loaded.read_text())
+    del record['artifacts']['fpdec']
+    loaded.write_text(json.dumps(record))
+    rejects(lambda: F['load_suite'](loaded), 'artifact roles do not match')
+
+    bad = work / 'missing-installer'
+    loaded = write_suite(bad)
+    record = json.loads(loaded.read_text())
+    del record['artifacts']['installer']
+    loaded.write_text(json.dumps(record))
+    rejects(lambda: F['load_suite'](loaded), 'artifact roles do not match')
+
+    bad = work / 'legacy-five-roles'
+    loaded = write_suite(bad)
+    record = json.loads(loaded.read_text())
+    record['schema'] = F['LEGACY_SCHEMA']
+    record['profile'] = F['LEGACY_PROFILE']
+    loaded.write_text(json.dumps(record))
+    rejects(lambda: F['load_suite'](loaded), 'artifact roles do not match')
 
     bad = work / 'digest'
     loaded = write_suite(bad)
@@ -232,7 +265,12 @@ def check_stage(work, suite):
     assert conf.count(F['INJECT_PATH']) == 1
     line = next(item for item in conf.splitlines() if item.startswith(F['INJECT_PATH']))
     assert line.split() == [F['INJECT_PATH'], *F['INJECT_TARGETS']]
-    assert 'appstored' not in line and 'installd' not in line
+    assert 'appstored' in line and 'installd' not in line
+    installer_line = next(
+        item for item in conf.splitlines()
+        if item.startswith(F['INSTALLER_INJECT_PATH']))
+    assert installer_line.split() == [
+        F['INSTALLER_INJECT_PATH'], *F['INSTALLER_INJECT_TARGETS']]
     for relative, data in F['_runtime_files'](suite).items():
         assert (tree / relative).read_bytes() == data
     script = (tree / F['ENABLE_PATH']).read_text()
@@ -270,7 +308,7 @@ def check_stage(work, suite):
             assert victim.read_bytes() == b'keep\n'
     report = F['verify_tree'](tree, jobs, summary)
     assert report['profile'] == F['PROFILE']
-    assert len(report['artifacts']) == 3 and len(report['jobs']) == 2
+    assert len(report['artifacts']) == 5 and len(report['jobs']) == 2
     assert len(report['protected_jobs']) == len(F['SYSTEM_JOBS'])
 
     class Inode:
@@ -320,6 +358,21 @@ def check_stage(work, suite):
     (bad_inject / 'etc/inject.conf').write_text(
         f'{F["INJECT_PATH"]} appstored\n', encoding='utf8')
     rejects(lambda: F['stage'](bad_inject, original_jobs.copy(), suite),
+            'Conflicting FairPlay identity injection')
+
+    duplicate_inject = work / 'duplicate-inject'
+    (duplicate_inject / 'etc').mkdir(parents=True)
+    (duplicate_inject / 'etc/inject.conf').write_text(
+        F['STORE_INJECT_LINE'] * 2, encoding='utf8')
+    rejects(lambda: F['stage'](duplicate_inject, original_jobs.copy(), suite),
+            'Conflicting FairPlay identity injection')
+
+    bad_install_target = work / 'bad-install-target'
+    (bad_install_target / 'etc').mkdir(parents=True)
+    (bad_install_target / 'etc/inject.conf').write_text(
+        F['STORE_INJECT_LINE'] + F['INSTALLER_INJECT_PATH'] + ' appstored\n',
+        encoding='utf8')
+    rejects(lambda: F['stage'](bad_install_target, original_jobs.copy(), suite),
             'Conflicting FairPlay identity injection')
 
     oversized = work / 'oversized'
@@ -422,9 +475,8 @@ def check_profile_and_job_protection(work, suite):
     upgrade_jobs = system_jobs()
     upgrade_summary = F['stage'](upgrade, upgrade_jobs, suite)
     assert upgrade_summary['profile'] == F['PROFILE']
-    assert (
-        upgrade / 'etc/inject.conf'
-    ).read_text() == F['INJECT_LINE']
+    assert (upgrade / 'etc/inject.conf').read_text() == \
+        F['STORE_INJECT_LINE'] + F['INSTALLER_INJECT_LINE']
     assert F['verify_tree'](upgrade, upgrade_jobs, upgrade_summary)['profile'] == F['PROFILE']
 
     downgrade = make_tree(
@@ -432,10 +484,7 @@ def check_profile_and_job_protection(work, suite):
     downgrade_jobs = system_jobs()
     legacy_manifest = write_suite(
         work / 'legacy-suite',
-        changes={'manifest': {
-            'schema': F['LEGACY_SCHEMA'],
-            'profile': F['LEGACY_PROFILE'],
-        }})
+        schema=F['LEGACY_SCHEMA'])
     legacy_suite = F['load_suite'](legacy_manifest)
     rejects(
         lambda: F['stage'](downgrade, downgrade_jobs, legacy_suite),
@@ -453,6 +502,31 @@ def check_profile_and_job_protection(work, suite):
     legacy_report = F['verify_tree'](legacy_tree, legacy_jobs, legacy_summary)
     assert legacy_report['profile'] == F['LEGACY_PROFILE']
     assert legacy_report['protected_jobs'] == []
+    assert len(legacy_report['artifacts']) == 3
+
+    ids_suite = F['load_suite'](write_suite(
+        work / 'ids-suite', schema=F['IDS_SCHEMA']))
+    ids_tree = make_tree('ids-profile')
+    ids_jobs = system_jobs()
+    ids_summary = F['stage'](ids_tree, ids_jobs, ids_suite)
+    assert ids_summary['schema'] == F['IDS_SCHEMA']
+    assert (ids_tree / 'etc/inject.conf').read_bytes() == \
+        b'/hakios/lib/libhakios26.dylib backboardd\n' + F['IDS_INJECT_LINE'].encode()
+    assert len(F['verify_tree'](ids_tree, ids_jobs, ids_summary)['artifacts']) == 3
+
+    ids_upgrade = make_tree(
+        'upgrade-ids-to-appstore', F['IDS_INJECT_LINE'].encode('ascii'))
+    ids_upgrade_jobs = system_jobs()
+    F['stage'](ids_upgrade, ids_upgrade_jobs, suite)
+    assert (ids_upgrade / 'etc/inject.conf').read_text() == \
+        F['STORE_INJECT_LINE'] + F['INSTALLER_INJECT_LINE']
+
+    ids_downgrade = make_tree(
+        'downgrade-appstore-to-ids', (F['STORE_INJECT_LINE'] +
+                                     F['INSTALLER_INJECT_LINE']).encode('ascii'))
+    rejects(
+        lambda: F['stage'](ids_downgrade, system_jobs(), ids_suite),
+        'Conflicting FairPlay identity injection')
 
     missing_target = work / 'missing-identity-injection'
     shutil.copytree(upgrade, missing_target)
@@ -475,7 +549,7 @@ def check_manifest_cli(work):
         (artifacts / spec['name']).write_bytes(macho(role))
     output = work / 'made.json'
     suite = F['create_manifest'](artifacts, output)
-    assert set(suite['artifacts']) == set(ROLES)
+    assert set(suite['artifacts']) == set(F['ROLE_SETS'][F['SCHEMA']])
     assert json.loads(output.read_text())['reference']['commit'] == F['REFERENCE_COMMIT']
 
 

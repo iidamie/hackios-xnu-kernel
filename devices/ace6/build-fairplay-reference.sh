@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducibly cross-compile the three FairPlay reference tools used by Ace 6.
+# Reproducibly cross-compile the five FairPlay reference tools used by Ace 6.
 #
 # Inputs stay in the caller's ignored work directory. This script does not
 # download Apple firmware, embed device credentials, or deploy anything.
@@ -20,7 +20,7 @@ Usage: build-fairplay-reference.sh --reference DIR --work DIR --output DIR [--sd
 
 DIRs are absolute host paths. The reference checkout must be at the pinned
 commit. Missing pinned public sources and host-only ldid are fetched into WORK;
-existing verified dependencies are reused. OUTPUT receives the three tools and
+existing verified dependencies are reused. OUTPUT receives the five tools and
 a suite.json accepted by fairplay_services.py.
 
 Tool overrides:
@@ -121,7 +121,7 @@ ensure_pin() {
     check_pin "$directory" "$commit"
 }
 
-# Fetch only the public, pinned build inputs needed by the three tools.
+# Fetch only the public, pinned build inputs needed by the five tools.
 ensure_pin "$SOURCES/unicorn" \
     https://github.com/unicorn-engine/unicorn.git "$UNICORN_COMMIT"
 ensure_pin "$SOURCES/iOSStore" \
@@ -319,6 +319,92 @@ test -s "$MBED_ARCHIVE" && test -s "$APPLE_AUTH_ARCHIVE" &&
 
 TOOL_BUILD="$WORK/build/fairplay-tools"
 mkdir -p "$TOOL_BUILD/objects"
+USR="$REFERENCE/userland"
+
+# Keep the pinned reference sources intact in the input checkout. The Ace 6
+# copies only redirect the helper path and preserve native APFS clone behavior;
+# HFSX could force copies in the reference NX789J tree, which this project does
+# not need. Every substitution is exact-count checked so an upstream edit
+# cannot silently change this adaptation.
+ADAPTED="$TOOL_BUILD/adapted"
+mkdir -p "$ADAPTED"
+python3 - "$USR" "$ADAPTED" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+source = Path(sys.argv[1])
+output = Path(sys.argv[2])
+
+anisette_original = (source / "redwood_anisetted.mm").read_text(encoding="utf-8")
+anisette, count = re.subn(
+    r'(#define RW_FPDEC_BIN_DEFAULT\s+)"[^"]+"',
+    r'\1"/fairplay/bin/fairplay/redwood_fpdec"',
+    anisette_original,
+    count=1,
+)
+if count != 1 or "/redwood/bin/redwood_fpdec" in anisette:
+    raise SystemExit("unexpected redwood_fpdec path in reference Anisette source")
+(output / "redwood_anisetted.mm").write_text(anisette, encoding="utf-8")
+
+installer = (source / "inject_fp26.c").read_text(encoding="utf-8")
+
+old_staging = """static inline int
+rw_fp_mi_map_staging_mode(int staging_mode)
+{
+\treturn staging_mode == 2 ? 1 : staging_mode;
+}"""
+new_staging = """/*
+ * Ace 6 Data is native APFS. Preserve the caller's staging mode instead of the
+ * reference NX789J HFSX copy fallback.
+ */
+__attribute__((used)) static const char rw_fp_ace6_native_apfs_marker[] =
+    "ace6-native-apfs-preserve-clones";
+
+static inline int
+rw_fp_mi_map_staging_mode(int staging_mode)
+{
+\treturn staging_mode;
+}"""
+if installer.count(old_staging) != 1:
+    raise SystemExit("unexpected reference staging-mode helper")
+installer = installer.replace(old_staging, new_staging, 1)
+
+old_copy = """\t(void)always_clone;
+\tif (orig == NULL) {
+\t\treturn NO;
+\t}
+\treturn orig(self, _cmd, src, dst, fail_if_missing, NO, ignore_errors, err);"""
+new_copy = """\tif (orig == NULL) {
+\t\treturn NO;
+\t}
+\t/* Native APFS keeps the caller's clone request. */
+\treturn orig(self, _cmd, src, dst, fail_if_missing, always_clone, ignore_errors, err);"""
+if installer.count(old_copy) != 1:
+    raise SystemExit("unexpected reference MIFileManager copy hook")
+installer = installer.replace(old_copy, new_copy, 1)
+
+old_clone_install = """\tif (opt != Nil && __atomic_load_n(&g_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) == 0) {
+\t\tMethod m = class_getInstanceMethod(opt, sel_registerName("performAPFSClone"));
+\t\tif (m != NULL) {
+\t\t\tint expect = 0;
+\t\t\tif (__atomic_compare_exchange_n(&g_mi_apfs_opt_hooked, &expect, 1, false,
+\t\t\t    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+\t\t\t\t(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_perform_apfs_clone);
+\t\t\t}
+\t\t}
+\t}"""
+new_clone_install = """\t/*
+\t * Ace 6 Data is native APFS. Leave the system hook untouched instead of
+\t * installing the reference HFSX compatibility implementation that
+\t * unconditionally answers NO.
+\t */
+\t(void)opt;"""
+if installer.count(old_clone_install) != 1:
+    raise SystemExit("unexpected reference performAPFSClone installation")
+installer = installer.replace(old_clone_install, new_clone_install, 1)
+(output / "inject_fp26_ace6.c").write_text(installer, encoding="utf-8")
+PY
 
 # Apple ld64 956 on the reference host builds arm64e PAC binaries but lacks
 # TAPI support. LLD 23 can consume the SDK's .tbd files but emits arm64 when
@@ -366,6 +452,8 @@ make_system_stubs() {
     make_stub "$arch" libobjc.A.dylib /usr/lib/libobjc.A.dylib
     make_stub "$arch" libz.1.dylib /usr/lib/libz.1.dylib
     make_stub "$arch" libcompression.dylib /usr/lib/libcompression.dylib
+    make_stub "$arch" libcommonCrypto.dylib \
+        /usr/lib/system/libcommonCrypto.dylib
     make_stub "$arch" Foundation.framework \
         /System/Library/Frameworks/Foundation.framework/Foundation
     make_stub "$arch" CoreFoundation.framework \
@@ -376,7 +464,6 @@ make_system_stubs() {
 
 make_system_stubs arm64
 make_system_stubs arm64e
-USR="$REFERENCE/userland"
 STUBS64="$TOOL_BUILD/stubs/arm64"
 STUBS64E="$TOOL_BUILD/stubs/arm64e"
 
@@ -385,7 +472,7 @@ STUBS64E="$TOOL_BUILD/stubs/arm64e"
     -Wno-deprecated-anon-enum-enum-conversion \
     -I"$USR" -I"$APPLE_AUTH_PREFIX/include" -I"$WORK/deps/arm64e/aa_inc" \
     -I"$MBED_PREFIX/include" \
-    -c "$USR/redwood_anisetted.mm" -o "$TOOL_BUILD/objects/redwood_anisetted.mm.o"
+    -c "$ADAPTED/redwood_anisetted.mm" -o "$TOOL_BUILD/objects/redwood_anisetted.mm.o"
 "$CLANGXX20" -target arm64e-apple-ios26.0 -isysroot "$SDK" \
     -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
     -I"$USR" -I"$MBED_PREFIX/include" \
@@ -424,13 +511,33 @@ STUBS64E="$TOOL_BUILD/stubs/arm64e"
     "$STUBS64E/Foundation.framework" "$STUBS64E/CoreFoundation.framework" \
     "$STUBS64E/Security.framework"
 
+"$CLANG20" -target arm64e-apple-ios26.0 -isysroot "$SDK" \
+    -Os -Wall -Wextra -Werror -I"$USR" \
+    -c "$USR/redwood_fpdec.c" -o "$TOOL_BUILD/objects/redwood_fpdec.c.o"
+"$APPLE_LD" -arch arm64e -platform_version ios 26.0 26.0 -undefined dynamic_lookup \
+    -o "$OUTPUT/redwood_fpdec" \
+    "$TOOL_BUILD/objects/redwood_fpdec.c.o" \
+    "$STUBS64E/libSystem.B.dylib" "$STUBS64E/libcommonCrypto.dylib"
+
+"$CLANG20" -target arm64e-apple-ios26.0 -isysroot "$SDK" \
+    -Os -Wall -Wextra -Werror -Wno-unused-function -I"$USR" \
+    -c "$ADAPTED/inject_fp26_ace6.c" \
+    -o "$TOOL_BUILD/objects/inject_fp26_ace6.c.o"
+"$APPLE_LD" -arch arm64e -platform_version ios 26.0 26.0 -dylib \
+    -install_name /redwood/lib/libredwood26_fp.dylib -undefined dynamic_lookup \
+    -o "$OUTPUT/libredwood26_fp.dylib" \
+    "$TOOL_BUILD/objects/inject_fp26_ace6.c.o" \
+    "$STUBS64E/libSystem.B.dylib" "$STUBS64E/libobjc.A.dylib"
+
 for path in "$OUTPUT/redwood_anisetted" "$OUTPUT/redwood_nacd" \
-            "$OUTPUT/libredwood26_store.dylib"; do
+            "$OUTPUT/libredwood26_store.dylib" "$OUTPUT/redwood_fpdec" \
+            "$OUTPUT/libredwood26_fp.dylib"; do
     "$LDID" -S "$path"
     "$LDID" -h "$path" >/dev/null
 done
 chmod 0755 "$OUTPUT/redwood_anisetted" "$OUTPUT/redwood_nacd" \
-    "$OUTPUT/libredwood26_store.dylib"
+    "$OUTPUT/libredwood26_store.dylib" "$OUTPUT/redwood_fpdec" \
+    "$OUTPUT/libredwood26_fp.dylib"
 
 python3 -B "$(dirname "$0")/fairplay_services.py" manifest "$OUTPUT" "$OUTPUT/suite.json"
 printf 'FairPlay reference tools and suite.json written to %s\n' "$OUTPUT"

@@ -44,6 +44,7 @@ extern void hakios_ace6_usb_probe_init(void);
 extern void hakios_ace6_usb_init(void);
 extern void hakios_ace6_gpu_inputs_init(void);
 extern void ace6_ufs_init(void);
+extern void ace6_fairplay_init(void);
 #if defined(ACE6_WIFI)
 extern void mhi_pcie_init(void);
 #endif /* Ace 6 build profile */
@@ -129,6 +130,12 @@ hakios_drivers_init(void)
 	if (CONFIG_QCOM_UFS && !hakios_board_has(HAKIOS_HAS_GPU_A830)) {
 		hakios_ufs_init();  /* the phone's storage, read only */
 	}
+	/*
+	 * Register before any cryptid=1 image can attach its apple_protect
+	 * pager. The device remains inert until a root FairPlay helper registers
+	 * a key and page table.
+	 */
+	ace6_fairplay_init();
 	hakios_net_init();             /* en0, if something carries its frames */
 	uint32_t ace6_cp_mode = 0;
 	bool early_usb = CONFIG_ACE6_USB_RUNTIME && CONFIG_ACE6_GPU_INPUTS &&
