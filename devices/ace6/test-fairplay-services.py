@@ -95,6 +95,20 @@ def write_suite(directory, *, changes=None):
     return output
 
 
+def system_jobs():
+    jobs = {}
+    for path, spec in F['SYSTEM_JOBS'].items():
+        job = {
+            'Label': spec['label'],
+            'ProgramArguments': [spec['executable']],
+            'UserName': 'mobile',
+        }
+        if spec['label'] == 'com.apple.imagent':
+            job['JetsamProperties'] = {'JetsamMemoryLimit': 3000}
+        jobs[path] = job
+    return jobs
+
+
 def rejects(operation, message):
     try:
         operation()
@@ -166,7 +180,7 @@ def check_bad_inputs(work):
     bad = work / 'duplicate'
     loaded = write_suite(bad)
     loaded.write_text(loaded.read_text().replace(
-        '"schema": 1,', '"schema": 1, "schema": 1,', 1))
+        f'"schema": {F["SCHEMA"]},', f'"schema": {F["SCHEMA"]}, "schema": {F["SCHEMA"]},', 1))
     rejects(lambda: F['load_suite'](loaded), 'Duplicate FairPlay manifest key')
 
     bad = work / 'symlink'
@@ -188,8 +202,9 @@ def check_stage(work, suite):
     (tree / 'etc').mkdir(parents=True)
     original_conf = b'/hakios/lib/libhakios26.dylib backboardd\n'
     (tree / 'etc/inject.conf').write_bytes(original_conf)
-    jobs = {'/System/Library/LaunchDaemons/com.apple.apsd.plist': {
-        'Label': 'com.apple.apsd', 'MachServices': {'com.apple.apsd': True}}}
+    jobs = system_jobs()
+    jobs['/System/Library/LaunchDaemons/com.apple.apsd.plist'] = {
+        'Label': 'com.apple.apsd', 'MachServices': {'com.apple.apsd': True}}
     original_jobs = copy.deepcopy(jobs)
     summary = F['stage'](tree, jobs, suite)
 
@@ -205,6 +220,12 @@ def check_stage(work, suite):
         '/bin/sh', F['ENABLE_RUNTIME'], F['ROLES']['anisette']['runtime']]
     assert jobs[F['NAC_JOB']]['ProgramArguments'][3:] == [
         '--state-dir', '/private/var/hakios_sapd/nac', '--port', '19836']
+    for path, spec in F['SYSTEM_JOBS'].items():
+        properties = jobs[path]['JetsamProperties']
+        for key, value in spec['limits'].items():
+            assert properties[key] == value
+    assert jobs['/System/Library/LaunchDaemons/com.apple.imagent.plist'][
+        'JetsamProperties']['JetsamMemoryLimit'] == 3000
 
     conf = (tree / 'etc/inject.conf').read_text()
     assert original_conf.decode() in conf
@@ -229,6 +250,7 @@ def check_stage(work, suite):
             victim.write_bytes(b'keep\n')
             state = var / 'hakios_sapd'
             state.mkdir()
+            state.chmod(0o700)
             (state / 'anisette_url.txt').symlink_to(victim)
             bootstrap = local / 'enable'
             bootstrap.write_bytes(F['ENABLE_SCRIPT'].replace(
@@ -244,10 +266,12 @@ def check_stage(work, suite):
             assert marker.is_file() and not marker.is_symlink()
             assert marker.read_text() == F['LOOPBACK_URL'] + '\n'
             assert marker.stat().st_mode & 0o777 == 0o600
+            assert state.stat().st_mode & 0o777 == 0o755
             assert victim.read_bytes() == b'keep\n'
     report = F['verify_tree'](tree, jobs, summary)
-    assert report['profile'] == 'identity-apns'
+    assert report['profile'] == F['PROFILE']
     assert len(report['artifacts']) == 3 and len(report['jobs']) == 2
+    assert len(report['protected_jobs']) == len(F['SYSTEM_JOBS'])
 
     class Inode:
         is_reg = True
@@ -330,9 +354,118 @@ def check_stage(work, suite):
     wrong_job[F['NAC_JOB']]['RunAtLoad'] = False
     rejects(lambda: F['verify_tree'](tree, wrong_job, summary), 'launchd job differs')
 
+    wrong_limits = copy.deepcopy(jobs)
+    wrong_limits[
+        '/System/Library/LaunchDaemons/com.apple.identityservicesd.plist'
+    ]['JetsamProperties']['ActiveSoftMemoryLimit'] = 95
+    rejects(
+        lambda: F['verify_tree'](tree, wrong_limits, summary),
+        'Protected launchd memory properties differ')
+
     wrong_metadata = copy.deepcopy(summary)
     wrong_metadata['reference_commit'] = '0' * 40
     rejects(lambda: F['verify_tree'](tree, jobs, wrong_metadata), 'Unsupported packaged FairPlay')
+
+
+def check_profile_and_job_protection(work, suite):
+    base_conf = b'/hakios/lib/libhakios26.dylib backboardd\n'
+
+    def make_tree(name, conf=base_conf):
+        tree = work / name
+        (tree / 'etc').mkdir(parents=True)
+        (tree / 'etc/inject.conf').write_bytes(conf)
+        return tree
+
+    missing = make_tree('missing-ids-job')
+    missing_jobs = system_jobs()
+    del missing_jobs['/System/Library/LaunchDaemons/com.apple.identityservicesd.plist']
+    missing_snapshot = copy.deepcopy(missing_jobs)
+    rejects(
+        lambda: F['stage'](missing, missing_jobs, suite),
+        'Missing protected launchd job: com.apple.identityservicesd')
+    assert missing_jobs == missing_snapshot
+    assert set(missing.rglob('*')) == {missing / 'etc', missing / 'etc/inject.conf'}
+
+    changed = make_tree('changed-ids-executable')
+    changed_jobs = system_jobs()
+    changed_jobs[
+        '/System/Library/LaunchDaemons/com.apple.identityservicesd.plist'
+    ]['ProgramArguments'][0] += '.unexpected'
+    changed_snapshot = copy.deepcopy(changed_jobs)
+    rejects(
+        lambda: F['stage'](changed, changed_jobs, suite),
+        'Unexpected protected launchd job identity: com.apple.identityservicesd')
+    assert changed_jobs == changed_snapshot
+    assert (changed / 'etc/inject.conf').read_bytes() == base_conf
+
+    duplicate = make_tree('duplicate-ids-job')
+    duplicate_jobs = system_jobs()
+    duplicate_jobs['/test/identityservicesd.plist'] = {
+        'Label': 'com.apple.identityservicesd'}
+    duplicate_snapshot = copy.deepcopy(duplicate_jobs)
+    rejects(
+        lambda: F['stage'](duplicate, duplicate_jobs, suite),
+        'Duplicate protected launchd label: com.apple.identityservicesd')
+    assert duplicate_jobs == duplicate_snapshot
+
+    invalid = make_tree('invalid-ids-jetsam')
+    invalid_jobs = system_jobs()
+    invalid_jobs[
+        '/System/Library/LaunchDaemons/com.apple.identityservicesd.plist'
+    ]['JetsamProperties'] = ['invalid']
+    rejects(
+        lambda: F['stage'](invalid, invalid_jobs, suite),
+        'Invalid protected launchd memory properties: com.apple.identityservicesd')
+
+    upgrade = make_tree(
+        'upgrade-identity-apns', F['LEGACY_INJECT_LINE'].encode('ascii'))
+    upgrade_jobs = system_jobs()
+    upgrade_summary = F['stage'](upgrade, upgrade_jobs, suite)
+    assert upgrade_summary['profile'] == F['PROFILE']
+    assert (
+        upgrade / 'etc/inject.conf'
+    ).read_text() == F['INJECT_LINE']
+    assert F['verify_tree'](upgrade, upgrade_jobs, upgrade_summary)['profile'] == F['PROFILE']
+
+    downgrade = make_tree(
+        'downgrade-rejected', F['INJECT_LINE'].encode('ascii'))
+    downgrade_jobs = system_jobs()
+    legacy_manifest = write_suite(
+        work / 'legacy-suite',
+        changes={'manifest': {
+            'schema': F['LEGACY_SCHEMA'],
+            'profile': F['LEGACY_PROFILE'],
+        }})
+    legacy_suite = F['load_suite'](legacy_manifest)
+    rejects(
+        lambda: F['stage'](downgrade, downgrade_jobs, legacy_suite),
+        'Conflicting FairPlay identity injection')
+    assert downgrade_jobs == system_jobs()
+
+    legacy_tree = make_tree('legacy-profile')
+    legacy_jobs = system_jobs()
+    legacy_summary = F['stage'](legacy_tree, legacy_jobs, legacy_suite)
+    assert legacy_summary['schema'] == F['LEGACY_SCHEMA']
+    assert legacy_summary['profile'] == F['LEGACY_PROFILE']
+    assert (legacy_tree / 'etc/inject.conf').read_text().splitlines()[-1] == \
+        F['LEGACY_INJECT_LINE'].rstrip('\n')
+    assert legacy_jobs == system_jobs() | F['expected_jobs']()
+    legacy_report = F['verify_tree'](legacy_tree, legacy_jobs, legacy_summary)
+    assert legacy_report['profile'] == F['LEGACY_PROFILE']
+    assert legacy_report['protected_jobs'] == []
+
+    missing_target = work / 'missing-identity-injection'
+    shutil.copytree(upgrade, missing_target)
+    conf = missing_target / 'etc/inject.conf'
+    conf.write_bytes(conf.read_bytes().replace(b' identityservicesd', b''))
+    rejects(
+        lambda: F['verify_tree'](missing_target, upgrade_jobs, upgrade_summary),
+        'Conflicting FairPlay identity injection')
+
+    unsupported = write_suite(
+        work / 'unsupported-profile',
+        changes={'manifest': {'profile': 'unknown-profile'}})
+    rejects(lambda: F['load_suite'](unsupported), 'Unsupported FairPlay suite schema or profile')
 
 
 def check_manifest_cli(work):
@@ -352,6 +485,7 @@ def main():
         check_bad_inputs(work)
         suite = F['load_suite'](write_suite(work / 'suite'))
         check_stage(work, suite)
+        check_profile_and_job_protection(work, suite)
         check_manifest_cli(work)
     print('FairPlay suite validation, atomic staging, audit and negative cases passed')
 

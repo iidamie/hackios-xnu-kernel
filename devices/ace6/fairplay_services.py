@@ -7,6 +7,7 @@ belong in this repository.
 """
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -18,8 +19,10 @@ import sys
 
 REFERENCE_REPOSITORY = 'https://github.com/GIT-LINCC/nx789j-hakios-ios26'
 REFERENCE_COMMIT = 'f8cc66343be075d99d8eba204110374ce1972001'
-PROFILE = 'identity-apns'
-SCHEMA = 1
+LEGACY_PROFILE = 'identity-apns'
+LEGACY_SCHEMA = 1
+PROFILE = 'identity-apns-ids'
+SCHEMA = 2
 MAX_ARTIFACT = 64 << 20
 MAX_MANIFEST = 64 << 10
 MAX_INJECT = 4096
@@ -27,13 +30,50 @@ ROOT = 'fairplay'
 KEY = 'fairplay_services'
 
 INJECT_PATH = f'/{ROOT}/lib/fairplay/libredwood26_store.dylib'
-INJECT_TARGETS = ('accountsd', 'akd', 'appleaccountd', 'Preferences')
+LEGACY_INJECT_TARGETS = ('accountsd', 'akd', 'appleaccountd', 'Preferences')
+INJECT_TARGETS = LEGACY_INJECT_TARGETS + ('identityservicesd',)
 INJECT_LINE = f"{INJECT_PATH} {' '.join(INJECT_TARGETS)}\n"
+LEGACY_INJECT_LINE = f"{INJECT_PATH} {' '.join(LEGACY_INJECT_TARGETS)}\n"
 MARKER = '/private/var/hakios_sapd/anisette_url.txt'
 LOOPBACK_URL = 'http://127.0.0.1:6969'
 
 ANISETTE_JOB = '/System/Library/LaunchDaemons/com.hakios.fairplay.anisette.plist'
 NAC_JOB = '/System/Library/LaunchDaemons/com.hakios.fairplay.nac.plist'
+
+# The reference commit raises these stock jobs' Jetsam limits so the IDS
+# validation bridge and its companion iMessage daemons remain resident. Ace 6
+# keeps Jetsam properties in the launchd job cache rather than a separate V53
+# plist, so stage the same limits into the cached jobs.
+SYSTEM_JOBS = {
+    '/System/Library/LaunchDaemons/com.apple.identityservicesd.plist': {
+        'label': 'com.apple.identityservicesd',
+        'executable': '/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd',
+        'limits': {'ActiveSoftMemoryLimit': 96, 'InactiveHardMemoryLimit': 72},
+    },
+    '/System/Library/LaunchDaemons/com.apple.imagent.plist': {
+        'label': 'com.apple.imagent',
+        'executable': '/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent',
+        'limits': {'ActiveSoftMemoryLimit': 80, 'InactiveHardMemoryLimit': 64},
+    },
+    '/System/Library/LaunchDaemons/com.apple.imtransferagent.plist': {
+        'label': 'com.apple.imcore.imtransferagent',
+        'executable': '/System/Library/PrivateFrameworks/IMTransferServices.framework/IMTransferAgent.app/IMTransferAgent',
+        'limits': {'ActiveSoftMemoryLimit': 64, 'InactiveHardMemoryLimit': 48},
+    },
+}
+
+PROFILE_SPECS = {
+    (LEGACY_SCHEMA, LEGACY_PROFILE): {
+        'targets': LEGACY_INJECT_TARGETS,
+        'inject_line': LEGACY_INJECT_LINE,
+        'protected_jobs': (),
+    },
+    (SCHEMA, PROFILE): {
+        'targets': INJECT_TARGETS,
+        'inject_line': INJECT_LINE,
+        'protected_jobs': tuple(SYSTEM_JOBS),
+    },
+}
 
 MACH_MAGIC = 0xfeedfacf
 CPU_ARM64 = 0x0100000c
@@ -85,6 +125,10 @@ ROLES = {
             b'Gq3489ugfi',
             b'kernelcache.release.mac14g',
             b'initializeValidation',
+            b'# managed-by: redwood_nacd',
+            b'enabled=1',
+            b'endpoint=127.0.0.1:',
+            b'--test-ids-validation',
         ),
     },
     'identity': {
@@ -118,6 +162,7 @@ if [ -L "$state" ] || {{ [ -e "$state" ] && [ ! -d "$state" ]; }}; then
     exit 1
 fi
 mkdir -p "$state" "$state/adi" "$state/nac" /private/var/hakios/fairplay
+chmod 0755 "$state"
 marker="$state/anisette_url.txt"
 if [ -L "$marker" ] || {{ [ -e "$marker" ] && [ ! -f "$marker" ]; }}; then
     exit 1
@@ -136,6 +181,13 @@ fi
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _profile_spec(schema, profile):
+    try:
+        return PROFILE_SPECS[(schema, profile)]
+    except (KeyError, TypeError) as error:
+        raise ValueError('Unsupported FairPlay suite schema or profile') from error
 
 
 def _unique_object(pairs):
@@ -310,9 +362,9 @@ def load_suite(manifest_path):
         raise ValueError('Invalid FairPlay suite manifest') from error
     if not isinstance(manifest, dict) or set(manifest) != {'schema', 'profile', 'reference', 'artifacts'}:
         raise ValueError('Invalid FairPlay suite manifest fields')
-    if (type(manifest['schema']) is not int or manifest['schema'] != SCHEMA or
-            manifest['profile'] != PROFILE):
+    if type(manifest['schema']) is not int:
         raise ValueError('Unsupported FairPlay suite schema or profile')
+    _profile_spec(manifest['schema'], manifest['profile'])
     reference = manifest['reference']
     if not isinstance(reference, dict) or reference != {
             'repository': REFERENCE_REPOSITORY, 'commit': REFERENCE_COMMIT}:
@@ -349,6 +401,8 @@ def load_suite(manifest_path):
             **inspection,
         }
     return {
+        'schema': manifest['schema'],
+        'profile': manifest['profile'],
         'reference': reference.copy(),
         'artifacts': loaded,
         'files': {spec['path']: loaded[role]['data'] for role, spec in ROLES.items()},
@@ -409,20 +463,66 @@ def _runtime_files(suite):
     return files
 
 
-def _updated_inject(content, path):
+def _updated_inject(content, path, profile_spec, *, allow_legacy=False):
     try:
         text = content.decode('utf8')
     except UnicodeDecodeError as error:
         raise ValueError('FairPlay injection configuration is not UTF-8') from error
     existing = [line for line in text.splitlines() if line.split(maxsplit=1)[:1] == [INJECT_PATH]]
-    if existing and existing != [INJECT_LINE.rstrip('\n')]:
+    expected = profile_spec['inject_line'].rstrip('\n')
+    accepted = {expected}
+    if allow_legacy:
+        accepted.add(LEGACY_INJECT_LINE.rstrip('\n'))
+    if existing and (len(existing) != 1 or existing[0] not in accepted):
         raise ValueError('Conflicting FairPlay identity injection configuration')
     lines = [line for line in text.splitlines() if line.split(maxsplit=1)[:1] != [INJECT_PATH]]
-    lines.append(INJECT_LINE.rstrip('\n'))
+    lines.append(expected)
     result = ''.join(line + '\n' for line in lines).encode('utf8')
     if len(result) >= MAX_INJECT:
         raise ValueError(f'FairPlay {path} exceeds the XNU configuration buffer')
     return result
+
+
+def _protected_jobs(jobs, profile_spec):
+    validated = {}
+    for path in profile_spec['protected_jobs']:
+        spec = SYSTEM_JOBS[path]
+        job = jobs.get(path)
+        if not isinstance(job, dict) or job.get('Label') != spec['label']:
+            raise ValueError(f'Missing protected launchd job: {spec["label"]}')
+        arguments = job.get('ProgramArguments')
+        if (not isinstance(arguments, list) or not arguments or
+                arguments[0] != spec['executable'] or job.get('UserName') != 'mobile'):
+            raise ValueError(f'Unexpected protected launchd job identity: {spec["label"]}')
+        for other_path, other in jobs.items():
+            if other_path != path and isinstance(other, dict) and other.get('Label') == spec['label']:
+                raise ValueError(f'Duplicate protected launchd label: {spec["label"]}')
+        properties = job.get('JetsamProperties', {})
+        if not isinstance(properties, dict):
+            raise ValueError(f'Invalid protected launchd memory properties: {spec["label"]}')
+        validated[path] = (job, properties)
+    return validated
+
+
+def _system_job_updates(jobs, profile_spec):
+    updates = {}
+    for path, (job, properties) in _protected_jobs(jobs, profile_spec).items():
+        merged = dict(properties)
+        merged.update(SYSTEM_JOBS[path]['limits'])
+        if merged != properties:
+            replacement = copy.deepcopy(job)
+            replacement['JetsamProperties'] = merged
+            updates[path] = replacement
+    return updates
+
+
+def _verify_system_jobs(jobs, profile_spec):
+    checked = _protected_jobs(jobs, profile_spec)
+    for path, (_, properties) in checked.items():
+        limits = SYSTEM_JOBS[path]['limits']
+        if any(properties.get(key) != value for key, value in limits.items()):
+            label = SYSTEM_JOBS[path]['label']
+            raise ValueError(f'Protected launchd memory properties differ for {label}')
 
 
 def _check_existing(path, expected):
@@ -444,12 +544,16 @@ def stage(tree, jobs, suite):
     if suite is None:
         return {}
     tree = Path(tree)
+    profile_spec = _profile_spec(suite['schema'], suite['profile'])
     files = _runtime_files(suite)
     expected = expected_jobs()
     conf_path = tree / 'etc/inject.conf'
     if conf_path.is_symlink() or not conf_path.is_file():
         raise ValueError('FairPlay auxiliary image is missing etc/inject.conf')
-    inject = _updated_inject(conf_path.read_bytes(), 'inject.conf')
+    inject = _updated_inject(
+        conf_path.read_bytes(), 'inject.conf', profile_spec,
+        allow_legacy=suite['profile'] == PROFILE)
+    system_updates = _system_job_updates(jobs, profile_spec)
 
     for relative, data in files.items():
         path = tree / relative
@@ -473,6 +577,7 @@ def stage(tree, jobs, suite):
         path.chmod(0o755 if relative.startswith('bin/') else 0o644)
     conf_path.write_bytes(inject)
     jobs.update(expected)
+    jobs.update(system_updates)
     return metadata(suite)
 
 
@@ -481,8 +586,8 @@ def metadata(suite):
         return None
     files = _runtime_files(suite)
     return {
-        'schema': SCHEMA,
-        'profile': PROFILE,
+        'schema': suite['schema'],
+        'profile': suite['profile'],
         'reference_commit': REFERENCE_COMMIT,
         'files': {path: sha256(data) for path, data in sorted(files.items())},
     }
@@ -492,9 +597,9 @@ def _check_metadata(value):
     if not isinstance(value, dict) or set(value) != {
             'schema', 'profile', 'reference_commit', 'files'}:
         raise ValueError('Invalid packaged FairPlay metadata')
-    if (type(value['schema']) is not int or value['schema'] != SCHEMA or value['profile'] != PROFILE or
-            value['reference_commit'] != REFERENCE_COMMIT):
+    if type(value['schema']) is not int or value['reference_commit'] != REFERENCE_COMMIT:
         raise ValueError('Unsupported packaged FairPlay metadata')
+    profile_spec = _profile_spec(value['schema'], value['profile'])
     files = value['files']
     required = {spec['path'] for spec in ROLES.values()} | {ENABLE_PATH}
     if not isinstance(files, dict) or set(files) != required:
@@ -503,6 +608,7 @@ def _check_metadata(value):
         if not isinstance(digest, str) or len(digest) != 64 or any(
                 character not in '0123456789abcdef' for character in digest):
             raise ValueError('Invalid digest in packaged FairPlay metadata')
+    return profile_spec
 
 
 def verify_tree(tree, jobs, value):
@@ -511,7 +617,7 @@ def verify_tree(tree, jobs, value):
 
 
 def _verify_tree(tree, jobs, value):
-    _check_metadata(value)
+    profile_spec = _check_metadata(value)
     for relative, digest in value['files'].items():
         path = tree / relative
         if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()) != digest:
@@ -519,7 +625,11 @@ def _verify_tree(tree, jobs, value):
     conf = tree / 'etc/inject.conf'
     if not conf.is_file():
         raise ValueError('Packaged FairPlay injection configuration is missing')
-    _updated_inject(conf.read_bytes(), 'etc/inject.conf')
+    current_conf = conf.read_bytes()
+    expected_conf = _updated_inject(
+        current_conf, 'etc/inject.conf', profile_spec)
+    if expected_conf != current_conf:
+        raise ValueError('Packaged FairPlay injection configuration differs')
     expected = expected_jobs()
     for path, job in expected.items():
         if jobs.get(path) != job:
@@ -528,11 +638,14 @@ def _verify_tree(tree, jobs, value):
         if path not in expected and job.get('Label') in {
                 item['Label'] for item in expected.values()}:
             raise ValueError(f'Duplicate packaged FairPlay launchd job: {job["Label"]}')
+    _verify_system_jobs(jobs, profile_spec)
     return {
-        'profile': PROFILE,
+        'profile': value['profile'],
         'reference_commit': REFERENCE_COMMIT,
         'artifacts': sorted(path for path in value['files'] if path != ENABLE_PATH),
         'jobs': sorted(job['Label'] for job in expected.values()),
+        'protected_jobs': sorted(
+            SYSTEM_JOBS[path]['label'] for path in profile_spec['protected_jobs']),
     }
 
 
