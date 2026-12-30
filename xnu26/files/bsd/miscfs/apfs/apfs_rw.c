@@ -148,7 +148,8 @@ struct apfs_rwnode {
 	uint64_t             n_write_bytes, n_file_bytes;
 	uint32_t             n_writer_state;
 	uint32_t             n_data_state; /* atomic local I/O count and FPFS state */
-	bool                 n_resolving;  /* resolver state under rm_nlock */
+	uint64_t             n_dir_dataless_epoch; /* SET/UNSET sequence under the mount lock */
+	bool                 n_resolving;  /* regular-file resolver state under rm_nlock */
 	uint32_t             n_resolver_waiters;
 	int                  n_resolver_error;
 	char                 n_first_writer[32];
@@ -922,6 +923,56 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 
 /* ---- name lookup ---- */
 
+/* On success the mount is locked shared for the catalog read. */
+static int
+rw_dir_read_lock(vnode_t vp, vfs_context_t ctx, uint64_t op, struct componentname *cnp)
+{
+	struct apfs_rwnode *dir = NODE(vp);
+	struct apfs_rwmount *rm = dir->n_mount;
+	uint64_t epoch;
+	int error;
+
+	rw_lock_shared(rm);
+	if (dir->n_gone) {
+		rw_unlock_shared(rm);
+		return ENOENT;
+	}
+	if (!(os_atomic_load(&dir->n_data_state, acquire) & RW_DATALESS)) {
+		return 0;
+	}
+	epoch = dir->n_dir_dataless_epoch;
+	if (cnp != NULL) {
+		/* A miss seen by the resolver must not hide a later backfill. */
+		cnp->cn_flags &= ~MAKEENTRY;
+	}
+	rw_unlock_shared(rm);
+
+	error = vfs_context_dataless_materialization_is_prevented(ctx);
+	if (error == 0) {
+		/* LOOKUP requests for different names have different resolver results. */
+		error = vfs_materialize_dir(vp, op, cnp != NULL ? cnp->cn_nameptr : NULL,
+		    cnp != NULL ? (size_t)cnp->cn_namelen : 0);
+	} else if (error == EJUSTRETURN) {
+		/* The authorized resolver can enumerate and modify local entries. */
+		error = 0;
+	}
+	if (error != 0) {
+		return error;
+	}
+
+	rw_lock_shared(rm);
+	if (dir->n_gone) {
+		error = ESTALE;
+	} else if (dir->n_dir_dataless_epoch != epoch &&
+	    (os_atomic_load(&dir->n_data_state, acquire) & RW_DATALESS)) {
+		error = EAGAIN;
+	}
+	if (error != 0) {
+		rw_unlock_shared(rm);
+	}
+	return error;
+}
+
 static int
 apfs_rw_lookup(struct vnop_lookup_args *ap)
 {
@@ -956,12 +1007,14 @@ apfs_rw_lookup(struct vnop_lookup_args *ap)
 		id = dir->n_id == APFS_ROOT_DIR_INO_NUM ? APFS_ROOT_DIR_INO_NUM : st.parent;
 		return rw_vget(rm, id, NULLVP, NULL, ap->a_vpp);
 	}
-	rw_lock_shared(rm);
-	error = dir->n_gone ? ENOENT : apfs_fs_lookup(&rm->rm_v, dir->n_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen,
-	    &id, &dtype);
+	error = rw_dir_read_lock(dvp, ap->a_context, NAMESPACE_HANDLER_LOOKUP_OP, cnp);
+	if (error != 0) {
+		return error;
+	}
+	error = apfs_fs_lookup(&rm->rm_v, dir->n_id, cnp->cn_nameptr, (size_t)cnp->cn_namelen, &id, &dtype);
 	rw_unlock_shared(rm);
 	if (error == ENOENT) {
-		if (!dir->n_gone && (cnp->cn_flags & ISLASTCN) && (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
+		if ((cnp->cn_flags & ISLASTCN) && (cnp->cn_nameiop == CREATE || cnp->cn_nameiop == RENAME)) {
 			return EJUSTRETURN;
 		}
 		return ENOENT;
@@ -1313,10 +1366,10 @@ rw_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vnode_
 		    (error = apfs_fs_stat(&rm->rm_v, src->n_id, &st)) != 0) {
 			goto out;
 		}
-		if (st.bsd_flags & APFS_BSD_DATALESS) {
-			error = ENODATA;
-			goto out;
-		}
+	}
+	if (st.bsd_flags & APFS_BSD_DATALESS) {
+		error = ENODATA;
+		goto out;
 	}
 	if (target != NULL && (error = apfs_fs_readlink(&rm->rm_v, src->n_id, target, MAXPATHLEN - 1, &tlen)) != 0) {
 		goto out;
@@ -1403,8 +1456,16 @@ rw_clone_tree(struct apfs_rwmount *rm, vnode_t svp, vnode_t dvp, uint32_t flags,
 		list = work->next;
 		cn.buf = kalloc_data(cn.room, Z_WAITOK | Z_NOFAIL);
 		if (error == 0) {
+			struct apfs_rwnode *src = NODE(work->src);
+
 			rw_lock_shared(rm);
-			error = apfs_fs_readdir(&rm->rm_v, NODE(work->src)->n_id, APFS_COOKIE_FIRST, clone_names_cb, &cn);
+			if (src->n_gone) {
+				error = ESTALE;
+			} else if (os_atomic_load(&src->n_data_state, acquire) & RW_DATALESS) {
+				error = ENODATA;
+			} else {
+				error = apfs_fs_readdir(&rm->rm_v, src->n_id, APFS_COOKIE_FIRST, clone_names_cb, &cn);
+			}
 			rw_unlock_shared(rm);
 			if (error == 1) {
 				error = cn.more ? E2BIG : 0;
@@ -1577,11 +1638,17 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	struct apfs_fs_inode st;
+	struct apfs_fs_dataless_dir dataless;
 	uint64_t size, alloc, recursive_gencount = 0;
+	bool dataless_dir;
 	int error;
 
 	rw_lock_shared(rm);
 	error = node->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+	dataless_dir = error == 0 && node->n_type == VDIR && (st.bsd_flags & SF_DATALESS);
+	if (dataless_dir && VATTR_IS_ACTIVE(vap, va_nchildren)) {
+		error = apfs_fs_dataless_dir_info(&rm->rm_v, node->n_id, &dataless);
+	}
 	if (error == 0 && node->n_type == VDIR && VATTR_IS_ACTIVE(vap, va_recursive_gencount)) {
 		error = apfs_fs_recursive_gencount(&rm->rm_v, node->n_id, &recursive_gencount);
 	}
@@ -1590,8 +1657,11 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 		return error;
 	}
 	if (node->n_type == VDIR) {
-		size = (uint64_t)(st.nlink + 2) * 32;
+		size = dataless_dir ? 64 : ((uint64_t)st.nlink + 2) * 32;
 		alloc = 4096;
+		if (VATTR_IS_ACTIVE(vap, va_nchildren)) {
+			VATTR_RETURN(vap, va_nchildren, dataless_dir ? dataless.entries : (uint64_t)st.nlink);
+		}
 	} else if (node->n_type == VREG) {
 		/* (the page cache's size: ahead of the inode's for the length of a write) */
 		size = (st.bsd_flags & SF_DATALESS) ? st.dataless_size : MAX(st.size, (uint64_t)ubc_getsize(vp));
@@ -2204,8 +2274,12 @@ apfs_rw_readdir(struct vnop_readdir_args *ap)
 		return EINVAL;
 	}
 	ro.buf = kalloc_data(PAGE_SIZE, Z_WAITOK | Z_NOFAIL);
-	rw_lock_shared(rm);
-	error = dir->n_gone ? ENOENT : apfs_fs_stat(&rm->rm_v, dir->n_id, &st);
+	error = rw_dir_read_lock(vp, ap->a_context, NAMESPACE_HANDLER_READ_OP, NULL);
+	if (error != 0) {
+		kfree_data(ro.buf, PAGE_SIZE);
+		return error;
+	}
+	error = apfs_fs_stat(&rm->rm_v, dir->n_id, &st);
 	if (error == 0 && cookie == 0) {
 		if (rd_put(&ro, dir->n_id, DT_DIR, ".", 1) == 0) {
 			cookie = 1;
@@ -2377,7 +2451,8 @@ rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_
 	struct apfs_rwmount *rm = node->n_mount;
 	struct apfs_fs_inode st;
 	void *payload = NULL;
-	uint32_t state;
+	uint32_t state = 0;
+	bool regular = node->n_type == VREG;
 	bool changed = false;
 	int error;
 
@@ -2387,8 +2462,8 @@ rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_
 	if (!IOTaskHasEntitlement(vfs_context_task(ctx), "com.apple.private.vfs.dataless-manipulation")) {
 		return EPERM;
 	}
-	if (node->n_type != VREG) {
-		return node->n_type == VDIR ? ENOTSUP : EINVAL;
+	if (!regular && node->n_type != VDIR) {
+		return EINVAL;
 	}
 	if ((error = vnode_authorize(vp, NULLVP, KAUTH_VNODE_WRITE_DATA, ctx)) != 0) {
 		return error;
@@ -2407,19 +2482,21 @@ rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_
 		}
 	}
 
-	if ((error = rw_data_transition_start(node, &state)) != 0) {
-		goto out;
-	}
-	/* SET stages an empty inode. In-place backfill is flushed before publishing UNSET. */
-	if (payload != NULL && !(state & RW_DATALESS) &&
-	    ((state & RW_DATA_MAP_SEEN) || ubc_getsize(vp) != 0 || ubc_is_mapped(vp, NULL))) {
-		error = EBUSY;
-		goto end_transition;
-	}
-	if (payload == NULL && (state & RW_DATALESS) && ubc_getsize(vp) != 0) {
-		error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
-		if (error) {
+	if (regular) {
+		if ((error = rw_data_transition_start(node, &state)) != 0) {
+			goto out;
+		}
+		/* Flush the in-place stream before publishing UNSET. */
+		if (payload != NULL && !(state & RW_DATALESS) &&
+		    ((state & RW_DATA_MAP_SEEN) || ubc_getsize(vp) != 0 || ubc_is_mapped(vp, NULL))) {
+			error = EBUSY;
 			goto end_transition;
+		}
+		if (payload == NULL && (state & RW_DATALESS) && ubc_getsize(vp) != 0) {
+			error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+			if (error) {
+				goto end_transition;
+			}
 		}
 	}
 	rw_lock(rm);
@@ -2435,7 +2512,12 @@ rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_
 		    apfs_fs_unset_dataless(&rm->rm_v, node->n_id, &changed);
 		if (changed) {
 			state = (state & RW_DATA_MAP_SEEN) | (payload != NULL ? RW_DATALESS : 0);
-			map_drop(rm, node);
+			if (regular) {
+				map_drop(rm, node);
+			} else {
+				node->n_dir_dataless_epoch++;
+				os_atomic_store(&node->n_data_state, state, release);
+			}
 			rw_mark_dirty(rm);
 		} else if (error == EIO) {
 			error = rw_changed(rm, error, "changing dataless state");
@@ -2443,7 +2525,11 @@ rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_
 	}
 	rw_unlock(rm);
 end_transition:
-	os_atomic_store(&node->n_data_state, state, release);
+	if (regular) {
+		os_atomic_store(&node->n_data_state, state, release);
+	} else if (changed) {
+		cache_purge_negatives(vp);
+	}
 out:
 	if (payload != NULL) {
 		kfree_data(payload, req->length);
@@ -2563,6 +2649,14 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		}
 		rw_lock_shared(rm);
 		error = node->n_gone ? ENOENT : apfs_fs_get_dir_stats(&rm->rm_v, node->n_id, (req->flags & 1) != 0, &req->stats);
+		if (error == 0 && (os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS)) {
+			struct apfs_fs_dataless_dir dataless;
+
+			error = apfs_fs_dataless_dir_info(&rm->rm_v, node->n_id, &dataless);
+			if (error == 0 && dataless.package) {
+				req->stats.bytes = dataless.package_bytes;
+			}
+		}
 		rw_unlock_shared(rm);
 		return error;
 	}

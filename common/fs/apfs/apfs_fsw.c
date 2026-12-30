@@ -1972,17 +1972,54 @@ apfs_fs_removexattr(struct apfs_wvol *v, uint64_t id, const char *name)
 	return op_end(v, err);
 }
 
-/*
- * The caller serializes stream I/O with these transitions. Keep the raw FPFS
- * payload, the advertised size, both BSD bits and directory generation in
- * the same transaction. The data stream continues to describe resident bytes.
- */
+#define DATALESS_PKG_COUNT_SHIFT 40
+#define DATALESS_PKG_SIZE_MASK ((1ULL << DATALESS_PKG_COUNT_SHIFT) - 1)
+
+int
+apfs_fs_dataless_dir_info(struct apfs_wvol *v, uint64_t id, struct apfs_fs_dataless_dir *info)
+{
+	struct apfs_decmpfs_disk_header header;
+	uint8_t key[XATTR_KEY_MAX];
+	uint8_t prefix[4 + sizeof(header)];
+	uint32_t klen = xattr_key(id, APFS_DECMPFS_XATTR_NAME, key);
+	uint32_t vlen;
+	uint16_t flags, len;
+	int err;
+
+	if ((err = apfs_bt_get(&v->fs, key, klen, prefix, sizeof(prefix), &vlen)) != 0) {
+		return err == ENOENT ? EIO : err;
+	}
+	if (vlen < sizeof(prefix)) {
+		return EIO;
+	}
+	memcpy(&flags, prefix, sizeof(flags));
+	memcpy(&len, prefix + 2, sizeof(len));
+	memcpy(&header, prefix + 4, sizeof(header));
+	if ((flags & (APFS_XATTR_DATA_STREAM | APFS_XATTR_DATA_EMBEDDED)) != APFS_XATTR_DATA_EMBEDDED ||
+	    len < sizeof(header) || 4u + len != vlen || header.compression_magic != APFS_DECMPFS_MAGIC) {
+		return EIO;
+	}
+	if (header.compression_type == APFS_DATALESS_PKG_TYPE) {
+		*info = (struct apfs_fs_dataless_dir){
+			.package_bytes = header.uncompressed_size & DATALESS_PKG_SIZE_MASK,
+			.entries = (uint32_t)(header.uncompressed_size >> DATALESS_PKG_COUNT_SHIFT),
+			.package = true,
+		};
+	} else if (header.compression_type == APFS_DATALESS_FILE_TYPE && header.uncompressed_size <= UINT32_MAX) {
+		*info = (struct apfs_fs_dataless_dir){ .entries = (uint32_t)header.uncompressed_size };
+	} else {
+		return EIO;
+	}
+	return 0;
+}
+
+/* Publish the FPFS payload and inode flags in the same transaction as any statistics updates. */
 static int
 set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len, bool *changed)
 {
-	struct apfs_decmpfs_disk_header header;
+	struct apfs_decmpfs_disk_header header = { 0 };
 	struct ino i;
-	bool setting = payload != NULL;
+	bool regular, setting = payload != NULL;
 	int err;
 
 	*changed = false;
@@ -1991,44 +2028,64 @@ set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len
 			return EINVAL;
 		}
 		memcpy(&header, payload, sizeof(header));
-		if (header.compression_magic != APFS_DECMPFS_MAGIC || header.compression_type != APFS_DATALESS_FILE_TYPE ||
-		    header.uncompressed_size > INT64_MAX) {
+		if (header.compression_magic != APFS_DECMPFS_MAGIC ||
+		    (header.compression_type != APFS_DATALESS_FILE_TYPE && header.compression_type != APFS_DATALESS_PKG_TYPE)) {
 			return EINVAL;
 		}
 	}
 	if ((err = ino_load(v, id, &i)) != 0) {
 		return err;
 	}
-	if (S_TYPE(IV(&i)->mode) != S_REG) {
-		err = S_TYPE(IV(&i)->mode) == S_DIR ? ENOTSUP : EINVAL;
+	regular = S_TYPE(IV(&i)->mode) == S_REG;
+	if (!regular && S_TYPE(IV(&i)->mode) != S_DIR) {
+		err = EINVAL;
+		goto out;
+	}
+	if (!regular && (id < APFS_MIN_USER_INO_NUM || (IV(&i)->internal_flags & APFS_INODE_IS_APFS_PRIVATE))) {
+		err = ENOTSUP;
 		goto out;
 	}
 	if (setting) {
 		uint8_t key[XATTR_KEY_MAX];
 		uint32_t klen = xattr_key(id, APFS_DECMPFS_XATTR_NAME, key);
-		struct xrec *old = apfs_alloc(sizeof(*old));
+		struct xrec *old;
+		bool dataless = (IV(&i)->bsd_flags & APFS_BSD_DATALESS) != 0;
 
+		if ((regular && (header.compression_type != APFS_DATALESS_FILE_TYPE || header.uncompressed_size > INT64_MAX)) ||
+		    (!regular && header.compression_type == APFS_DATALESS_FILE_TYPE && header.uncompressed_size > UINT32_MAX)) {
+			err = EINVAL;
+			goto out;
+		}
+		old = apfs_alloc(sizeof(*old));
 		if (old == NULL) {
 			err = ENOMEM;
 			goto out;
 		}
 		err = xrec_get(v, key, klen, old);
 		if (err == 0) {
-			bool identical = (IV(&i)->bsd_flags & APFS_BSD_DATALESS) &&
-			    (old->flags & APFS_XATTR_DATA_EMBEDDED) && old->len == len && memcmp(old->data, payload, len) == 0;
+			bool identical = dataless && (old->flags & APFS_XATTR_DATA_EMBEDDED) &&
+			    old->len == len && memcmp(old->data, payload, len) == 0;
+			struct apfs_fs_dataless_dir info;
 
-			err = identical ? 0 : EEXIST;
 			apfs_free(old, sizeof(*old));
-			goto out;
-		}
-		apfs_free(old, sizeof(*old));
-		if (err != ENOENT) {
-			goto out;
-		}
-		if (IV(&i)->nlink != 1 || i.ds.size != 0 || i.ds.alloced_size != 0 ||
-		    (IV(&i)->bsd_flags & APFS_DATALESS_FLAGS)) {
-			err = EBUSY;
-			goto out;
+			if (identical || regular || !dataless) {
+				err = identical ? 0 : EEXIST;
+				goto out;
+			}
+			/* Refresh existing directory metadata while retaining local members. */
+			if ((err = apfs_fs_dataless_dir_info(v, id, &info)) != 0) {
+				goto out;
+			}
+		} else {
+			apfs_free(old, sizeof(*old));
+			if (err != ENOENT) {
+				goto out;
+			}
+			if ((regular && (IV(&i)->nlink != 1 || i.ds.size != 0 || i.ds.alloced_size != 0)) ||
+			    (IV(&i)->bsd_flags & APFS_DATALESS_FLAGS)) {
+				err = EBUSY;
+				goto out;
+			}
 		}
 	} else if (!(IV(&i)->bsd_flags & APFS_BSD_DATALESS)) {
 		err = 0;
@@ -2039,8 +2096,11 @@ set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len
 	if (setting) {
 		err = xattr_set(v, id, APFS_DECMPFS_XATTR_NAME, payload, len, 0);
 		IV(&i)->bsd_flags |= APFS_DATALESS_FLAGS;
-		IV(&i)->internal_flags |= APFS_INODE_HAS_UNCOMPRESSED_SIZE;
-		IV(&i)->uncompressed_size = header.uncompressed_size;
+		/* The directory count and package size belong to the xattr. */
+		if (regular) {
+			IV(&i)->internal_flags |= APFS_INODE_HAS_UNCOMPRESSED_SIZE;
+			IV(&i)->uncompressed_size = header.uncompressed_size;
+		}
 	} else {
 		err = xattr_remove(v, id, APFS_DECMPFS_XATTR_NAME);
 		IV(&i)->bsd_flags &= ~APFS_DATALESS_FLAGS;

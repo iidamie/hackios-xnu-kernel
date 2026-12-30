@@ -20,6 +20,7 @@
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
  *   apfs-wtest dataless IMAGE   check staging, partial backfill, publication and reopen
+ *   apfs-wtest dataless-dir IMAGE [--keep-placeholders]  check in-place directory backfill and reopen
  *   apfs-wtest dir-stats IMAGE  check maintained FPFS totals and generation across mutations and reopen
  *   apfs-wtest sync-root IMAGE  register nested sync roots, rename and clear them, then reopen the volume
  *
@@ -1879,11 +1880,168 @@ out:
 	return result;
 }
 
+static int
+count_local_entry(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	uint32_t *count = ctx;
+
+	(void)name;
+	(void)len;
+	(void)id;
+	(void)dtype;
+	(void)next;
+	(*count)++;
+	return 0;
+}
+
+static int
+cmd_dataless_dir(const char *path, bool keep_placeholders)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const uint64_t package_bytes = (1ULL << 40) - 7;
+	const uint32_t package_entries = 0xfffffe;
+	const char contents[] = "local package member";
+	struct apfs_decmpfs_disk_header header = {
+		.compression_magic = APFS_DECMPFS_MAGIC,
+		.compression_type = APFS_DATALESS_PKG_TYPE,
+		.uncompressed_size = ((uint64_t)package_entries << 40) | package_bytes,
+	};
+	uint8_t payload[sizeof(header) + 4], xattr[sizeof(payload)];
+	struct apfs_fs_dataless_dir info;
+	struct apfs_fs_inode st;
+	struct apfs_fs_attr flags = { .bsd_flags = 0 };
+	uint64_t pkg, plain, temp, member, replaced, local, found, got, gen;
+	uint32_t len, count = 0;
+	uint8_t dtype;
+	char data[sizeof(contents)];
+	bool changed, orphaned;
+	int result = 1;
+
+#define DIR_CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "dataless-dir:%d: %s (%s)\n", __LINE__, #expr, w.why ? w.why : "unexpected result"); \
+		goto out; \
+	} \
+} while (0)
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DIR_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	v.now = 1764400000000000000ULL;
+	DIR_CHECK(apfs_fs_mkdir(&v, root, "project.pkg", 0755, &pkg) == 0);
+	DIR_CHECK(apfs_fs_mkdir(&v, root, "cloud-dir", 0755, &plain) == 0);
+	DIR_CHECK(apfs_fs_mkdir(&v, root, "temp", 0755, &temp) == 0);
+	DIR_CHECK(apfs_fs_create(&v, temp, "data", 0644, &member) == 0);
+	DIR_CHECK(apfs_fs_create(&v, pkg, "data", 0644, &replaced) == 0);
+	DIR_CHECK(apfs_fs_enable_dir_stats(&v, root, &changed) == 0 && changed);
+	DIR_CHECK(apfs_fs_enable_dir_stats(&v, pkg, &changed) == 0 && changed);
+	DIR_CHECK(stats_match(&v, pkg, true, 1, 0, &gen));
+
+	DIR_CHECK(apfs_fs_set_dataless(&v, root, &header, sizeof(header), &changed) == ENOTSUP && !changed);
+	DIR_CHECK(apfs_fs_set_dataless(&v, member, &header, sizeof(header), &changed) == EINVAL && !changed);
+	memcpy(payload, &header, sizeof(header));
+	memset(payload + sizeof(header), 0xa5, sizeof(payload) - sizeof(header));
+	DIR_CHECK(apfs_fs_set_dataless(&v, pkg, payload, sizeof(payload), &changed) == 0 && changed);
+	DIR_CHECK(apfs_fs_set_dataless(&v, pkg, payload, sizeof(payload), &changed) == 0 && !changed);
+	header.uncompressed_size = (1ULL << 40) | 23;
+	DIR_CHECK(apfs_fs_set_dataless(&v, pkg, &header, sizeof(header), &changed) == 0 && changed);
+	DIR_CHECK(apfs_fs_dataless_dir_info(&v, pkg, &info) == 0 && info.package &&
+	    info.package_bytes == 23 && info.entries == 1);
+	DIR_CHECK(apfs_fs_set_dataless(&v, pkg, payload, sizeof(payload), &changed) == 0 && changed);
+	DIR_CHECK(stats_match(&v, pkg, true, 1, 0, &gen));
+
+	header.compression_type = APFS_DATALESS_FILE_TYPE;
+	header.uncompressed_size = (uint64_t)UINT32_MAX + 1;
+	DIR_CHECK(apfs_fs_set_dataless(&v, plain, &header, sizeof(header), &changed) == EINVAL && !changed);
+	header.uncompressed_size = 17;
+	DIR_CHECK(apfs_fs_set_dataless(&v, plain, &header, sizeof(header), &changed) == 0 && changed);
+	DIR_CHECK(apfs_fs_dataless_dir_info(&v, plain, &info) == 0 &&
+	    !info.package && info.package_bytes == 0 && info.entries == 17);
+	DIR_CHECK(apfs_fs_getxattr(&v, pkg, APFS_DECMPFS_XATTR_NAME, xattr, sizeof(xattr), &len) == 0 &&
+	    len == sizeof(payload) && memcmp(payload, xattr, len) == 0);
+	DIR_CHECK(apfs_fs_setxattr(&v, pkg, APFS_DECMPFS_XATTR_NAME, &header, sizeof(header), 0) == EPERM);
+	DIR_CHECK(apfs_fs_removexattr(&v, pkg, APFS_DECMPFS_XATTR_NAME) == EPERM);
+	DIR_CHECK(apfs_fs_setattr(&v, pkg, APFS_SET_FLAGS, &flags) == 0);
+	DIR_CHECK(apfs_fs_copy_xattrs(&v, pkg, temp, true) == ENODATA);
+
+	DIR_CHECK(apfs_fs_write(&v, member, 0, contents, sizeof(contents)) == 0);
+	DIR_CHECK(apfs_fs_rename(&v, temp, "data", 4, pkg, "data", 4, 0, false, &found) == 0);
+	DIR_CHECK(apfs_fs_stat(&v, replaced, &st) == ENOENT);
+	DIR_CHECK(apfs_fs_mkdir(&v, pkg, "local", 0755, &local) == 0);
+	DIR_CHECK(apfs_fs_remove(&v, root, "project.pkg", 11, false, &orphaned) == ENOTEMPTY);
+	DIR_CHECK(stats_match(&v, pkg, true, 2, BS, &gen));
+	DIR_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DIR_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	DIR_CHECK(apfs_fs_stat(&v, pkg, &st) == 0 && st.nlink == 2 && st.size == 0 &&
+	    st.dataless_size == 0 && !(st.internal_flags & APFS_INODE_HAS_UNCOMPRESSED_SIZE) &&
+	    (st.bsd_flags & APFS_DATALESS_FLAGS) == APFS_DATALESS_FLAGS);
+	DIR_CHECK(apfs_fs_dataless_dir_info(&v, pkg, &info) == 0 && info.package &&
+	    info.package_bytes == package_bytes && info.entries == package_entries);
+	DIR_CHECK(apfs_fs_readdir(&v, pkg, APFS_COOKIE_FIRST, count_local_entry, &count) == 0 && count == 2);
+	DIR_CHECK(apfs_fs_lookup(&v, pkg, "data", 4, &found, &dtype) == 0 && found == member);
+	DIR_CHECK(apfs_fs_read(&v, member, 0, data, sizeof(data), &got) == 0 &&
+	    got == sizeof(contents) && memcmp(data, contents, sizeof(data)) == 0);
+
+	DIR_CHECK(apfs_fs_unset_dataless(&v, pkg, &changed) == 0 && changed);
+	DIR_CHECK(apfs_fs_unset_dataless(&v, pkg, &changed) == 0 && !changed);
+	DIR_CHECK(apfs_fs_stat(&v, pkg, &st) == 0 && st.nlink == 2 && !(st.bsd_flags & APFS_DATALESS_FLAGS));
+	DIR_CHECK(apfs_fs_getxattr(&v, pkg, APFS_DECMPFS_XATTR_NAME, NULL, 0, &len) != 0);
+	DIR_CHECK(stats_match(&v, pkg, true, 2, BS, &gen));
+
+	/* Reopen a checkpoint containing placeholders of both encodings. */
+	DIR_CHECK(apfs_fs_set_dataless(&v, temp, payload, sizeof(payload), &changed) == 0 && changed);
+	DIR_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	DIR_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	DIR_CHECK(apfs_fs_lookup(&v, pkg, "local", 5, &found, &dtype) == 0 && found == local);
+	DIR_CHECK(apfs_fs_stat(&v, pkg, &st) == 0 && st.nlink == 2 && !(st.bsd_flags & APFS_DATALESS_FLAGS));
+	DIR_CHECK(apfs_fs_dataless_dir_info(&v, temp, &info) == 0 && info.package &&
+	    info.package_bytes == package_bytes && info.entries == package_entries);
+	DIR_CHECK(apfs_fs_dataless_dir_info(&v, plain, &info) == 0 &&
+	    !info.package && info.package_bytes == 0 && info.entries == 17);
+	DIR_CHECK(stats_match(&v, pkg, true, 2, BS, &gen));
+	if (!keep_placeholders) {
+		DIR_CHECK(apfs_fs_unset_dataless(&v, temp, &changed) == 0 && changed);
+		DIR_CHECK(apfs_fs_unset_dataless(&v, plain, &changed) == 0 && changed);
+		DIR_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	}
+	puts("dataless-dir: metadata, local members, rename backfill, publication and reopen passed");
+	result = 0;
+out:
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+#undef DIR_CHECK
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "dataless") == 0) {
 		return cmd_dataless(argv[2]);
+	}
+	if (argc >= 3 && strcmp(argv[1], "dataless-dir") == 0) {
+		bool keep_placeholders = argc == 4 && strcmp(argv[3], "--keep-placeholders") == 0;
+
+		if (argc == 3 || keep_placeholders) {
+			return cmd_dataless_dir(argv[2], keep_placeholders);
+		}
 	}
 	if (argc == 3 && strcmp(argv[1], "dir-stats") == 0) {
 		return cmd_dir_stats(argv[2]);

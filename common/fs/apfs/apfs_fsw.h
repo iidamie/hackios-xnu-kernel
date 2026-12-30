@@ -84,7 +84,8 @@ struct apfs_fs_attr {
 #define APFS_BSD_DATALESS        0x40000000u
 #define APFS_BSD_COMPRESSED      0x00000020u
 #define APFS_DATALESS_FLAGS      (APFS_BSD_DATALESS | APFS_BSD_COMPRESSED)
-#define APFS_DATALESS_FILE_TYPE  0x80000001u
+#define APFS_DATALESS_FILE_TYPE  0x80000001u  /* regular file or plain directory */
+#define APFS_DATALESS_PKG_TYPE   0x80000002u
 #define APFS_DATALESS_MAX_ATTR   3802u
 
 /* What an inode says */
@@ -101,7 +102,16 @@ struct apfs_fs_inode {
 
 int apfs_fs_stat(struct apfs_wvol *v, uint64_t id, struct apfs_fs_inode *out);
 int apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct apfs_fs_attr *a);
-/* SET stages an empty, singly linked regular file. UNSET publishes its local stream. */
+
+struct apfs_fs_dataless_dir {
+	uint64_t package_bytes;
+	uint32_t entries;
+	bool package;
+};
+
+/* Decode the decmpfs record of a directory whose inode carries APFS_BSD_DATALESS. */
+int apfs_fs_dataless_dir_info(struct apfs_wvol *v, uint64_t id, struct apfs_fs_dataless_dir *info);
+/* SET stages an empty, singly linked file or marks a directory. UNSET publishes local content. */
 int apfs_fs_set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len, bool *changed);
 int apfs_fs_unset_dataless(struct apfs_wvol *v, uint64_t id, bool *changed);
 /* Move the local data stream of a temporary regular file into an empty placeholder. */
