@@ -275,6 +275,7 @@ def check_stage(work, suite):
         assert (tree / relative).read_bytes() == data
     script = (tree / F['ENABLE_PATH']).read_text()
     assert F['LOOPBACK_URL'] in script and 'anisette_url.$$' in script
+    assert 'chmod 644 "$temporary"' in script
     assert 'if [ -L "$state" ]' in script and 'exec "$@"' in script
     if os.name != 'nt':
         assert (tree / F['ROLES']['anisette']['path']).stat().st_mode & 0o777 == 0o755
@@ -300,10 +301,11 @@ def check_stage(work, suite):
             assert marker.is_symlink() and victim.read_bytes() == b'keep\n'
             marker.unlink()
             marker.write_text('https://manual.invalid/\n')
+            marker.chmod(0o600)
             subprocess.run([str(bootstrap), '/bin/true'], check=True)
             assert marker.is_file() and not marker.is_symlink()
             assert marker.read_text() == F['LOOPBACK_URL'] + '\n'
-            assert marker.stat().st_mode & 0o777 == 0o600
+            assert marker.stat().st_mode & 0o777 == 0o644
             assert state.stat().st_mode & 0o777 == 0o755
             assert victim.read_bytes() == b'keep\n'
     report = F['verify_tree'](tree, jobs, summary)

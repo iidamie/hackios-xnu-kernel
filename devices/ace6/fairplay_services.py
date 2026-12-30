@@ -247,7 +247,7 @@ fi
 temporary="$state/.anisette_url.$$"
 trap 'rm -f "$temporary"' 0 1 2 15
 printf '%s\\n' '{LOOPBACK_URL}' > "$temporary"
-chmod 600 "$temporary"
+chmod 644 "$temporary"
 mv -f "$temporary" "$marker"
 trap - 0 1 2 15
 if [ "$#" -gt 0 ]; then
