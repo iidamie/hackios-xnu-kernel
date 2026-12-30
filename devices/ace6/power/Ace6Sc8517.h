@@ -34,6 +34,15 @@ ace6_sc8517_write(struct hakios_geni_i2c *i2c, uint8_t reg, uint8_t value)
 	return hakios_geni_i2c_write_reg(i2c, SC8517_ADDRESS, reg, &value, 1);
 }
 
+static inline const char *
+ace6_sc8517_check_watchdog(struct hakios_geni_i2c *i2c, uint8_t expected)
+{
+	uint8_t value;
+	const char *error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, SC8517_WATCHDOG, &value, 1);
+	if (error) return error;
+	return value == expected ? NULL : "SC8517 watchdog readback mismatch";
+}
+
 /* The caller serializes transitions, holds the I2C hub and owns the pump
  * from its first write until shutdown readback. The physical watchdog
  * stays armed if MOS-off cannot be established. */
@@ -49,6 +58,7 @@ ace6_sc8517_stop_work(struct hakios_geni_i2c *i2c, bool *owned)
 	if (error) return error;
 	if (enabled) return "SC8517 output still enabled";
 	error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_OFF);
+	if (!error) error = ace6_sc8517_check_watchdog(i2c, SC8517_WATCHDOG_OFF);
 	if (error) return error;
 	*owned = false;
 	return prepare;
@@ -78,6 +88,7 @@ ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
 		error = ace6_sc8517_read_work_status(i2c, &enabled);
 		if (!error && !enabled) error = "SC8517 output did not enable";
 	}
+	if (!error) error = ace6_sc8517_check_watchdog(i2c, SC8517_WATCHDOG_1S);
 	if (error) ace6_sc8517_stop_work(i2c, owned);
 	return error;
 }

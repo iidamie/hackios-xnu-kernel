@@ -100,7 +100,7 @@ enum battery_ufcs_phase {
 struct battery_ufcs {
 	enum battery_ufcs_phase phase;
 	struct ace6_ufcs_caps caps;
-	struct ace6_ufcs_session_id session;
+	struct ace6_ufcs_session_id session, request_session, idle_session;
 	unsigned notices, exit_polls;
 	uint32_t info_low;
 	uint64_t due_ms, deadline_ms;

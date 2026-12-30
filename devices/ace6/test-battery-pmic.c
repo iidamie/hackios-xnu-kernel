@@ -675,6 +675,32 @@ test_ufcs_wire(void)
 	assert(!ace6_adsp_pmic_take_ufcs_notices(&live));
 	assert(live.attachment == previous.attachment && live.transport != previous.transport);
 
+	/* A channel can reopen with the same CID. Guard before taking a TX
+	 * intent, even when the worker already consumed the old notices. */
+	const struct ace6_ufcs_session_id unavailable = { 0 };
+	available = true;
+	assert(ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &unavailable) == EAGAIN);
+	assert(ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &previous) == ECANCELED);
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &previous) == ECANCELED);
+	assert(available && !pmic.pending);
+	previous = live;
+	ace6_battery_put(message, ACE6_BATT_OWNER);
+	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
+	ace6_battery_put(message + 12, 0x57);
+	pmic.advertised = 2;
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_ATTACHMENT_CHANGED);
+	assert(ace6_ufcs_same_transport(previous, live));
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &previous) == ECANCELED);
+	assert(available && !pmic.pending);
+	pmic.intents.head = &peer;
+	pmic.subscribed = true;
+	assert(!ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &live) && pmic.pending);
+	make_reply(ACE6_BATT_UFCS_RUNNING, 0, 0, message);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 0);
+
 	uint8_t wire[ACE6_BATT_BYTES];
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 1, wire));
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 0, wire));

@@ -194,7 +194,8 @@ ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
 }
 
 static int
-pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
+pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
+    const struct ace6_ufcs_session_id *session)
 {
 	int error = EAGAIN;
 	lck_mtx_lock(&glink_rx_lock);
@@ -210,7 +211,14 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 		unsigned cancelled_by = 0;
 		if (set && id == ACE6_PMIC_UFCS_START) cancelled_by = ACE6_UFCS_SESSION_ABORT;
 		if (set && id == ACE6_PMIC_UFCS_PREPARE_DPDM) cancelled_by = ACE6_UFCS_ATTACHMENT_CHANGED;
-		if (pmic.ufcs_notices & cancelled_by) {
+		/* A read with no live snapshot can open the channel. Once
+		 * ready, wait for the caller to supply its new session ID. */
+		if (!set && session && !session->transport) {
+			lck_mtx_unlock(&glink_rx_lock);
+			return EAGAIN;
+		}
+		if ((session && !ace6_ufcs_same_session(*session, pmic_ufcs_session)) ||
+		    (pmic.ufcs_notices & cancelled_by)) {
 			lck_mtx_unlock(&glink_rx_lock);
 			return ECANCELED;
 		}
@@ -240,23 +248,36 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 }
 
 int
-ace6_adsp_pmic_send(unsigned query)
+ace6_adsp_pmic_send_in_session(unsigned query, const struct ace6_ufcs_session_id *session)
 {
 	uint8_t data[ACE6_BATT_BYTES];
 	if (ace6_battery_ufcs_buffer(query)) {
 		ace6_ufcs_encode_buffer(query, data);
-		return pmic_send_request(query, data, ACE6_UFCS_BUFFER_REQ_BYTES, false);
+		return pmic_send_request(query, data, ACE6_UFCS_BUFFER_REQ_BYTES, false, session);
 	}
 	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
-	return pmic_send_request(query, data, ace6_battery_request_bytes(query), false);
+	return pmic_send_request(query, data, ace6_battery_request_bytes(query), false, session);
+}
+
+int
+ace6_adsp_pmic_send(unsigned query)
+{
+	return ace6_adsp_pmic_send_in_session(query, NULL);
+}
+
+int
+ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
+    const struct ace6_ufcs_session_id *session)
+{
+	uint8_t data[ACE6_BATT_BYTES];
+	if (!ace6_pmic_encode_control(control, value, data)) return EINVAL;
+	return pmic_send_request(control, data, sizeof(data), true, session);
 }
 
 int
 ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 {
-	uint8_t data[ACE6_BATT_BYTES];
-	if (!ace6_pmic_encode_control(control, value, data)) return EINVAL;
-	return pmic_send_request(control, data, sizeof(data), true);
+	return ace6_adsp_pmic_set_in_session(control, value, NULL);
 }
 
 int

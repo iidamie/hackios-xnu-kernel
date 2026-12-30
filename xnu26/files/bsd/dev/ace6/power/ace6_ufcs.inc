@@ -46,10 +46,12 @@ battery_ufcs_end(uint64_t now, int error)
 		bool retry = ufcs->phase >= BATT_UFCS_EXIT_CHECK;
 		ufcs->exit_polls = 0;
 		ufcs->exit_sent = false;
+		ufcs->idle_session = (struct ace6_ufcs_session_id){ 0 };
 		battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, retry ? now + BATT_PERIOD_MS : now);
 		return UFCS_EXIT_POLL_MS;
 	}
 	if (ufcs->foreign_session) {
+		ufcs->idle_session = (struct ace6_ufcs_session_id){ 0 };
 		battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
 		return UFCS_EXIT_POLL_MS;
 	}
@@ -110,8 +112,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 		}
 		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
-		if (!exiting && !ufcs->foreign_session &&
-		    (!ace6_ufcs_same_session(ufcs->session, live) || (ufcs->notices & ACE6_UFCS_SESSION_ABORT)))
+		if (!ace6_ufcs_same_session(ufcs->request_session, live)) {
+			if (ufcs->phase == BATT_UFCS_CHECK_IDLE || ufcs->phase == BATT_UFCS_CHECK_MOS)
+				ufcs->foreign_session = true;
+			return battery_ufcs_end(ufcs->phase == BATT_UFCS_START ? now + UFCS_EVENT_MS : now, ECANCELED);
+		}
+		if (!exiting && !ufcs->foreign_session && !ace6_ufcs_same_session(ufcs->session, live))
 			abort_probe = true;
 		if (ufcs->phase >= BATT_UFCS_EXIT_INPUT && (ufcs->notices & ACE6_UFCS_ATTACHMENT_CHANGED))
 			return battery_ufcs_end(now, ECANCELED);
@@ -128,6 +134,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				ufcs->foreign_session = true;
 				battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
 			} else {
+				ufcs->idle_session = live;
 				battery_ufcs_advance(BATT_UFCS_CHECK_MOS, now);
 			}
 			break;
@@ -235,9 +242,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, 0);
 		}
 		case BATT_UFCS_EXIT_CHECK:
+			ufcs->idle_session = live;
 			if (sample.value == 0) {
 				battery_ufcs_advance(BATT_UFCS_EXIT_MOS, now + UFCS_EXIT_SETTLE_MS);
-			} else if (!ufcs->owns_session || !ace6_ufcs_same_transport(ufcs->session, live)) {
+			} else if (!ufcs->owns_session || !ace6_ufcs_same_session(ufcs->session, live)) {
 				return battery_ufcs_end(now, EBUSY);
 			} else if (!ufcs->exit_sent) {
 				battery_ufcs_advance(BATT_UFCS_EXIT, now);
@@ -319,6 +327,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
 	}
 	if (now < ufcs->due_ms) return 10;
+	/* Each handoff step uses the same channel and attachment as the idle
+	 * readback. Only a new idle query may begin on a replacement channel. */
+	if ((ufcs->phase == BATT_UFCS_CHECK_MOS || ufcs->phase > BATT_UFCS_EXIT_CHECK) &&
+	    !ace6_ufcs_same_session(ufcs->idle_session, live)) {
+		if (ufcs->phase == BATT_UFCS_CHECK_MOS) ufcs->foreign_session = true;
+		return battery_ufcs_end(now, ECANCELED);
+	}
 	if (ufcs->phase == BATT_UFCS_EXIT_PUMP) {
 		bool pump_active;
 		int pump_error = ace6_sc8517_read_enabled(&pump_active);
@@ -332,54 +347,56 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	switch (ufcs->phase) {
 	case BATT_UFCS_CHECK_IDLE:
 	case BATT_UFCS_EXIT_CHECK:
-		error = ace6_adsp_pmic_send(ACE6_BATT_UFCS_RUNNING);
+		/* A new idle query may bring up a closed channel. All other
+		 * operations require a qualified live session. */
+		error = ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &live);
 		break;
 	case BATT_UFCS_DPDM:
 	case BATT_UFCS_RELEASE_DPDM:
-		error = ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PREPARE_DPDM, 0);
+		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_PREPARE_DPDM, 0, &live);
 		/* Once PREPARE is sent, an aborted or unacknowledged START
 		 * still needs the same verified handoff back to the buck path. */
 		if (!error && ufcs->phase == BATT_UFCS_DPDM) ufcs->owns_dpdm = true;
 		break;
 	case BATT_UFCS_START:
-		error = ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1);
+		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_START, 1, &live);
 		if (!error) {
 			ufcs->owns_session = true;
 			ufcs->notices &= ~ACE6_UFCS_SESSION_READY;
 		}
 		break;
 	case BATT_UFCS_READ_PDO:
-		error = ace6_adsp_pmic_send(ACE6_UFCS_PDOS);
+		error = ace6_adsp_pmic_send_in_session(ACE6_UFCS_PDOS, &live);
 		break;
 	case BATT_UFCS_READ_EMARK:
-		error = ace6_adsp_pmic_send(ACE6_UFCS_EMARK);
+		error = ace6_adsp_pmic_send_in_session(ACE6_UFCS_EMARK, &live);
 		break;
 	case BATT_UFCS_READ_POWER:
-		error = ace6_adsp_pmic_send(ACE6_UFCS_POWER_INFO);
+		error = ace6_adsp_pmic_send_in_session(ACE6_UFCS_POWER_INFO, &live);
 		break;
 	case BATT_UFCS_READ_ADSP_MOS:
 	case BATT_UFCS_CHECK_MOS:
 	case BATT_UFCS_EXIT_MOS:
-		error = ace6_adsp_pmic_send(ACE6_UFCS_ADSP_MOS);
+		error = ace6_adsp_pmic_send_in_session(ACE6_UFCS_ADSP_MOS, &live);
 		break;
 	case BATT_UFCS_EXIT_INPUT:
-		error = ace6_adsp_pmic_send(ACE6_USB_IN_STATUS);
+		error = ace6_adsp_pmic_send_in_session(ACE6_USB_IN_STATUS, &live);
 		break;
 	case BATT_UFCS_EXIT_VBUS:
-		error = ace6_adsp_pmic_send(ACE6_USB_VOLTAGE);
+		error = ace6_adsp_pmic_send_in_session(ACE6_USB_VOLTAGE, &live);
 		break;
 	case BATT_UFCS_DEVICE_LOW:
 	case BATT_UFCS_DEVICE_HIGH:
-		error = ace6_adsp_pmic_send(ufcs->phase == BATT_UFCS_DEVICE_LOW ?
-		    ACE6_UFCS_DEVICE_LOW : ACE6_UFCS_DEVICE_HIGH);
+		error = ace6_adsp_pmic_send_in_session(ufcs->phase == BATT_UFCS_DEVICE_LOW ?
+		    ACE6_UFCS_DEVICE_LOW : ACE6_UFCS_DEVICE_HIGH, &live);
 		break;
 	case BATT_UFCS_SOURCE_LOW:
 	case BATT_UFCS_SOURCE_HIGH:
-		error = ace6_adsp_pmic_send(ufcs->phase == BATT_UFCS_SOURCE_LOW ?
-		    ACE6_UFCS_SOURCE_LOW : ACE6_UFCS_SOURCE_HIGH);
+		error = ace6_adsp_pmic_send_in_session(ufcs->phase == BATT_UFCS_SOURCE_LOW ?
+		    ACE6_UFCS_SOURCE_LOW : ACE6_UFCS_SOURCE_HIGH, &live);
 		break;
 	case BATT_UFCS_EXIT:
-		error = ace6_adsp_pmic_set(ACE6_PMIC_UFCS_EXIT, 1);
+		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &live);
 		break;
 	default:
 		return battery_ufcs_end(now, EPROTO);
@@ -389,6 +406,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		ufcs->foreign_session = true;
 	}
 	if (error) return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
+	ufcs->request_session = live;
 	ufcs->waiting = true;
 	ufcs->deadline_ms = now + UFCS_REPLY_MS;
 	return 10;

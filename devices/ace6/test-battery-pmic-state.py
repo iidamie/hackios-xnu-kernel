@@ -175,6 +175,18 @@ int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
     sent++;
     return 0;
 }
+int ace6_adsp_pmic_send_in_session(unsigned requested, const struct ace6_ufcs_session_id *session)
+{
+    if (session && !session->transport) return EAGAIN;
+    if (session && !ace6_ufcs_same_session(*session, mock_ufcs_session)) return ECANCELED;
+    return ace6_adsp_pmic_send(requested);
+}
+int ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
+    const struct ace6_ufcs_session_id *session)
+{
+    if (!session || !ace6_ufcs_same_session(*session, mock_ufcs_session)) return ECANCELED;
+    return ace6_adsp_pmic_set(control, value);
+}
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
 {
     assert(pending || set_pending);

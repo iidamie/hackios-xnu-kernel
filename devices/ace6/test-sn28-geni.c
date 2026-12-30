@@ -233,15 +233,20 @@ test_sc8517_work_transitions(void)
 	assert(ace6_sc8517_stop_work(&device.i2c, &owned) && owned);
 	assert(sc8517_write_count == 7 && geni.dev.reg[4] == SC8517_WATCHDOG_1S);
 	sc8517_stuck_on = false;
+	/* The two readback commands follow PREPARE, OFF, the MOS read
+	 * and watchdog-off. A failed readback must keep ownership. */
+	sc8517_fault_command = geni.commands + 6;
+	assert(ace6_sc8517_stop_work(&device.i2c, &owned) && owned);
 	assert(!ace6_sc8517_stop_work(&device.i2c, &owned) && !owned);
 	const uint16_t stop[] = { 0x7a02, 0x7802, 0x0604 };
-	assert(sc8517_write_count == 10 && !memcmp(sc8517_writes + 7, stop, sizeof(stop)));
+	assert(sc8517_write_count == 13 && !memcmp(sc8517_writes + 7, stop, sizeof(stop)) &&
+	    !memcmp(sc8517_writes + 10, stop, sizeof(stop)));
 	assert(ace6_hub_i2c_end(&device));
 	restored();
 
 	/* NACK either command of the initial read, each write, or the final
 	 * readback. An untrusted initial state must receive no writes. */
-	for (unsigned command = 1; command <= 9; command++) {
+	for (unsigned command = 1; command <= 11; command++) {
 		device = setup();
 		device.port = active_port = &sc8517_hub_port;
 		geni.dev.addr = SC8517_ADDRESS;

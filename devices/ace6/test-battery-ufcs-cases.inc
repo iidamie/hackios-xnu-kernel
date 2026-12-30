@@ -58,14 +58,16 @@ ufcs_reply_exit_input(int32_t present, int32_t uv)
 }
 
 static void
-ufcs_complete_exit(void)
+ufcs_complete_exit(bool owns_attachment)
 {
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(1);
-    assert(set_pending && set_control == ACE6_PMIC_UFCS_EXIT && set_value == 1);
-    ufcs_reply(0);
-    assert(pending && query == ACE6_BATT_UFCS_RUNNING);
-    ufcs_reply(1);
+    if (owns_attachment) {
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_EXIT && set_value == 1);
+        ufcs_reply(0);
+        assert(pending && query == ACE6_BATT_UFCS_RUNNING);
+        ufcs_reply(1);
+    }
     assert(!pending && !set_pending && battery.ufcs.owns_session);
     now = battery.ufcs.due_ms;
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
@@ -121,7 +123,7 @@ test_ufcs_capabilities(void)
     ufcs_read_source();
     ufcs_reply(0);
     assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && battery.ufcs.owns_session);
-    ufcs_complete_exit();
+    ufcs_complete_exit(true);
 
     ufcs_read_pdo(0);
     assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_EMARK);
@@ -155,7 +157,7 @@ test_ufcs_capabilities(void)
     ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_VENDOR_POWER_READY;
     ufcs_reply(1);
     assert(!pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
-    ufcs_complete_exit();
+    ufcs_complete_exit(false);
 }
 
 static void
@@ -167,7 +169,7 @@ test_ufcs_probe(void)
     assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_WAIT_HANDSHAKE);
     now = battery.ufcs.deadline_ms;
     assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
-    ufcs_complete_exit();
+    ufcs_complete_exit(true);
 
     ufcs_reset();
     ufcs_start_request();
@@ -176,7 +178,7 @@ test_ufcs_probe(void)
     ufcs_reply(0);
     assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
     now = battery.ufcs.due_ms;
-    ufcs_complete_exit();
+    ufcs_complete_exit(false);
 
     ufcs_reset();
     ufcs_start_request();
@@ -184,7 +186,7 @@ test_ufcs_probe(void)
     reply_error = 0;
     assert(battery_quiesce() && battery.ufcs.owns_session && !pending && !set_pending);
     now = battery.ufcs.due_ms;
-    ufcs_complete_exit();
+    ufcs_complete_exit(true);
 
     ufcs_reset();
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
@@ -369,6 +371,58 @@ test_ufcs_channel_replacement(void)
 }
 
 static void
+test_ufcs_attachment_replacement(void)
+{
+    ufcs_reset();
+    ufcs_start_request();
+    ufcs_reply(0);
+    now = battery.ufcs.deadline_ms;
+    assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
+    ufcs_reply(1);
+    assert(!pending && !set_pending && battery.ufcs.owns_dpdm);
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    ufcs_reply(1); /* Same transport, new attachment. */
+    assert(!pending && !set_pending && !ace6_adsp_battery_client.release());
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    ufcs_reply(0);
+
+    /* A replacement between idle and MOS readback invalidates the entire
+     * chain, even if none of its USB event bits survives the channel close. */
+    mock_ufcs_session.transport++;
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && !pending && !set_pending);
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    ufcs_reply(0);
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
+    ufcs_reply(0);
+    assert(pending && query == ACE6_USB_IN_STATUS);
+    ufcs_reply(1);
+    mock_ufcs_session.transport++;
+    ufcs_reply(5000000);
+    assert(!pending && !set_pending && !ace6_adsp_battery_client.release());
+
+    /* A complete idle, MOS and VBUS chain in the new generation can
+     * hand back the buck path without sending EXIT to a foreign session. */
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    ufcs_reply(0);
+    now = battery.ufcs.due_ms;
+    assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
+    ufcs_reply(0);
+    ufcs_reply_exit_input(1, 5000000);
+    assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
+    ufcs_reply(0);
+    assert(ace6_adsp_battery_client.release());
+    puts("UFCS handoff: old replies and foreign EXIT rejected across attachment and transport replacement");
+}
+
+static void
 test_ufcs_source_ceiling(void)
 {
     const uint64_t mark = (UINT64_C(2) << 40) | (UINT64_C(7) << 32) | (UINT64_C(1100) << 16) | 1200;
@@ -495,10 +549,28 @@ monitor_sample(uint64_t sampled_ms)
     return (struct ace6_ufcs_monitor_sample){
         .session = monitor_session, .sampled_ms = sampled_ms,
         .source = { .mv = 9600, .ma = 10950 }, .cell_min_mv = 3800,
-        .strategy_ma = 10950, .temperature_ma = 10950,
+        .strategy_ma = 10950, .shell_temp_decic = 390,
         .pack_verified = true, .gauge_safe = true, .connector_safe = true, .temperature_valid = true,
-        .adsp_mos_on = true, .physical_mos_on = true,
+        .adsp_mos_off = true, .physical_mos_on = true,
     };
+}
+
+static void
+test_ufcs_temperature(void)
+{
+    struct ace6_ufcs_temperature temperature = { 0 };
+    const struct { int32_t decic; uint32_t ma; } samples[] = {
+        { 390, 11000 }, { 391, 9100 }, { 388, 9100 }, { 387, 11000 },
+        { 420, 7500 }, { 431, 5000 }, { 433, 5000 }, { 434, 4000 },
+        { 436, 4000 }, { 437, 3000 }, { 438, 3000 }, { 437, 3000 },
+        { 434, 3000 }, { 433, 4000 }, { 430, 5000 }, { 406, 9100 },
+        { 387, 11000 }, { 450, 4000 }, { 451, 3000 }, { 380, 11000 },
+    };
+    for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); i++)
+        assert(ace6_ufcs_temperature_vote(&temperature, samples[i].decic) == samples[i].ma);
+    temperature = (struct ace6_ufcs_temperature){ 0 };
+    assert(ace6_ufcs_temperature_vote(&temperature, 437) == 3000);
+    puts("UFCS temperature: PLQ110 CGCL entry, directional hysteresis, and multiple-band moves passed");
 }
 
 static void
@@ -514,24 +586,22 @@ test_ufcs_monitor(void)
     assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000));
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1000, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 10950 && monitor.impedance.next == 1);
-    sample.temperature_ma = 6035;
+    sample.shell_temp_decic = 425;
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1499, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
-    assert(ceiling == 6000 && monitor.impedance.next == 1);
+    assert(ceiling == 10950 && monitor.impedance.next == 1);
     sample.sampled_ms = 1500;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+    assert(ceiling == 6000 && monitor.impedance.next == 2);
     sample.strategy_ma = 4570;
-    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_REFRESH_ADSP);
-    assert(ceiling == 4550 && monitor.impedance.next == 2);
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1501, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
-    ace6_ufcs_monitor_refreshed(&monitor, monitor_session, true, 1510);
-    assert(!monitor.refresh_pending && !monitor.stopping && monitor.refreshed_ms == 1510);
+    assert(ceiling == 4550 && monitor.impedance.next == 2);
 
     sample = monitor_sample(2010);
     sample.source.ma = 5000; /* 400 mΩ */
     for (uint64_t ms = 2010; ms <= 7010; ms += 500) {
         sample.sampled_ms = ms;
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) ==
-            ACE6_UFCS_MONITOR_REFRESH_ADSP);
-        ace6_ufcs_monitor_refreshed(&monitor, monitor_session, true, ms);
+            ACE6_UFCS_MONITOR_LIMIT);
     }
     assert(ceiling == 2000);
     sample.source.ma = 3000;
@@ -541,8 +611,7 @@ test_ufcs_monitor(void)
         if (ms == 9010) {
             assert(action == ACE6_UFCS_MONITOR_STOP && !ceiling);
         } else {
-            assert(action == ACE6_UFCS_MONITOR_REFRESH_ADSP);
-            ace6_ufcs_monitor_refreshed(&monitor, monitor_session, true, ms);
+            assert(action == ACE6_UFCS_MONITOR_LIMIT);
         }
     }
     assert(!ace6_ufcs_monitor_finish_stop(&monitor, false, true, true));
@@ -568,35 +637,22 @@ test_ufcs_monitor_faults(void)
         case 4: sample.temperature_valid = false; break;
         case 5: sample.gauge_safe = false; break;
         case 6: sample.connector_safe = false; break;
-        case 7: sample.adsp_mos_on = false; break;
+        case 7: sample.adsp_mos_off = false; break;
         case 8: sample.physical_mos_on = false; break;
         case 9: sample.pack_verified = false; break;
-        case 10: sample.temperature_ma = 0; break;
+        case 10: sample.cell_min_mv = 0; break;
         case 11: sample.strategy_ma = 0; break;
         case 12: sample.source.ma = 0; break;
         }
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_STOP);
-        assert(monitor.stopping && !ceiling && !monitor.refresh_pending);
+        assert(monitor.stopping && !ceiling);
     }
-    for (unsigned i = 0; i < 4; i++) {
-        struct ace6_ufcs_monitor monitor = { 0 };
-        struct ace6_ufcs_monitor_sample sample = monitor_sample(1500);
-        assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000));
-        assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) ==
-            ACE6_UFCS_MONITOR_REFRESH_ADSP);
-        struct ace6_ufcs_session_id live = monitor_session;
-        if (i == 1) live.transport++;
-        if (i == 3) {
-            sample.sampled_ms = 2000;
-            assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 2000, &ceiling) ==
-                ACE6_UFCS_MONITOR_STOP);
-            assert(!ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
-        }
-        ace6_ufcs_monitor_refreshed(&monitor, live, i != 0, i >= 2 ? 2000 : 1505);
-        assert(monitor.stopping && !monitor.refresh_pending);
-        assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
-    }
-    puts("UFCS monitor: stale inputs, replacement, lost MOS or protection, and late/NACK watchdog stop passed");
+    struct ace6_ufcs_monitor monitor = { 0 };
+    struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000));
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1501, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+    assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+    puts("UFCS monitor: stale inputs, replaced session, MOS conflict and missing protections passed");
 }
 
 int
@@ -608,9 +664,11 @@ main(void)
     test_ufcs_exit_interlocks();
     test_ufcs_dpdm_before_start();
     test_ufcs_channel_replacement();
+    test_ufcs_attachment_replacement();
     test_ufcs_source_ceiling();
     test_ufcs_mos_vote();
     test_ufcs_verdict();
+    test_ufcs_temperature();
     test_ufcs_monitor();
     test_ufcs_monitor_faults();
     return 0;

@@ -11,6 +11,11 @@ int ace6_adsp_pmic_send(unsigned query);
 /* For the battery worker's future charge policy. The caller supplies a
  * policy-derived value. ETIMEDOUT means the write may have taken effect. */
 int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value);
+/* Bind a request to the inspected attachment and transport under the
+ * GLINK lock. The worker rechecks the generation after reading the reply. */
+int ace6_adsp_pmic_send_in_session(unsigned query, const struct ace6_ufcs_session_id *session);
+int ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
+    const struct ace6_ufcs_session_id *session);
 /* Pass a result pointer for GET or NULL for a SET acknowledgement. */
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample);
 bool ace6_adsp_pmic_take_usb_notice(bool *connected);

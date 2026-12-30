@@ -298,3 +298,9 @@ ceiling combines the board current limit, PDO, cable and vendor capabilities.
 This profile performs capability discovery at 5 V. Genuine adapter
 authentication, physical SC8517 control, and dynamic UFCS voltage/current
 requests require further integration and device acceptance.
+
+On PLQ110 the physical SC8517 is the main pump and the ADSP MOS child
+exports MOS temperature. The device tree omits ADSP work-start and
+watchdog-reset operations for that child. Host coverage includes physical
+watchdog configuration readback and the stock shell-temperature current
+vote. The probe sends no pump controls.
