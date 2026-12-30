@@ -217,6 +217,7 @@ op_end(struct apfs_wvol *v, int err)
 #define S_DIR           0040000
 #define S_REG           0100000
 #define S_LNK           0120000
+#define APFS_BSD_IMMUTABLE_APPEND 0x00060006u
 
 static uint8_t
 dtype_of(uint16_t mode)
@@ -1495,6 +1496,8 @@ apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t 
 	}
 
 	op_begin(v);
+	bool invalidated;
+	err = apfs_fs_invalidate_purgeable(v, src, &invalidated);
 	for (uint32_t k = 0; k < ex.n && err == 0; k++) {
 		const struct extent *e = &ex.e[k];
 
@@ -1856,6 +1859,12 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 			err = EINVAL;
 			goto out;
 		}
+	} else if (touch_always || (shrink && size != i.ds.size) || size > i.ds.size) {
+		bool invalidated;
+
+		if ((err = apfs_fs_invalidate_purgeable(v, id, &invalidated)) != 0) {
+			goto out;
+		}
 	}
 	if (partial) {
 		/* A resolver may intentionally restart using the full-file path. */
@@ -1948,6 +1957,8 @@ apfs_fs_write(struct apfs_wvol *v, uint64_t id, uint64_t off, const void *buf, u
 	}
 	last = (off + len - 1) / bs;
 	op_begin(v);
+	bool invalidated;
+	err = apfs_fs_invalidate_purgeable(v, id, &invalidated);
 	/* blocks where there are none; a new one the write covers only in part is zeroed first (it reads as zeroes) */
 	for (uint64_t b = first; b <= last && err == 0;) {
 		uint64_t p, run;
@@ -2285,7 +2296,8 @@ xattr_check_mutable(struct apfs_wvol *v, uint64_t id, const char *name)
 	struct apfs_fs_inode st;
 	int err;
 
-	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0 || strcmp(name, APFS_FPFS_PARTIAL_XATTR) == 0) {
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0 || strcmp(name, APFS_FPFS_PARTIAL_XATTR) == 0 ||
+	    strcmp(name, APFS_FPFS_PURGEABLE_XATTR) == 0) {
 		return EPERM;
 	}
 	if (strcmp(name, APFS_DECMPFS_XATTR_NAME) != 0) {
@@ -2419,6 +2431,291 @@ apfs_fs_dataless_dir_info(struct apfs_wvol *v, uint64_t id, struct apfs_fs_datal
 		return EIO;
 	}
 	return 0;
+}
+
+
+/*
+ * The 23G90 purgeable index includes other policies (including unlink).
+ * Store this writer's per-file records separately from that native index.
+ */
+struct fpfs_purge_record {
+	uint64_t flags;
+	uint64_t sync_root;
+};
+
+static int
+purge_record_get(struct apfs_wvol *v, uint64_t id, struct fpfs_purge_record *record)
+{
+	uint8_t key[XATTR_KEY_MAX], val[4 + sizeof(*record)];
+	uint32_t klen = xattr_key(id, APFS_FPFS_PURGEABLE_XATTR, key), len;
+	uint16_t flags, size;
+	int err = apfs_bt_get(&v->fs, key, klen, val, sizeof(val), &len);
+
+	memset(record, 0, sizeof(*record));
+	if (err) {
+		return err == ENOENT ? 0 : err;
+	}
+	if (len != sizeof(val)) {
+		return EIO;
+	}
+	memcpy(&flags, val, sizeof(flags));
+	memcpy(&size, val + 2, sizeof(size));
+	if (flags != (APFS_XATTR_FILE_SYSTEM_OWNED | APFS_XATTR_DATA_EMBEDDED) || size != sizeof(*record)) {
+		return EIO;
+	}
+	memcpy(record, val + 4, sizeof(*record));
+	return (record->flags & APFS_FPFS_PURGE_MARK) ? 0 : EIO;
+}
+
+static bool
+fpfs_file_header(const struct apfs_decmpfs_disk_header *header)
+{
+	return header->compression_magic == APFS_DECMPFS_MAGIC && header->compression_type == APFS_DATALESS_FILE_TYPE;
+}
+
+/* Only the embedded, ordinary-file header can take part in this transition. */
+static int
+purge_header_get(struct apfs_wvol *v, uint64_t id, struct apfs_decmpfs_disk_header *header, bool *present)
+{
+	uint8_t key[XATTR_KEY_MAX], val[4 + sizeof(*header)];
+	uint32_t klen = xattr_key(id, APFS_DECMPFS_XATTR_NAME, key), len;
+	uint16_t flags, size;
+	int err = apfs_bt_get(&v->fs, key, klen, val, sizeof(val), &len);
+
+	*present = false;
+	if (err) {
+		return err == ENOENT ? 0 : err;
+	}
+	if (len >= sizeof(val) && len <= 4 + APFS_DATALESS_MAX_ATTR) {
+		memcpy(&flags, val, sizeof(flags));
+		memcpy(&size, val + 2, sizeof(size));
+		memcpy(header, val + 4, sizeof(*header));
+		*present = flags == APFS_XATTR_DATA_EMBEDDED && size == len - 4 && fpfs_file_header(header);
+	}
+	return 0;
+}
+
+/* Used before content changes, including writes through an already open fd. */
+int
+apfs_fs_invalidate_purgeable(struct apfs_wvol *v, uint64_t id, bool *changed)
+{
+	struct apfs_decmpfs_disk_header header;
+	struct fpfs_purge_record record;
+	struct apfs_fs_inode st;
+	bool prepared;
+	int err;
+
+	*changed = false;
+	if ((err = purge_record_get(v, id, &record)) != 0 ||
+	    (err = purge_header_get(v, id, &header, &prepared)) != 0) {
+		return err;
+	}
+	if (prepared) {
+		if ((err = apfs_fs_stat(v, id, &st)) != 0) {
+			return err;
+		}
+		/* Leave the authoritative decmpfs metadata of an actual placeholder alone. */
+		prepared = S_TYPE(st.mode) == S_REG && !(st.bsd_flags & APFS_DATALESS_FLAGS);
+	}
+	if (record.flags == 0 && !prepared) {
+		return 0;
+	}
+	op_begin(v);
+	if (record.flags != 0) {
+		err = xattr_remove(v, id, APFS_FPFS_PURGEABLE_XATTR);
+	}
+	if (err == 0 && prepared) {
+		err = xattr_remove(v, id, APFS_DECMPFS_XATTR_NAME);
+	}
+	*changed = err == 0;
+	return op_end(v, err ? EIO : 0);
+}
+
+static int
+purge_target(struct apfs_wvol *v, struct ino *i, uint64_t *root)
+{
+	const struct apfs_j_inode_val *iv = IV(i);
+
+	if (S_TYPE(iv->mode) != S_REG || i->id < APFS_MIN_USER_INO_NUM ||
+	    (iv->internal_flags & (APFS_INODE_IS_APFS_PRIVATE | APFS_INODE_HAS_RSRC_FORK |
+	    APFS_INODE_IS_PURGEABLE | APFS_INODE_WANTS_TO_BE_PURGEABLE))) {
+		return ENOTSUP;
+	}
+	if (iv->bsd_flags & APFS_BSD_IMMUTABLE_APPEND) {
+		return EPERM;
+	}
+	if (iv->nlink != 1 || iv->private_id != i->id) {
+		return EBUSY;
+	}
+	if (iv->bsd_flags & APFS_DATALESS_FLAGS) {
+		return ENOTSUP;
+	}
+	return apfs_fs_find_sync_root(v, i->id, false, root);
+}
+
+int
+apfs_fs_get_purgeable(struct apfs_wvol *v, uint64_t id, struct apfs_fs_purgeable *info)
+{
+	struct fpfs_purge_record record;
+	struct apfs_decmpfs_disk_header header;
+	struct ino i;
+	bool prepared = true;
+	uint64_t root;
+	int err;
+
+	memset(info, 0, sizeof(*info));
+	if ((err = purge_record_get(v, id, &record)) != 0 || record.flags == 0) {
+		return err;
+	}
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return err;
+	}
+	err = purge_target(v, &i, &root);
+	if (err == 0 && (record.flags & APFS_FPFS_PURGE_CONVERT)) {
+		err = purge_header_get(v, id, &header, &prepared);
+		prepared = prepared && header.uncompressed_size == i.ds.size;
+	}
+	if (err == 0 && prepared && root == record.sync_root) {
+		info->flags = record.flags;
+		info->sync_root = root;
+		info->bytes = ino_data_bytes(&i);
+	}
+	ino_free(v, &i);
+	return err == ENOTSUP || err == EPERM || err == EBUSY ? 0 : err;
+}
+
+int
+apfs_fs_mark_purgeable(struct apfs_wvol *v, uint64_t id, uint64_t flags, uint64_t sync_root, bool *changed)
+{
+	const uint64_t supported = UINT64_C(0x8eff) | APFS_FPFS_PURGE_CONVERT | APFS_FPFS_PURGE_MARK |
+	    APFS_FPFS_PURGE_UID | APFS_FPFS_PURGE_UPDATE | APFS_FPFS_PURGE_URGENCY | (UINT64_C(0xffffffff) << 32);
+	struct fpfs_purge_record old, record = { .flags = flags & ~APFS_FPFS_PURGE_UPDATE };
+	struct apfs_decmpfs_disk_header header;
+	struct ino i;
+	bool prepared;
+	int err;
+
+	*changed = false;
+	if (flags & ~supported || (flags != 0 && (!(flags & APFS_FPFS_PURGE_MARK) || (flags & 0xff) > 13)) ||
+	    ((flags >> 32) != 0 && !(flags & APFS_FPFS_PURGE_UID)) ||
+	    ((flags & APFS_FPFS_PURGE_URGENCY) >> APFS_FPFS_PURGE_URGENCY_SHIFT) > 6) {
+		return ENOTSUP;
+	}
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return err;
+	}
+	if ((err = purge_record_get(v, id, &old)) != 0) {
+		goto out;
+	}
+	if (flags == 0) {
+		if (old.flags == 0) {
+			goto out;
+		}
+	} else {
+		if ((err = purge_target(v, &i, &record.sync_root)) != 0) {
+			goto out;
+		}
+		if (sync_root != 0 && sync_root != record.sync_root) {
+			err = EXDEV;
+			goto out;
+		}
+		if (flags & APFS_FPFS_PURGE_CONVERT) {
+			if ((err = purge_header_get(v, id, &header, &prepared)) != 0) {
+				goto out;
+			}
+			if (!prepared || header.uncompressed_size != i.ds.size || i.ds.size > INT64_MAX) {
+				err = EINVAL;
+				goto out;
+			}
+		}
+		if (flags & APFS_FPFS_PURGE_UPDATE) {
+			if (!(old.flags & APFS_FPFS_PURGE_CONVERT) || old.sync_root != record.sync_root ||
+			    !(flags & APFS_FPFS_PURGE_CONVERT)) {
+				err = EINVAL;
+				goto out;
+			}
+			const uint64_t urgency = APFS_FPFS_PURGE_URGENCY | UINT64_C(0x8e00);
+
+			record.flags = (old.flags & ~urgency) | (flags & urgency);
+		}
+		if (old.flags == record.flags && old.sync_root == record.sync_root) {
+			goto out;
+		}
+	}
+
+	op_begin(v);
+	err = flags == 0 ? xattr_remove(v, id, APFS_FPFS_PURGEABLE_XATTR) :
+	    xattr_set(v, id, APFS_FPFS_PURGEABLE_XATTR, &record, sizeof(record), APFS_XATTR_FILE_SYSTEM_OWNED);
+	*changed = err == 0;
+	err = op_end(v, err ? EIO : 0);
+out:
+	ino_free(v, &i);
+	return err;
+}
+
+int
+apfs_fs_evict(struct apfs_wvol *v, uint64_t id, uint64_t *bytes, bool *changed)
+{
+	struct apfs_decmpfs_disk_header header;
+	struct fpfs_purge_record record;
+	struct extents ex;
+	struct stream stream;
+	struct ino i;
+	uint64_t old_bytes, root;
+	bool prepared, stats_changed;
+	int err;
+
+	*bytes = 0;
+	*changed = false;
+	if ((err = ino_load(v, id, &i)) != 0) {
+		return err;
+	}
+	if (S_TYPE(IV(&i)->mode) == S_REG && (IV(&i)->bsd_flags & APFS_BSD_DATALESS)) {
+		/* A retry after an already completed conversion must leave backfill alone. */
+		goto out;
+	}
+	if ((err = purge_target(v, &i, &root)) != 0 || (err = purge_record_get(v, id, &record)) != 0 ||
+	    (err = purge_header_get(v, id, &header, &prepared)) != 0) {
+		goto out;
+	}
+	if (!(record.flags & APFS_FPFS_PURGE_CONVERT) || record.sync_root != root ||
+	    !prepared || header.uncompressed_size != i.ds.size || i.ds.size > INT64_MAX) {
+		err = EINVAL;
+		goto out;
+	}
+	if ((err = file_stream(v, &i, &stream)) != 0 || (err = extents_read(v, stream.id, &ex)) != 0) {
+		goto out;
+	}
+	for (uint32_t idx = 0; idx < ex.n && err == 0; idx++) {
+		err = extent_owned(v, stream.id, &ex.e[idx]);
+	}
+	extents_free(&ex);
+	if (err) {
+		goto out;
+	}
+
+	old_bytes = ino_data_bytes(&i);
+	op_begin(v);
+	if ((err = stream_shrink(v, &stream, 0)) == 0 &&
+	    (err = xattr_remove(v, id, APFS_FPFS_PURGEABLE_XATTR)) == 0) {
+		memset(&i.ds, 0, sizeof(i.ds));
+		i.has_ds = false;
+		IV(&i)->bsd_flags |= APFS_DATALESS_FLAGS;
+		IV(&i)->internal_flags |= APFS_INODE_HAS_UNCOMPRESSED_SIZE;
+		IV(&i)->uncompressed_size = header.uncompressed_size;
+		touch(v, &i, false);
+		if ((err = ino_store(v, &i)) == 0) {
+			err = stats_file_write(v, &i, old_bytes, &stats_changed);
+		}
+	}
+	err = op_end(v, err ? EIO : 0);
+	if (err == 0) {
+		*bytes = old_bytes;
+		*changed = true;
+	}
+out:
+	ino_free(v, &i);
+	return err;
 }
 
 /* Publish the FPFS payload and inode flags in the same transaction as any statistics updates. */
@@ -2566,7 +2863,8 @@ apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, 
 	struct xrec *x;
 	int err;
 
-	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0 || strcmp(name, APFS_FPFS_PARTIAL_XATTR) == 0) {
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0 || strcmp(name, APFS_FPFS_PARTIAL_XATTR) == 0 ||
+	    strcmp(name, APFS_FPFS_PURGEABLE_XATTR) == 0) {
 		return ENOATTR_APFS;
 	}
 	if (klen == 0) {
@@ -2761,6 +3059,16 @@ apfs_fs_copy_xattrs(struct apfs_wvol *v, uint64_t src, uint64_t dst, bool with_a
 			break;
 		}
 		if ((err = apfs_fs_getxattr(v, src, name, buf, len, &len)) == 0) {
+			struct apfs_decmpfs_disk_header header;
+
+			if (strcmp(name, APFS_DECMPFS_XATTR_NAME) == 0 && len >= sizeof(header)) {
+				memcpy(&header, buf, sizeof(header));
+				if (fpfs_file_header(&header)) {
+					apfs_free(buf, len);
+					buf = NULL;
+					continue;
+				}
+			}
 			err = xattr_set(v, dst, name, buf, len, 0);
 		}
 		apfs_free(buf, len ? len : 1);

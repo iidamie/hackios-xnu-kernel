@@ -1685,6 +1685,8 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	struct apfs_rwmount *rm = node->n_mount;
 	struct apfs_fs_inode st;
 	struct apfs_fs_dataless_dir dataless;
+	struct apfs_fs_purgeable purgeable;
+	uint64_t extflags = 0;
 	uint64_t size, alloc, recursive_gencount = 0;
 	bool dataless_dir;
 	int error;
@@ -1697,6 +1699,10 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	}
 	if (error == 0 && node->n_type == VDIR && VATTR_IS_ACTIVE(vap, va_recursive_gencount)) {
 		error = apfs_fs_recursive_gencount(&rm->rm_v, node->n_id, &recursive_gencount);
+	}
+	if (error == 0 && node->n_type == VREG && VATTR_IS_ACTIVE(vap, va_extflags)) {
+		error = apfs_fs_get_purgeable(&rm->rm_v, node->n_id, &purgeable);
+		extflags = purgeable.flags != 0 ? EF_IS_PURGEABLE : 0;
 	}
 	rw_unlock_shared(rm);
 	if (error) {
@@ -1741,6 +1747,8 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	if (node->n_type == VDIR) {
 		VATTR_RETURN(vap, va_extflags, (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) ? EF_IS_SYNC_ROOT : 0);
 		VATTR_RETURN(vap, va_recursive_gencount, recursive_gencount);
+	} else if (node->n_type == VREG) {
+		VATTR_RETURN(vap, va_extflags, extflags);
 	}
 	VATTR_RETURN(vap, va_create_time, ts_of(st.btime));
 	VATTR_RETURN(vap, va_access_time, ts_of(st.atime));
@@ -1986,6 +1994,22 @@ apfs_rw_read(struct vnop_read_args *ap)
 	return rw_read_data(vp, ap->a_uio, ap->a_ioflag, ap->a_context);
 }
 
+/* The mount lock is held; a writer must revoke reclaim eligibility before exposing new contents. */
+static int
+rw_invalidate_purgeable(struct apfs_rwnode *node)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	bool changed;
+	int error;
+
+	if (node->n_gone || node->n_orphan) {
+		return 0;
+	}
+	rw_begin(rm);
+	error = apfs_fs_invalidate_purgeable(&rm->rm_v, node->n_id, &changed);
+	return error || changed ? rw_changed(rm, error, "invalidating purgeable contents") : 0;
+}
+
 static int
 apfs_rw_write(struct vnop_write_args *ap)
 {
@@ -2013,6 +2037,9 @@ apfs_rw_write(struct vnop_write_args *ap)
 	error = rm->rm_broken ? EROFS : (node->n_gone ? ENOENT : 0);
 	if (error == 0 && apfs_w_space(&rm->rm_w) < APFS_RW_RESERVE + (uint64_t)uio_resid(uio) / 4096 + 1) {
 		error = rw_may_change(rm, (uint64_t)uio_resid(uio) / 4096 + 1);
+	}
+	if (error == 0 && !(os_atomic_load(&node->n_data_state, relaxed) & RW_DATALESS)) {
+		error = rw_invalidate_purgeable(node);
 	}
 	rw_unlock(rm);
 	if (error) {
@@ -2311,8 +2338,19 @@ apfs_rw_mmap_check(struct vnop_mmap_check_args *ap)
 	if (error == 0) {
 		struct apfs_rwnode *node = NODE(ap->a_vp);
 
-		/* VM installs the mapping after this callback. Avoid staging across that window. */
-		os_atomic_or(&node->n_data_state, RW_DATA_MAP_SEEN, relaxed);
+		struct apfs_rwmount *rm = node->n_mount;
+
+		/* A mapping may become writable. VM installs it after this callback. */
+		if (!(os_atomic_load(&node->n_data_state, relaxed) & RW_DATALESS) && !vfs_isrdonly(rm->rm_mp)) {
+			rw_lock(rm);
+			if (!rm->rm_broken) {
+				error = rw_invalidate_purgeable(node);
+			}
+			rw_unlock(rm);
+		}
+		if (error == 0) {
+			os_atomic_or(&node->n_data_state, RW_DATA_MAP_SEEN, relaxed);
+		}
 		rw_data_drop(node);
 	}
 	return error;
@@ -2468,7 +2506,6 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 /* ---- ioctls ---- */
 
 /*
- * APFS's "mark purgeable" (PosterBoard asks it of its whole store and fails without it): taken, nothing done.
  * SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's. RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's
  * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
  * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
@@ -2502,7 +2539,35 @@ _Static_assert(sizeof(struct rw_apfs_dataless_req) == 16, "23G90 dataless ioctl 
 #define RW_APFSIOC_UNSET_DATALESS       _IOW('J', 122, uint32_t)
 #define RW_APFSIOC_MAINTAIN_DIR_STATS   _IOW('J', 2, uint64_t)
 #define RW_APFSIOC_GET_DIR_STATS        _IOWR('J', 32, struct rw_apfs_dir_stats)
+struct rw_apfs_purge_mark {
+	uint64_t flags, sync_root, reserved;
+};
+
+struct rw_apfs_purge_file {
+	uint32_t flags, reason;
+	uint64_t reserved[2], bytes;
+};
+
+struct rw_apfs_purge_info {
+	uint64_t flags, directory_flags, reserved, uid, sync_root, reserved2;
+};
+
+struct rw_apfs_purge_flags_ext {
+	uint64_t flags, reserved;
+};
+
+_Static_assert(sizeof(struct rw_apfs_purge_mark) == 24, "23G90 mark purgeable ABI");
+_Static_assert(sizeof(struct rw_apfs_purge_file) == 32, "23G90 purge file ABI");
+_Static_assert(__builtin_offsetof(struct rw_apfs_purge_file, bytes) == 0x18, "23G90 purge bytes");
+_Static_assert(sizeof(struct rw_apfs_purge_info) == 48, "23G90 purgeable info ABI");
+_Static_assert(__builtin_offsetof(struct rw_apfs_purge_info, sync_root) == 0x20, "23G90 purgeable sync root");
+
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
+#define RW_APFSIOC_GET_PURGE_FLAGS      _IOR('J', 71, uint64_t)
+#define RW_APFSIOC_MARK_PURGEABLE_SHORT _IOWR('J', 79, struct rw_apfs_purge_mark)
+#define RW_APFSIOC_PURGE_SINGLE_FILE    _IOWR('J', 95, struct rw_apfs_purge_file)
+#define RW_APFSIOC_GET_PURGE_INFO       _IOR('J', 109, struct rw_apfs_purge_info)
+#define RW_APFSIOC_GET_PURGE_FLAGS_EXT  _IOR('J', 123, struct rw_apfs_purge_flags_ext)
 #define RW_APFSIOC_SYNC_ROOT_GET_FLAG   _IOR('J', 72, uint32_t)
 #define RW_APFSIOC_SYNC_ROOT_SET_FLAG   _IOW('J', 72, uint32_t)
 #define RW_APFSIOC_GET_SYNC_ROOT_ID     _IOR('J', 74, uint64_t)
@@ -2963,6 +3028,198 @@ rw_seek_data(vnode_t vp, off_t *offset, bool data)
 }
 
 static int
+rw_purgeable_authorize(vnode_t vp, vfs_context_t ctx, bool convert)
+{
+	if (vfs_isrdonly(vnode_mount(vp))) {
+		return EROFS;
+	}
+	if (convert && !IOTaskHasEntitlement(vfs_context_task(ctx), "com.apple.private.vfs.dataless-manipulation")) {
+		return EPERM;
+	}
+	return vnode_authorize(vp, NULLVP, KAUTH_VNODE_WRITE_DATA, ctx);
+}
+
+/* Called with the mount lock held, after any operation that can drop it. */
+static int
+rw_purgeable_target(struct apfs_rwnode *node, vfs_context_t ctx, struct apfs_fs_inode *st)
+{
+	int error = node->n_gone || node->n_orphan ? ENOENT : apfs_fs_stat(&node->n_mount->rm_v, node->n_id, st);
+
+	if (error == 0 && ((st->bsd_flags & (IMMUTABLE | APPEND)) ||
+	    (kauth_cred_getuid(vfs_context_ucred(ctx)) != st->owner && !vfs_context_issuser(ctx)))) {
+		error = EPERM;
+	}
+	return error;
+}
+
+static int
+rw_mark_purgeable(vnode_t vp, vfs_context_t ctx, uint64_t flags, uint64_t root)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	bool changed = false;
+	bool convert = (flags & APFS_FPFS_PURGE_CONVERT) != 0;
+	uint32_t state;
+	int error;
+
+	if (node->n_type != VREG) {
+		return ENOTSUP;
+	}
+	if ((error = rw_purgeable_authorize(vp, ctx, convert)) != 0 ||
+	    (error = rw_data_transition_start(node, &state)) != 0) {
+		return error;
+	}
+	if (convert && ((state & RW_DATA_MAP_SEEN) || ubc_is_mapped(vp, NULL))) {
+		error = EBUSY;
+		goto release;
+	}
+	rw_lock(rm);
+	if ((error = rw_may_change(rm, 0)) == 0 && (error = rw_purgeable_target(node, ctx, &st)) == 0) {
+		rw_begin(rm);
+		error = apfs_fs_mark_purgeable(&rm->rm_v, node->n_id, flags, root, &changed);
+		if (changed || error == EIO) {
+			error = rw_changed(rm, error, "changing purgeable state");
+		}
+	}
+	rw_unlock(rm);
+release:
+	os_atomic_store(&node->n_data_state, state, release);
+	return error;
+}
+
+static int
+rw_query_purgeable(struct apfs_rwnode *node, vfs_context_t ctx, u_long cmd, void *data)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_purgeable info;
+	uint64_t flags, extended;
+	int error;
+
+	if (data == NULL) {
+		return EINVAL;
+	}
+	if (cmd == RW_APFSIOC_GET_PURGE_FLAGS_EXT &&
+	    !IOTaskHasEntitlement(vfs_context_task(ctx), "com.apple.apfs.spec_telemetry")) {
+		return EPERM;
+	}
+	rw_lock_shared(rm);
+	error = node->n_gone || node->n_orphan ? ENOENT : apfs_fs_get_purgeable(&rm->rm_v, node->n_id, &info);
+	rw_unlock_shared(rm);
+	if (error) {
+		return error;
+	}
+	flags = info.flags & UINT64_C(0xffff);
+	if (info.flags != 0 && !(flags & 0x8e00)) {
+		flags |= 0x200;
+	}
+	switch (cmd) {
+	case RW_APFSIOC_GET_PURGE_FLAGS:
+		*(uint64_t *)data = flags;
+		break;
+	case RW_APFSIOC_GET_PURGE_FLAGS_EXT:
+		extended = ((info.flags & APFS_FPFS_PURGE_URGENCY) >> APFS_FPFS_PURGE_URGENCY_SHIFT) << 50;
+		*(struct rw_apfs_purge_flags_ext *)data = (struct rw_apfs_purge_flags_ext){ .flags = extended };
+		break;
+	case RW_APFSIOC_GET_PURGE_INFO:
+		*(struct rw_apfs_purge_info *)data = (struct rw_apfs_purge_info){
+			.flags = flags, .uid = info.flags >> 32, .sync_root = info.sync_root,
+		};
+		break;
+	}
+	return 0;
+}
+
+static int
+rw_evict(vnode_t vp, vfs_context_t ctx, struct rw_apfs_purge_file *req)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	struct apfs_fs_purgeable info;
+	uint32_t state;
+	off_t size;
+	bool changed = false;
+	int error;
+
+	if (req == NULL) {
+		return EINVAL;
+	}
+	req->bytes = 0;
+	/* The regular-file fpfs_evict call sends an all-zero request. */
+	if (req->flags != 0 || req->reason != 0 || req->reserved[0] != 0 || req->reserved[1] != 0 ||
+	    node->n_type != VREG) {
+		return ENOTSUP;
+	}
+	if ((error = rw_purgeable_authorize(vp, ctx, true)) != 0 ||
+	    (error = rw_data_transition_start(node, &state)) != 0) {
+		return error;
+	}
+	if (state & RW_DATALESS) {
+		goto release;
+	}
+	if ((state & RW_DATA_MAP_SEEN) || ubc_is_mapped(vp, NULL)) {
+		error = EBUSY;
+		goto release;
+	}
+	rw_lock_shared(rm);
+	if ((error = rw_purgeable_target(node, ctx, &st)) == 0) {
+		error = apfs_fs_get_purgeable(&rm->rm_v, node->n_id, &info);
+	}
+	rw_unlock_shared(rm);
+	if (error == 0 && !(info.flags & APFS_FPFS_PURGE_CONVERT)) {
+		error = EINVAL;
+	}
+	if (error) {
+		goto release;
+	}
+
+	/* The transition excludes new I/O and mappings; let UBC call back without the mount lock. */
+	size = ubc_getsize(vp);
+	if (size != 0) {
+		(void)cluster_push_err(vp, IO_SYNC, NULL, NULL, &error);
+		if (error == 0) {
+			error = ubc_msync(vp, 0, size, NULL, UBC_PUSHDIRTY | UBC_SYNC | UBC_INVALIDATE);
+		}
+		if (error == 0) {
+			error = vnode_waitforwrites(vp, 0, PINOD | PCATCH, 0, "apfs-rw-evict");
+		}
+		if (error) {
+			goto release;
+		}
+		error = ubc_setsize_ex(vp, 0, 0);
+		if (error) {
+			goto restore;
+		}
+	}
+	rw_lock(rm);
+	if ((error = rw_may_change(rm, 0)) == 0 && (error = rw_purgeable_target(node, ctx, &st)) == 0 &&
+	    (st.size != (uint64_t)size || ubc_is_mapped(vp, NULL))) {
+		error = EBUSY;
+	}
+	if (error == 0) {
+		rw_begin(rm);
+		error = apfs_fs_evict(&rm->rm_v, node->n_id, &req->bytes, &changed);
+		if (changed) {
+			map_drop(rm, node);
+		}
+		if (changed || error == EIO) {
+			error = rw_changed(rm, error, "evicting local file contents");
+		}
+	}
+	rw_unlock(rm);
+restore:
+	if (changed) {
+		state |= RW_DATALESS;
+	} else if (size != 0) {
+		(void)ubc_setsize(vp, size);
+	}
+release:
+	os_atomic_store(&node->n_data_state, state, release);
+	return error;
+}
+
+static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 {
 	struct apfs_rwnode *node = NODE(ap->a_vp);
@@ -3035,8 +3292,31 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		    ap->a_command == RW_APFSIOC_GET_SYNC_ROOT, (uint64_t *)(void *)ap->a_data);
 		rw_unlock_shared(rm);
 		return error;
-	case RW_APFSIOC_MARK_PURGEABLE:
-		return 0;
+	case RW_APFSIOC_MARK_PURGEABLE: {
+		uint64_t *flags = (uint64_t *)(void *)ap->a_data;
+
+		if (flags == NULL) {
+			return EINVAL;
+		}
+		/* Keep the older directory-store request used by PosterBoard. */
+		if (node->n_type != VREG || (*flags != 0 &&
+		    (!(*flags & APFS_FPFS_PURGE_MARK) || (*flags & APFS_FPFS_PURGE_CONVERT)))) {
+			return 0;
+		}
+		return rw_mark_purgeable(ap->a_vp, ap->a_context, *flags, 0);
+	}
+	case RW_APFSIOC_MARK_PURGEABLE_SHORT: {
+		const struct rw_apfs_purge_mark *req = (const struct rw_apfs_purge_mark *)(const void *)ap->a_data;
+
+		return req == NULL || req->reserved != 0 ? EINVAL :
+		    rw_mark_purgeable(ap->a_vp, ap->a_context, req->flags, req->sync_root);
+	}
+	case RW_APFSIOC_GET_PURGE_FLAGS:
+	case RW_APFSIOC_GET_PURGE_FLAGS_EXT:
+	case RW_APFSIOC_GET_PURGE_INFO:
+		return rw_query_purgeable(node, ap->a_context, ap->a_command, ap->a_data);
+	case RW_APFSIOC_PURGE_SINGLE_FILE:
+		return rw_evict(ap->a_vp, ap->a_context, (struct rw_apfs_purge_file *)(void *)ap->a_data);
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;
 		return 0;
@@ -3233,6 +3513,8 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 	struct apfs_rwmount *rm = node->n_mount;
 	size_t size = (size_t)uio_resid(ap->a_uio);
 	void *data = NULL;
+	uint32_t state;
+	bool preparing = false;
 	int error, xflags = 0;
 
 	if (size > APFS_RW_MAX_XATTR || strlen(ap->a_name) > XATTR_MAXNAMELEN) {
@@ -3256,6 +3538,23 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 	if (ap->a_options & XATTR_REPLACE) {
 		xflags |= APFS_XATTR_REPLACE;
 	}
+	if (node->n_type == VREG && strcmp(ap->a_name, APFS_DECMPFS_XATTR_NAME) == 0 &&
+	    size >= sizeof(struct apfs_decmpfs_disk_header)) {
+		struct apfs_decmpfs_disk_header header;
+
+		memcpy(&header, data, sizeof(header));
+		if (header.compression_magic == APFS_DECMPFS_MAGIC && header.compression_type == APFS_DATALESS_FILE_TYPE) {
+			error = size > APFS_DATALESS_MAX_ATTR ? EINVAL : rw_purgeable_authorize(ap->a_vp, ap->a_context, true);
+			if (error || (error = rw_data_transition_start(node, &state)) != 0) {
+				goto out;
+			}
+			preparing = true;
+			if ((state & (RW_DATA_MAP_SEEN | RW_DATALESS)) || ubc_is_mapped(ap->a_vp, NULL)) {
+				error = EBUSY;
+				goto out;
+			}
+		}
+	}
 	rw_lock(rm);
 	if ((error = rw_may_change(rm, size / 4096 + 1)) == 0) {
 		rw_begin(rm);
@@ -3263,6 +3562,10 @@ apfs_rw_setxattr(struct vnop_setxattr_args *ap)
 		    "setting an attribute");
 	}
 	rw_unlock(rm);
+out:
+	if (preparing) {
+		os_atomic_store(&node->n_data_state, state, release);
+	}
 	if (data != NULL) {
 		kfree_data(data, size);
 	}

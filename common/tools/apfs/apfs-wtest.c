@@ -19,6 +19,7 @@
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
+ *   apfs-wtest evict IMAGE [--keep-evicted]          mark, reclaim, recover and backfill a local file
  *   apfs-wtest dataless-ranges IMAGE [--keep-partial]  check range backfill, sparse source, failure and reopen
  *   apfs-wtest dataless IMAGE   check staging, partial backfill, publication and reopen
  *   apfs-wtest dataless-dir IMAGE [--keep-placeholders]  check in-place directory backfill and reopen
@@ -2186,9 +2187,187 @@ out:
 	return result;
 }
 
+static int
+cmd_evict(const char *path, bool keep_evicted)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	static uint8_t content[128 * BS], output[sizeof(content)];
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const uint64_t size = sizeof(content);
+	const uint64_t offset = BS;
+	const uint64_t local_bytes = size - BS;
+	const uint64_t mark = APFS_FPFS_PURGE_MARK | APFS_FPFS_PURGE_CONVERT | 4;
+	const uint64_t urgency = UINT64_C(3) << APFS_FPFS_PURGE_URGENCY_SHIFT;
+	const struct apfs_decmpfs_disk_header header = {
+		.compression_magic = APFS_DECMPFS_MAGIC,
+		.compression_type = APFS_DATALESS_FILE_TYPE,
+		.uncompressed_size = size,
+	};
+	struct apfs_decmpfs_disk_header invalid = header;
+	struct apfs_fs_purgeable info;
+	struct apfs_fs_inode st;
+	struct apfs_fs_attr attr = { .bsd_flags = 2 }; /* UF_IMMUTABLE */
+	uint64_t dir, file, found, bytes, got, generation, freed, free_blocks;
+	uint32_t len;
+	uint8_t dtype;
+	bool changed;
+	int result = 1;
+
+#define EVICT_CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "evict:%d: %s (%s)\n", __LINE__, #expr, w.why ? w.why : "unexpected result"); \
+		goto out; \
+	} \
+} while (0)
+
+	memset(content + offset, 0x29, local_bytes);
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	EVICT_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	v.now = 1764400000000000000ULL;
+	EVICT_CHECK(apfs_fs_mkdir(&v, root, "provider", 0755, &dir) == 0);
+	EVICT_CHECK(apfs_fs_set_sync_root(&v, dir, true, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_create(&v, dir, "download", 0644, &file) == 0);
+	EVICT_CHECK(apfs_fs_enable_dir_stats(&v, dir, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_write(&v, file, offset, content + offset, local_bytes) == 0);
+	EVICT_CHECK(stats_match(&v, dir, true, 1, local_bytes, &generation));
+	EVICT_CHECK(apfs_fs_evict(&v, dir, &bytes, &changed) == ENOTSUP && !changed);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == EINVAL && !changed && bytes == 0);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, 0, &changed) == EINVAL && !changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, APFS_FPFS_PURGE_MARK | 5, 0, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == EINVAL && !changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, 0, 0, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, 0, 0, &changed) == 0 && !changed);
+
+	invalid.uncompressed_size--;
+	EVICT_CHECK(apfs_fs_setxattr(&v, file, APFS_DECMPFS_XATTR_NAME, &invalid, sizeof(invalid), 0) == 0);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, 0, &changed) == EINVAL && !changed);
+	EVICT_CHECK(apfs_fs_setxattr(&v, file, APFS_DECMPFS_XATTR_NAME, &header, sizeof(header), 0) == 0);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, root, &changed) == EXDEV && !changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark | (UINT64_C(1) << 26), dir, &changed) == ENOTSUP && !changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, dir, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, dir, &changed) == 0 && !changed);
+	EVICT_CHECK(apfs_fs_setxattr(&v, file, APFS_FPFS_PURGEABLE_XATTR, "x", 1, 0) == EPERM);
+	EVICT_CHECK(apfs_fs_removexattr(&v, file, APFS_FPFS_PURGEABLE_XATTR) == EPERM);
+	EVICT_CHECK(apfs_fs_getxattr(&v, file, APFS_FPFS_PURGEABLE_XATTR, NULL, 0, &len) != 0);
+	EVICT_CHECK(apfs_fs_link(&v, file, root, "alias", 5) == 0);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == EBUSY && !changed);
+	EVICT_CHECK(apfs_fs_unlink(&v, root, "alias") == 0);
+	EVICT_CHECK(apfs_fs_setattr(&v, file, APFS_SET_FLAGS, &attr) == 0);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == EPERM && !changed);
+	attr.bsd_flags = 0;
+	EVICT_CHECK(apfs_fs_setattr(&v, file, APFS_SET_FLAGS, &attr) == 0);
+	EVICT_CHECK(apfs_fs_setxattr(&v, file, APFS_RSRC_FORK_XATTR_NAME, "x", 1, 0) == 0);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == ENOTSUP && !changed);
+	EVICT_CHECK(apfs_fs_removexattr(&v, file, APFS_RSRC_FORK_XATTR_NAME) == 0);
+
+	/* A same-size write revokes the mark and discards the stale preparation. */
+	EVICT_CHECK(apfs_fs_write(&v, file, offset, content + offset, 1) == 0);
+	EVICT_CHECK(apfs_fs_get_purgeable(&v, file, &info) == 0 && info.flags == 0);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, dir, &changed) == EINVAL && !changed);
+	EVICT_CHECK(apfs_fs_setxattr(&v, file, APFS_DECMPFS_XATTR_NAME, &header, sizeof(header), 0) == 0);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark, dir, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_mark_purgeable(&v, file, mark | APFS_FPFS_PURGE_UPDATE | urgency, dir, &changed) == 0 && changed);
+	EVICT_CHECK(apfs_fs_get_purgeable(&v, file, &info) == 0 &&
+	    info.flags == (mark | urgency) && info.sync_root == dir && info.bytes == local_bytes);
+	EVICT_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	EVICT_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	EVICT_CHECK(apfs_fs_get_purgeable(&v, file, &info) == 0 &&
+	    info.flags == (mark | urgency) && info.sync_root == dir && info.bytes == local_bytes);
+	EVICT_CHECK(apfs_fs_read(&v, file, 0, output, size, &got) == 0 && got == size && memcmp(output, content, size) == 0);
+
+	/* Fail a checkpoint write after the in-memory eviction has freed the extents. */
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == 0 && changed && bytes == local_bytes);
+	EVICT_CHECK(apfs_wvol_flush(&v) == 0);
+	range_writes_before_failure = 1;
+	w.dev.write = range_fault_write;
+	EVICT_CHECK(apfs_w_commit(&w) != 0 && range_write_failed);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	EVICT_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	EVICT_CHECK(apfs_fs_get_purgeable(&v, file, &info) == 0 && info.flags == (mark | urgency) && info.bytes == local_bytes);
+	EVICT_CHECK(apfs_fs_read(&v, file, 0, output, size, &got) == 0 && got == size && memcmp(output, content, size) == 0);
+	EVICT_CHECK(stats_match(&v, dir, true, 1, local_bytes, &generation));
+	freed = w.freed;
+	free_blocks = apfs_w_space(&w);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == 0 && changed && bytes == local_bytes);
+	EVICT_CHECK(w.freed - freed >= local_bytes / BS);
+	EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == 0 && !changed && bytes == 0);
+	EVICT_CHECK(apfs_fs_stat(&v, file, &st) == 0 && st.size == 0 && st.alloced == 0 &&
+	    st.dataless_size == size && (st.bsd_flags & APFS_DATALESS_FLAGS) == APFS_DATALESS_FLAGS);
+	EVICT_CHECK(apfs_fs_read(&v, file, 0, output, size, &got) == ENODATA && got == 0);
+	EVICT_CHECK(stats_match(&v, dir, true, 1, 0, &got) && got != generation);
+	EVICT_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	for (unsigned n = 0; n < 18; n++) {
+		EVICT_CHECK(apfs_w_commit(&w) == 0);
+	}
+	EVICT_CHECK(apfs_w_space(&w) > free_blocks);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	EVICT_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	EVICT_CHECK(apfs_fs_lookup(&v, dir, "download", 8, &found, &dtype) == 0 && found == file && dtype == APFS_DT_REG);
+	EVICT_CHECK(apfs_fs_stat(&v, file, &st) == 0 && st.alloced == 0 && st.dataless_size == size);
+	EVICT_CHECK(apfs_fs_get_purgeable(&v, file, &info) == 0 && info.flags == 0);
+	EVICT_CHECK(stats_match(&v, dir, true, 1, 0, &got));
+	if (!keep_evicted) {
+		EVICT_CHECK(apfs_fs_truncate(&v, file, size) == 0);
+		EVICT_CHECK(apfs_fs_write(&v, file, offset, content + offset, local_bytes) == 0);
+		EVICT_CHECK(apfs_fs_evict(&v, file, &bytes, &changed) == 0 && !changed && bytes == 0);
+		EVICT_CHECK(apfs_fs_unset_dataless(&v, file, &changed) == 0 && changed);
+		EVICT_CHECK(apfs_fs_get_purgeable(&v, file, &info) == 0 && info.flags == 0);
+		EVICT_CHECK(apfs_fs_read(&v, file, 0, output, size, &got) == 0 && got == size && memcmp(output, content, size) == 0);
+		EVICT_CHECK(stats_match(&v, dir, true, 1, local_bytes, &got));
+		EVICT_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+		apfs_wvol_close(&v);
+		apfs_w_close(&w);
+		close(fd_dev);
+
+		if (open_w(path, &w) != 0) {
+			return 1;
+		}
+		EVICT_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+		EVICT_CHECK(apfs_fs_read(&v, file, 0, output, size, &got) == 0 && got == size && memcmp(output, content, size) == 0);
+		EVICT_CHECK(apfs_fs_stat(&v, file, &st) == 0 && !(st.bsd_flags & APFS_DATALESS_FLAGS));
+	}
+	puts("evict: durable marking and cancellation, refusal and checkpoint recovery, block reclamation and directory accounting passed");
+	if (!keep_evicted) {
+		puts("evict: same-inode backfill and publication passed");
+	}
+	result = 0;
+out:
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+#undef EVICT_CHECK
+	return result;
+}
+
 int
 main(int argc, char **argv)
 {
+	if ((argc == 3 || (argc == 4 && strcmp(argv[3], "--keep-evicted") == 0)) &&
+	    strcmp(argv[1], "evict") == 0) {
+		return cmd_evict(argv[2], argc == 4);
+	}
 	if (argc == 3 && strcmp(argv[1], "dataless") == 0) {
 		return cmd_dataless(argv[2]);
 	}

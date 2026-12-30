@@ -119,6 +119,27 @@ int apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint6
 /* The filesystem-owned marker distinguishes published ranges from full-file staging. */
 #define APFS_FPFS_PARTIAL_XATTR "com.hakios.fpfs.partial"
 int apfs_fs_dataless_partial(struct apfs_wvol *v, uint64_t id, bool *partial);
+
+/* The supported File Provider mark flags. Unknown policy bits cannot enable eviction. */
+#define APFS_FPFS_PURGEABLE_XATTR "com.hakios.fpfs.purgeable"
+#define APFS_FPFS_PURGE_CONVERT    UINT64_C(0x00000100)
+#define APFS_FPFS_PURGE_MARK       UINT64_C(0x00010000)
+#define APFS_FPFS_PURGE_UID        UINT64_C(0x00020000)
+#define APFS_FPFS_PURGE_UPDATE    UINT64_C(0x00400000)
+#define APFS_FPFS_PURGE_URGENCY_SHIFT 28
+#define APFS_FPFS_PURGE_URGENCY   (UINT64_C(0xf) << APFS_FPFS_PURGE_URGENCY_SHIFT)
+
+struct apfs_fs_purgeable {
+	uint64_t flags;
+	uint64_t sync_root;
+	uint64_t bytes;
+};
+
+int apfs_fs_get_purgeable(struct apfs_wvol *v, uint64_t id, struct apfs_fs_purgeable *info);
+int apfs_fs_mark_purgeable(struct apfs_wvol *v, uint64_t id, uint64_t flags, uint64_t sync_root, bool *changed);
+int apfs_fs_invalidate_purgeable(struct apfs_wvol *v, uint64_t id, bool *changed);
+int apfs_fs_evict(struct apfs_wvol *v, uint64_t id, uint64_t *bytes, bool *changed);
+
 int apfs_fs_punch_dataless(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len);
 int apfs_fs_share_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst,
     uint64_t src_off, uint64_t dst_off, uint64_t len);
