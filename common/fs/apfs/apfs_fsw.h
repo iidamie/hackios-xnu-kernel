@@ -121,6 +121,9 @@ int apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint6
 int apfs_fs_dataless_partial(struct apfs_wvol *v, uint64_t id, bool *partial);
 
 /* The supported File Provider mark flags. Unknown policy bits cannot enable eviction. */
+#define APFS_FPFS_PURGE_CLASSES   UINT64_C(0x8e00)
+#define APFS_FPFS_PURGE_DEFAULT   UINT64_C(0x0200)
+#define APFS_FPFS_PURGE_REASONS   13
 #define APFS_FPFS_PURGEABLE_XATTR "com.hakios.fpfs.purgeable"
 #define APFS_FPFS_PURGE_CONVERT    UINT64_C(0x00000100)
 #define APFS_FPFS_PURGE_MARK       UINT64_C(0x00010000)
@@ -133,11 +136,24 @@ struct apfs_fs_purgeable {
 	uint64_t flags;
 	uint64_t sync_root;
 	uint64_t bytes;
+	uint64_t start_ns;
+	uint32_t uid;
+};
+
+struct apfs_fs_purge_totals {
+	uint64_t count[APFS_FPFS_PURGE_REASONS]; /* index zero is the total */
+	uint64_t bytes[APFS_FPFS_PURGE_REASONS];
 };
 
 int apfs_fs_get_purgeable(struct apfs_wvol *v, uint64_t id, struct apfs_fs_purgeable *info);
 int apfs_fs_mark_purgeable(struct apfs_wvol *v, uint64_t id, uint64_t flags, uint64_t sync_root, bool *changed);
+int apfs_fs_mark_purgeable_at(struct apfs_wvol *v, uint64_t id, uint64_t flags, uint64_t sync_root,
+    uint64_t start_ns, bool *changed);
+/* ID zero selects the volume. Nonzero selects a file or directory subtree. */
+int apfs_fs_purge_totals(struct apfs_wvol *v, uint64_t id, uint64_t classes, uint32_t uid,
+    uint64_t now, struct apfs_fs_purge_totals *totals);
 int apfs_fs_invalidate_purgeable(struct apfs_wvol *v, uint64_t id, bool *changed);
+int apfs_fs_check_evict(struct apfs_wvol *v, uint64_t id, uint64_t now);
 int apfs_fs_evict(struct apfs_wvol *v, uint64_t id, uint64_t *bytes, bool *changed);
 
 int apfs_fs_punch_dataless(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len);

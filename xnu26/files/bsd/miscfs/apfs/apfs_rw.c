@@ -397,6 +397,15 @@ rw_cache_unlock(void *ctx)
 	lck_mtx_unlock((lck_mtx_t *)ctx);
 }
 
+static uint64_t
+rw_now_ns(void)
+{
+	struct timespec now;
+
+	nanotime(&now);
+	return (uint64_t)now.tv_sec * NSEC_PER_SEC + (uint64_t)now.tv_nsec;
+}
+
 /* An operation begins: the clock for the times it writes (the lock is held) */
 static void
 rw_begin(struct apfs_rwmount *rm)
@@ -1702,7 +1711,7 @@ apfs_rw_getattr(struct vnop_getattr_args *ap)
 	}
 	if (error == 0 && node->n_type == VREG && VATTR_IS_ACTIVE(vap, va_extflags)) {
 		error = apfs_fs_get_purgeable(&rm->rm_v, node->n_id, &purgeable);
-		extflags = purgeable.flags != 0 ? EF_IS_PURGEABLE : 0;
+		extflags = purgeable.flags != 0 && purgeable.start_ns <= rw_now_ns() ? EF_IS_PURGEABLE : 0;
 	}
 	rw_unlock_shared(rm);
 	if (error) {
@@ -2556,6 +2565,29 @@ struct rw_apfs_purge_flags_ext {
 	uint64_t flags, reserved;
 };
 
+struct rw_apfs_purge_timed {
+	uint64_t flags, sync_root, options, reserved, start_ns, reserved2;
+};
+
+struct rw_apfs_purge_stats {
+	uint64_t options, classes, reserved;
+	struct apfs_fs_purge_totals totals;
+};
+
+struct rw_apfs_purge_bytes {
+	uint32_t level, operation;
+	uint64_t options, valid, inode;
+	uint64_t reserved[6], bytes, trailing[23];
+};
+
+_Static_assert(sizeof(struct rw_apfs_purge_timed) == 48, "23G90 timed purgeable ABI");
+_Static_assert(__builtin_offsetof(struct rw_apfs_purge_timed, start_ns) == 0x20, "23G90 purge start");
+_Static_assert(sizeof(struct rw_apfs_purge_stats) == 232, "23G90 volume purgeable stats ABI");
+_Static_assert(__builtin_offsetof(struct rw_apfs_purge_stats, totals.count) == 0x18, "23G90 purgeable count");
+_Static_assert(__builtin_offsetof(struct rw_apfs_purge_stats, totals.bytes) == 0x80, "23G90 purgeable bytes");
+_Static_assert(sizeof(struct rw_apfs_purge_bytes) == 272, "23G90 path purgeable bytes ABI");
+_Static_assert(__builtin_offsetof(struct rw_apfs_purge_bytes, bytes) == 0x50, "23G90 path purgeable total");
+
 _Static_assert(sizeof(struct rw_apfs_purge_mark) == 24, "23G90 mark purgeable ABI");
 _Static_assert(sizeof(struct rw_apfs_purge_file) == 32, "23G90 purge file ABI");
 _Static_assert(__builtin_offsetof(struct rw_apfs_purge_file, bytes) == 0x18, "23G90 purge bytes");
@@ -2565,8 +2597,12 @@ _Static_assert(__builtin_offsetof(struct rw_apfs_purge_info, sync_root) == 0x20,
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
 #define RW_APFSIOC_GET_PURGE_FLAGS      _IOR('J', 71, uint64_t)
 #define RW_APFSIOC_MARK_PURGEABLE_SHORT _IOWR('J', 79, struct rw_apfs_purge_mark)
+#define RW_APFSIOC_REVOKE_CHILDREN      _IOWR('J', 94, uint64_t)
 #define RW_APFSIOC_PURGE_SINGLE_FILE    _IOWR('J', 95, struct rw_apfs_purge_file)
 #define RW_APFSIOC_GET_PURGE_INFO       _IOR('J', 109, struct rw_apfs_purge_info)
+#define RW_APFSIOC_MARK_PURGEABLE_TIMED  _IOWR('J', 111, struct rw_apfs_purge_timed)
+#define RW_APFSIOC_GET_PURGE_STATS       _IOWR('J', 112, struct rw_apfs_purge_stats)
+#define RW_APFSIOC_QUERY_PURGE_BYTES     _IOWR('J', 113, struct rw_apfs_purge_bytes)
 #define RW_APFSIOC_GET_PURGE_FLAGS_EXT  _IOR('J', 123, struct rw_apfs_purge_flags_ext)
 #define RW_APFSIOC_SYNC_ROOT_GET_FLAG   _IOR('J', 72, uint32_t)
 #define RW_APFSIOC_SYNC_ROOT_SET_FLAG   _IOW('J', 72, uint32_t)
@@ -3053,7 +3089,7 @@ rw_purgeable_target(struct apfs_rwnode *node, vfs_context_t ctx, struct apfs_fs_
 }
 
 static int
-rw_mark_purgeable(vnode_t vp, vfs_context_t ctx, uint64_t flags, uint64_t root)
+rw_mark_purgeable(vnode_t vp, vfs_context_t ctx, uint64_t flags, uint64_t root, uint64_t start_ns)
 {
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
@@ -3077,7 +3113,7 @@ rw_mark_purgeable(vnode_t vp, vfs_context_t ctx, uint64_t flags, uint64_t root)
 	rw_lock(rm);
 	if ((error = rw_may_change(rm, 0)) == 0 && (error = rw_purgeable_target(node, ctx, &st)) == 0) {
 		rw_begin(rm);
-		error = apfs_fs_mark_purgeable(&rm->rm_v, node->n_id, flags, root, &changed);
+		error = apfs_fs_mark_purgeable_at(&rm->rm_v, node->n_id, flags, root, start_ns, &changed);
 		if (changed || error == EIO) {
 			error = rw_changed(rm, error, "changing purgeable state");
 		}
@@ -3110,8 +3146,8 @@ rw_query_purgeable(struct apfs_rwnode *node, vfs_context_t ctx, u_long cmd, void
 		return error;
 	}
 	flags = info.flags & UINT64_C(0xffff);
-	if (info.flags != 0 && !(flags & 0x8e00)) {
-		flags |= 0x200;
+	if (info.flags != 0 && !(flags & APFS_FPFS_PURGE_CLASSES)) {
+		flags |= APFS_FPFS_PURGE_DEFAULT;
 	}
 	switch (cmd) {
 	case RW_APFSIOC_GET_PURGE_FLAGS:
@@ -3123,7 +3159,7 @@ rw_query_purgeable(struct apfs_rwnode *node, vfs_context_t ctx, u_long cmd, void
 		break;
 	case RW_APFSIOC_GET_PURGE_INFO:
 		*(struct rw_apfs_purge_info *)data = (struct rw_apfs_purge_info){
-			.flags = flags, .uid = info.flags >> 32, .sync_root = info.sync_root,
+			.flags = flags, .uid = info.uid, .sync_root = info.sync_root,
 		};
 		break;
 	}
@@ -3136,7 +3172,6 @@ rw_evict(vnode_t vp, vfs_context_t ctx, struct rw_apfs_purge_file *req)
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	struct apfs_fs_inode st;
-	struct apfs_fs_purgeable info;
 	uint32_t state;
 	off_t size;
 	bool changed = false;
@@ -3164,12 +3199,9 @@ rw_evict(vnode_t vp, vfs_context_t ctx, struct rw_apfs_purge_file *req)
 	}
 	rw_lock_shared(rm);
 	if ((error = rw_purgeable_target(node, ctx, &st)) == 0) {
-		error = apfs_fs_get_purgeable(&rm->rm_v, node->n_id, &info);
+		error = apfs_fs_check_evict(&rm->rm_v, node->n_id, rw_now_ns());
 	}
 	rw_unlock_shared(rm);
-	if (error == 0 && !(info.flags & APFS_FPFS_PURGE_CONVERT)) {
-		error = EINVAL;
-	}
 	if (error) {
 		goto release;
 	}
@@ -3216,6 +3248,117 @@ restore:
 	}
 release:
 	os_atomic_store(&node->n_data_state, state, release);
+	return error;
+}
+
+static int
+rw_get_purge_stats(struct apfs_rwnode *node, vfs_context_t ctx, struct rw_apfs_purge_stats *req)
+{
+	struct apfs_rwmount *rm = node->n_mount;
+	uint32_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
+	int error;
+
+	if (req == NULL) {
+		return EINVAL;
+	}
+	/* File Provider requests the per-reason counts and bytes. */
+	if (req->options != 4) {
+		return ENOTSUP;
+	}
+	rw_lock_shared(rm);
+	error = node->n_gone || node->n_orphan ? ENOENT :
+	    apfs_fs_purge_totals(&rm->rm_v, 0, req->classes, uid, rw_now_ns(), &req->totals);
+	rw_unlock_shared(rm);
+	return error;
+}
+
+static int
+rw_query_purge_bytes(vnode_t vp, vfs_context_t ctx, struct rw_apfs_purge_bytes *req)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_purge_totals totals;
+	uint64_t access;
+	int error;
+
+	if (req == NULL) {
+		return EINVAL;
+	}
+	if (req->level != 3 || req->operation != 0 || req->options != 1) {
+		return ENOTSUP;
+	}
+	access = node->n_type == VDIR ? KAUTH_VNODE_LIST_DIRECTORY | KAUTH_VNODE_SEARCH : KAUTH_VNODE_READ_ATTRIBUTES;
+	if ((error = vnode_authorize(vp, NULLVP, access, ctx)) != 0) {
+		return error;
+	}
+	rw_lock_shared(rm);
+	error = node->n_gone || node->n_orphan ? ENOENT :
+	    apfs_fs_purge_totals(&rm->rm_v, node->n_id, 0, 0, rw_now_ns(), &totals);
+	rw_unlock_shared(rm);
+	if (error == 0) {
+		*req = (struct rw_apfs_purge_bytes){ .level = 3, .valid = 2, .inode = node->n_id, .bytes = totals.bytes[0] };
+	}
+	return error;
+}
+
+struct rw_purge_children {
+	struct apfs_rwmount *rm;
+	uint64_t busy;
+};
+
+static int
+rw_purge_child_busy(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	struct rw_purge_children *scan = ctx;
+	struct apfs_rwnode *child;
+
+	(void)name;
+	(void)len;
+	(void)dtype;
+	(void)next;
+	/* Reclaim must unhash the vnode before it can be recycled. */
+	lck_mtx_lock(&scan->rm->rm_nlock);
+	child = node_find(scan->rm, id);
+	if (child != NULL && ((child->n_state & N_CREATING) ||
+	    (child->n_vp != NULLVP && vnode_usecount(child->n_vp) > 0))) {
+		scan->busy = id;
+	}
+	lck_mtx_unlock(&scan->rm->rm_nlock);
+	return scan->busy != 0 ? -1 : 0;
+}
+
+static int
+rw_revoke_children(vnode_t vp, vfs_context_t ctx, uint64_t *req)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct rw_purge_children scan = { .rm = rm };
+	struct apfs_fs_dataless_dir info;
+	int error;
+
+	if (req == NULL || *req > 1 || node->n_type != VDIR) {
+		return EINVAL;
+	}
+	if ((error = rw_purgeable_authorize(vp, ctx, true)) != 0) {
+		return error;
+	}
+	/* FPFS requests a busy check and uses its own directory removal operations. */
+	if (*req == 0) {
+		return ENOTSUP;
+	}
+	rw_lock_shared(rm);
+	if (node->n_gone) {
+		error = ENOENT;
+	} else if (!(os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS)) {
+		error = EINVAL;
+	} else if ((error = apfs_fs_dataless_dir_info(&rm->rm_v, node->n_id, &info)) == 0) {
+		error = apfs_fs_readdir(&rm->rm_v, node->n_id, APFS_COOKIE_FIRST, rw_purge_child_busy, &scan);
+		if (error == 0 || (error == -1 && scan.busy != 0)) {
+			*req = scan.busy;
+			error = 0;
+		}
+	}
+	rw_unlock_shared(rm);
 	return error;
 }
 
@@ -3303,14 +3446,31 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		    (!(*flags & APFS_FPFS_PURGE_MARK) || (*flags & APFS_FPFS_PURGE_CONVERT)))) {
 			return 0;
 		}
-		return rw_mark_purgeable(ap->a_vp, ap->a_context, *flags, 0);
+		return rw_mark_purgeable(ap->a_vp, ap->a_context, *flags, 0, 0);
 	}
 	case RW_APFSIOC_MARK_PURGEABLE_SHORT: {
 		const struct rw_apfs_purge_mark *req = (const struct rw_apfs_purge_mark *)(const void *)ap->a_data;
 
 		return req == NULL || req->reserved != 0 ? EINVAL :
-		    rw_mark_purgeable(ap->a_vp, ap->a_context, req->flags, req->sync_root);
+		    rw_mark_purgeable(ap->a_vp, ap->a_context, req->flags, req->sync_root, 0);
 	}
+	case RW_APFSIOC_MARK_PURGEABLE_TIMED: {
+		const struct rw_apfs_purge_timed *req = (const struct rw_apfs_purge_timed *)(const void *)ap->a_data;
+
+		if (req == NULL || req->start_ns == 0) {
+			return EINVAL;
+		}
+		if (req->options != 0x80000 || req->reserved != 0 || req->reserved2 != 0) {
+			return ENOTSUP;
+		}
+		return rw_mark_purgeable(ap->a_vp, ap->a_context, req->flags, req->sync_root, req->start_ns);
+	}
+	case RW_APFSIOC_GET_PURGE_STATS:
+		return rw_get_purge_stats(node, ap->a_context, (struct rw_apfs_purge_stats *)(void *)ap->a_data);
+	case RW_APFSIOC_QUERY_PURGE_BYTES:
+		return rw_query_purge_bytes(ap->a_vp, ap->a_context, (struct rw_apfs_purge_bytes *)(void *)ap->a_data);
+	case RW_APFSIOC_REVOKE_CHILDREN:
+		return rw_revoke_children(ap->a_vp, ap->a_context, (uint64_t *)(void *)ap->a_data);
 	case RW_APFSIOC_GET_PURGE_FLAGS:
 	case RW_APFSIOC_GET_PURGE_FLAGS_EXT:
 	case RW_APFSIOC_GET_PURGE_INFO:

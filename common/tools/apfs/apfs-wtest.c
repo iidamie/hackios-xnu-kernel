@@ -19,6 +19,7 @@
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
+ *   apfs-wtest purge-stats IMAGE                   timed marks, scope and direct eviction
  *   apfs-wtest evict IMAGE [--keep-evicted]          mark, reclaim, recover and backfill a local file
  *   apfs-wtest dataless-ranges IMAGE [--keep-partial]  check range backfill, sparse source, failure and reopen
  *   apfs-wtest dataless IMAGE   check staging, partial backfill, publication and reopen
@@ -2361,9 +2362,128 @@ out:
 	return result;
 }
 
+static int
+cmd_purge_stats(const char *path)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	static uint8_t data[BS];
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const uint64_t start_ns = UINT64_C(1764400000000000000);
+	const uint64_t mark = APFS_FPFS_PURGE_MARK | APFS_FPFS_PURGE_UID;
+	const struct apfs_decmpfs_disk_header file_header = {
+		.compression_magic = APFS_DECMPFS_MAGIC,
+		.compression_type = APFS_DATALESS_FILE_TYPE,
+		.uncompressed_size = 2 * BS,
+	};
+	const struct apfs_decmpfs_disk_header pkg_header = {
+		.compression_magic = APFS_DECMPFS_MAGIC,
+		.compression_type = APFS_DATALESS_PKG_TYPE,
+		.uncompressed_size = BS,
+	};
+	struct apfs_fs_purge_totals totals;
+	struct apfs_fs_purgeable info;
+	struct apfs_fs_inode st;
+	uint64_t scope, pack, timed, immediate, other, empty, bytes, generation;
+	bool changed, orphaned;
+	int result = 1;
+
+#define PURGE_CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "purge-stats:%d: %s (%s)\n", __LINE__, #expr, w.why ? w.why : "unexpected result"); \
+		goto out; \
+	} \
+} while (0)
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	PURGE_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	v.now = start_ns - 20;
+	memset(data, 0x71, sizeof(data));
+	PURGE_CHECK(apfs_fs_mkdir(&v, root, "provider", 0755, &scope) == 0);
+	PURGE_CHECK(apfs_fs_set_sync_root(&v, scope, true, &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_mkdir(&v, scope, "bundle.pkg", 0755, &pack) == 0);
+	PURGE_CHECK(apfs_fs_mkdir(&v, root, "empty", 0755, &empty) == 0);
+	PURGE_CHECK(apfs_fs_create(&v, scope, "timed", 0644, &timed) == 0);
+	PURGE_CHECK(apfs_fs_create(&v, pack, "immediate", 0644, &immediate) == 0);
+	PURGE_CHECK(apfs_fs_create(&v, root, "other", 0644, &other) == 0);
+	PURGE_CHECK(apfs_fs_write(&v, timed, BS, data, BS) == 0);
+	PURGE_CHECK(apfs_fs_write(&v, immediate, 0, data, BS) == 0);
+	PURGE_CHECK(apfs_fs_write(&v, other, 0, data, BS) == 0);
+	PURGE_CHECK(apfs_fs_mark_purgeable_at(&v, timed, mark | 5, scope, v.now - 1, &changed) == EINVAL && !changed);
+	PURGE_CHECK(apfs_fs_mark_purgeable_at(&v, timed, mark | (UINT64_C(501) << 32) | 5,
+	    scope, start_ns, &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_mark_purgeable_at(&v, timed, mark | (UINT64_C(501) << 32) | 5,
+	    scope, start_ns, &changed) == 0 && !changed);
+	PURGE_CHECK(apfs_fs_mark_purgeable(&v, immediate, mark | (UINT64_C(502) << 32) | 4 | 0x400,
+	    scope, &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_mark_purgeable(&v, other, mark | (UINT64_C(99) << 32) | 6 | 0x8000, 0, &changed) == 0);
+	PURGE_CHECK(apfs_fs_setxattr(&v, timed, APFS_DECMPFS_XATTR_NAME, &file_header, sizeof(file_header), 0) == 0);
+	PURGE_CHECK(apfs_fs_check_evict(&v, timed, start_ns - 1) == EAGAIN);
+	PURGE_CHECK(apfs_fs_evict(&v, timed, &bytes, &changed) == EAGAIN && bytes == 0 && !changed);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, 0, 0, 0, start_ns - 1, &totals) == 0 &&
+	    totals.count[0] == 2 && totals.bytes[0] == 2 * BS && totals.count[5] == 0);
+	PURGE_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	PURGE_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	PURGE_CHECK(apfs_fs_get_purgeable(&v, timed, &info) == 0 && info.uid == 501 &&
+	    info.start_ns == start_ns && info.sync_root == scope && info.bytes == BS);
+	PURGE_CHECK(apfs_fs_get_purgeable(&v, immediate, &info) == 0 && info.uid == 502 && info.start_ns == 0);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, 0, 0, 501, start_ns, &totals) == 0 &&
+	    totals.count[0] == 2 && totals.bytes[0] == 2 * BS && totals.count[4] == 0 && totals.count[6] == 1);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, 0, 0x200, 0, start_ns, &totals) == 0 &&
+	    totals.count[0] == 1 && totals.count[5] == 1 && totals.bytes[5] == BS);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, scope, 0, 0, start_ns, &totals) == 0 &&
+	    totals.bytes[0] == 2 * BS && totals.bytes[4] == BS && totals.bytes[5] == BS && totals.count[6] == 0);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, pack, 0x400, 0, start_ns, &totals) == 0 && totals.bytes[0] == BS);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, immediate, 0, 0, start_ns, &totals) == 0 && totals.bytes[4] == BS);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, empty, 0, 0, start_ns, &totals) == 0 && totals.count[0] == 0);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, root, 0, 0, start_ns, &totals) == 0 && totals.bytes[0] == 3 * BS);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, 0, 1, 0, start_ns, &totals) == EINVAL);
+
+	v.now = start_ns;
+	PURGE_CHECK(apfs_fs_enable_dir_stats(&v, scope, &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_set_dataless(&v, pack, &pkg_header, sizeof(pkg_header), &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_remove(&v, pack, "immediate", 9, true, &orphaned) == 0 && orphaned);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, pack, 0, 0, start_ns, &totals) == 0 && totals.bytes[0] == 0);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, 0, 0x400, 0, start_ns, &totals) == 0 && totals.count[0] == 0);
+	PURGE_CHECK(apfs_fs_purge(&v, immediate) == 0);
+	PURGE_CHECK(apfs_fs_unset_dataless(&v, pack, &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_check_evict(&v, timed, start_ns) == 0);
+	PURGE_CHECK(apfs_fs_mark_purgeable(&v, timed, 0, 0, &changed) == 0 && changed);
+	PURGE_CHECK(apfs_fs_check_evict(&v, timed, start_ns) == 0);
+	PURGE_CHECK(apfs_fs_evict(&v, timed, &bytes, &changed) == 0 && changed && bytes == BS);
+	PURGE_CHECK(apfs_fs_stat(&v, timed, &st) == 0 && st.dataless_size == 2 * BS && st.alloced == 0);
+	PURGE_CHECK(apfs_fs_purge_totals(&v, scope, 0, 0, start_ns, &totals) == 0 && totals.bytes[0] == 0);
+	PURGE_CHECK(stats_match(&v, scope, true, 2, 0, &generation));
+	PURGE_CHECK(apfs_fs_truncate(&v, timed, 2 * BS) == 0);
+	PURGE_CHECK(apfs_fs_write(&v, timed, BS, data, BS) == 0);
+	PURGE_CHECK(apfs_fs_unset_dataless(&v, timed, &changed) == 0 && changed);
+	PURGE_CHECK(stats_match(&v, scope, true, 2, BS, &generation));
+	PURGE_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	puts("purge-stats: timed reopen, classification, subtree scope, package cleanup and explicit eviction passed");
+	result = 0;
+out:
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+	return result;
+#undef PURGE_CHECK
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "purge-stats") == 0) {
+		return cmd_purge_stats(argv[2]);
+	}
 	if ((argc == 3 || (argc == 4 && strcmp(argv[3], "--keep-evicted") == 0)) &&
 	    strcmp(argv[1], "evict") == 0) {
 		return cmd_evict(argv[2], argc == 4);
