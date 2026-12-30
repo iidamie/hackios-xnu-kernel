@@ -557,6 +557,112 @@ monitor_sample(uint64_t sampled_ms)
 }
 
 static void
+test_ufcs_bypass_tracking(void)
+{
+    struct ace6_ufcs_caps caps = monitor_caps;
+    caps.pdo[1] = caps.pdo[0];
+    caps.pdo[0] = (struct ace6_ufcs_pdo){ 3300, 5000, 500, 6000, 20, 50, 1 };
+    caps.pdo[1].min_mv = 5000;
+    caps.pdo[1].index = 2;
+    caps.pdo_count = 2;
+    struct ace6_ufcs_request request;
+    assert(ace6_ufcs_initial_request(&caps, 4000, &request));
+    assert(request.mv == 5000 && request.ma == 800);
+
+    /* Same-device Android, 53% SOC. VIN and cell readings are separate. */
+    const struct { int32_t cell_mv; uint32_t vin_mv, next_mv; } startup[] = {
+        { 3925, 4984, 7000 }, { 3897, 6998, 8000 },
+        { 3888, 7993, 8100 }, { 3888, 8098, 8200 },
+    };
+    for (unsigned i = 0; i < sizeof(startup) / sizeof(startup[0]); i++) {
+        assert(ace6_ufcs_bypass_track(&caps, startup[i].cell_mv, startup[i].vin_mv, request.mv,
+            4000, &request) == ACE6_UFCS_START_ADJUST);
+        assert(request.mv == startup[i].next_mv && request.ma == 800);
+    }
+    assert(ace6_ufcs_bypass_track(&caps, 3887, 8206, request.mv, 4000, &request) ==
+        ACE6_UFCS_START_ENABLE_PUMP);
+    assert(request.mv == 0 && request.ma == 0);
+    assert(ace6_ufcs_bypass_track(&caps, 3887, 8450, 8200, 800, &request) ==
+        ACE6_UFCS_START_ENABLE_PUMP);
+    assert(ace6_ufcs_bypass_track(&caps, 3887, 8451, 8200, 800, &request) ==
+        ACE6_UFCS_START_ADJUST);
+    assert(request.mv == 8000 && request.ma == 800);
+    assert(ace6_ufcs_start_request(&caps, ACE6_UFCS_TARGET_MV, 800, &request));
+    assert(request.mv == 11000 && request.ma == 800);
+    assert(!ace6_ufcs_initial_request(&caps, 799, &request) && !request.mv);
+    assert(ace6_ufcs_bypass_track(&caps, 3887, 7000, 11000, 800, &request) == ACE6_UFCS_START_STOP);
+    assert(ace6_ufcs_bypass_track(&caps, 3887, 0, 8200, 800, &request) == ACE6_UFCS_START_STOP);
+    assert(ace6_ufcs_bypass_track(&caps, 3887, 11001, 8200, 800, &request) == ACE6_UFCS_START_STOP);
+    caps.pdo_count = 1;
+    assert(ace6_ufcs_bypass_track(&caps, 3925, 4984, 5000, 800, &request) == ACE6_UFCS_START_STOP);
+    assert(!request.mv && !request.ma);
+    caps.pdo_count = 0;
+    assert(!ace6_ufcs_initial_request(&caps, 800, &request));
+    puts("UFCS BYPASS tracking: stock VIN replay, 300 mV entry window, PDO and protection limits passed");
+}
+
+static void
+test_ufcs_current_work(void)
+{
+    struct ace6_ufcs_monitor monitor = { 0 };
+    struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED,
+        1000, &sample.btb));
+    struct ace6_ufcs_request applied = { 11000, 800 }, request;
+    const struct { uint32_t target_ma, next_ma; } trace[] = {
+        { 4000, 1000 }, { 4000, 1200 }, { 4000, 1400 }, { 4000, 1600 },
+        { 500, 600 }, { 500, 500 }, { 750, 700 }, { 750, 750 }, { 750, 750 },
+        { 1550, 950 }, { 1550, 1150 }, { 1550, 1350 }, { 1550, 1550 },
+    };
+    for (unsigned i = 0; i < sizeof(trace) / sizeof(trace[0]); i++) {
+        sample = monitor_sample(1000 + i * ACE6_UFCS_CURRENT_STEP_MS);
+        sample.strategy_ma = trace[i].target_ma;
+        enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_current(&monitor, &monitor_caps,
+            &sample, applied, sample.sampled_ms, true, false, &request);
+        if (trace[i].next_ma == applied.ma) {
+            assert(action == ACE6_UFCS_MONITOR_LIMIT && !request.mv && !request.ma);
+        } else {
+            assert(action == ACE6_UFCS_MONITOR_ADJUST && request.mv == 11000 && request.ma == trace[i].next_ma);
+            applied = request;
+        }
+    }
+    applied.ma = 4000;
+    sample.strategy_ma = 8500;
+    assert(ace6_ufcs_monitor_current(&monitor, &monitor_caps, &sample, applied, sample.sampled_ms,
+        true, false, &request) == ACE6_UFCS_MONITOR_LIMIT);
+    sample = monitor_sample(4000);
+    sample.shell_temp_decic = 425;
+    assert(ace6_ufcs_monitor_current(&monitor, &monitor_caps, &sample, applied, 4000,
+        true, false, &request) == ACE6_UFCS_MONITOR_LIMIT);
+    sample = monitor_sample(4500);
+    sample.shell_temp_decic = 437;
+    assert(ace6_ufcs_monitor_current(&monitor, &monitor_caps, &sample, applied, 4500,
+        true, false, &request) == ACE6_UFCS_MONITOR_LIMIT);
+    sample = monitor_sample(5000);
+    sample.shell_temp_decic = 438;
+    assert(ace6_ufcs_monitor_current(&monitor, &monitor_caps, &sample, applied, 5000,
+        true, false, &request) == ACE6_UFCS_MONITOR_ADJUST);
+    assert(request.ma == 3000);
+    sample.session.attachment++;
+    assert(ace6_ufcs_monitor_current(&monitor, &monitor_caps, &sample, applied, 5001,
+        false, false, &request) == ACE6_UFCS_MONITOR_STOP);
+    assert(!request.mv && !request.ma && monitor.stopping);
+
+    assert(ace6_ufcs_oplus_next_current(800, 839, false, false) == 839);
+    assert(ace6_ufcs_oplus_next_current(3500, 2999, false, false) == 3000);
+    assert(ace6_ufcs_oplus_next_current(3500, 3000, false, false) == 3000);
+    assert(ace6_ufcs_oplus_next_current(4000, 1850, true, true) == 1850);
+    assert(ace6_ufcs_oplus_next_current(6000, 3000, false, false) == 3500);
+    assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 5000, 3279, true, false,
+        &request) == ACE6_UFCS_CURRENT_ADJUST && request.ma == 3250);
+    assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 5000, 499, false, false,
+        &request) == ACE6_UFCS_CURRENT_STOP);
+    assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 0, 10950, false, false,
+        &request) == ACE6_UFCS_CURRENT_STOP);
+    puts("UFCS current work: stock PDO replay, curve stepping, hard derating and revoked session passed");
+}
+
+static void
 test_ufcs_temperature(void)
 {
     struct ace6_ufcs_temperature temperature = { 0 };
@@ -714,6 +820,8 @@ main(void)
     test_ufcs_source_ceiling();
     test_ufcs_mos_vote();
     test_ufcs_verdict();
+    test_ufcs_bypass_tracking();
+    test_ufcs_current_work();
     test_ufcs_temperature();
     test_ufcs_monitor();
     test_ufcs_monitor_faults();

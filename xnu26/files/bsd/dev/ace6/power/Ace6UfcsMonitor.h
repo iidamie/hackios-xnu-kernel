@@ -4,6 +4,7 @@
 
 #include "../adsp/Ace6UfcsWire.h"
 #include "Ace6UfcsBtb.h"
+#include "Ace6UfcsControl.h"
 #include "Ace6UfcsTemperature.h"
 
 /* The worker must obtain each input independently. Source data and both MOS
@@ -32,7 +33,7 @@ struct ace6_ufcs_monitor {
 };
 
 enum ace6_ufcs_monitor_action {
-	ACE6_UFCS_MONITOR_IDLE, ACE6_UFCS_MONITOR_LIMIT,
+	ACE6_UFCS_MONITOR_IDLE, ACE6_UFCS_MONITOR_LIMIT, ACE6_UFCS_MONITOR_ADJUST,
 	ACE6_UFCS_MONITOR_STOP,
 };
 
@@ -58,14 +59,14 @@ ace6_ufcs_monitor_stop(struct ace6_ufcs_monitor *monitor)
 	return ACE6_UFCS_MONITOR_STOP;
 }
 
-/* SC8517 is the physical main pump. Unknown or unexpected ADSP MOS state
- * prevents taking or retaining the high-power path. */
 static inline enum ace6_ufcs_monitor_action
-ace6_ufcs_monitor_poll(struct ace6_ufcs_monitor *monitor, const struct ace6_ufcs_caps *caps,
-    const struct ace6_ufcs_monitor_sample *sample, uint32_t target_mv, uint64_t now, uint32_t *ceiling_ma)
+ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
+    const struct ace6_ufcs_monitor_sample *sample, uint64_t now, uint32_t *protection_ma)
 {
-	*ceiling_ma = 0;
+	*protection_ma = 0;
 	if (!monitor->active) return ACE6_UFCS_MONITOR_IDLE;
+	/* SC8517 is the physical main pump. Both MOS observations must agree
+	 * with the current BYPASS session. */
 	if (monitor->stopping || !ace6_ufcs_same_session(monitor->session, sample->session) ||
 	    !sample->pack_verified || !sample->gauge_safe || !sample->connector_safe ||
 	    !sample->temperature_valid || !sample->adsp_mos_off || !sample->physical_mos_on ||
@@ -88,12 +89,40 @@ ace6_ufcs_monitor_poll(struct ace6_ufcs_monitor *monitor, const struct ace6_ufcs
 		monitor->sampled = true;
 	}
 
-	uint32_t policy_ma = sample->strategy_ma;
-	if (monitor->temperature_ma < policy_ma) policy_ma = monitor->temperature_ma;
-	if (monitor->impedance_ma < policy_ma) policy_ma = monitor->impedance_ma;
+	*protection_ma = monitor->temperature_ma < monitor->impedance_ma ?
+	    monitor->temperature_ma : monitor->impedance_ma;
+	return ACE6_UFCS_MONITOR_LIMIT;
+}
+
+static inline enum ace6_ufcs_monitor_action
+ace6_ufcs_monitor_poll(struct ace6_ufcs_monitor *monitor, const struct ace6_ufcs_caps *caps,
+    const struct ace6_ufcs_monitor_sample *sample, uint32_t target_mv, uint64_t now, uint32_t *ceiling_ma)
+{
+	*ceiling_ma = 0;
+	uint32_t protection_ma;
+	enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_protection(monitor, sample, now, &protection_ma);
+	if (action != ACE6_UFCS_MONITOR_LIMIT) return action;
+	uint32_t policy_ma = sample->strategy_ma < protection_ma ? sample->strategy_ma : protection_ma;
 	*ceiling_ma = ace6_ufcs_source_ceiling_ma(caps, target_mv, policy_ma);
 	if (!*ceiling_ma) return ace6_ufcs_monitor_stop(monitor);
 	return ACE6_UFCS_MONITOR_LIMIT;
+}
+
+static inline enum ace6_ufcs_monitor_action
+ace6_ufcs_monitor_current(struct ace6_ufcs_monitor *monitor, const struct ace6_ufcs_caps *caps,
+    const struct ace6_ufcs_monitor_sample *sample, struct ace6_ufcs_request applied, uint64_t now,
+    bool preliminary_impedance, bool fcl_active, struct ace6_ufcs_request *next)
+{
+	*next = (struct ace6_ufcs_request){ 0 };
+	uint32_t protection_ma;
+	enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_protection(monitor, sample, now, &protection_ma);
+	if (action != ACE6_UFCS_MONITOR_LIMIT) return action;
+	switch (ace6_ufcs_oplus_current_request(caps, applied, sample->strategy_ma, protection_ma,
+	    preliminary_impedance, fcl_active, next)) {
+	case ACE6_UFCS_CURRENT_HOLD: return ACE6_UFCS_MONITOR_LIMIT;
+	case ACE6_UFCS_CURRENT_ADJUST: return ACE6_UFCS_MONITOR_ADJUST;
+	default: return ace6_ufcs_monitor_stop(monitor);
+	}
 }
 
 static inline bool

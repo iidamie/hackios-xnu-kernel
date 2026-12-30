@@ -601,6 +601,10 @@ test_ufcs_wire(void)
 	}
 	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) ==
 	    (ACE6_UFCS_VERIFY_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY));
+	ace6_battery_put(message + 12, 0x70);
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_POWER_READY);
+	assert(ace6_adsp_pmic_result(&sample) == EAGAIN);
 	memset(frame + 16, 0, sizeof(frame) - 16);
 	ace6_battery_put(frame + 16, (1100u << 16) | 1200);
 	ace6_battery_put(frame + 20, (2u << 8) | 7);

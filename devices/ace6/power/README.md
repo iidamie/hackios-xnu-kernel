@@ -310,3 +310,12 @@ thermistors through the existing SDAM0 worker. Connector overheat confirmation
 and recovery take precedence over these readings. Host checks cover the
 same-device ADC5 conversion and the 80 °C, ten-observation UFCS stop rule.
 The high-power monitor still requires runtime integration and acceptance.
+
+The host control model replays the PLQ110 OnePlus BYPASS startup from
+measured wired VBUS, then the 200 ms current steps for the non-PLC path.
+Hardware and protection ceilings bound each request. The probe also decodes
+ADSP power-ready separately from PDO availability and authentication.
+Stock Android kept SC8517 working for a retained 92.9 s SMBus trace with
+no writes to the watchdog configuration register during that interval.
+The original 1000 ms startup configuration and verified shutdown remain in
+place pending confirmation of the physical watchdog's service mechanism.
