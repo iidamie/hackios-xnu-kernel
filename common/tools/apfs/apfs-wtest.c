@@ -1897,6 +1897,23 @@ count_local_entry(void *ctx, const char *name, size_t len, uint64_t id, uint8_t 
 	return 0;
 }
 
+struct local_child_cursor {
+	uint64_t id, cookie;
+};
+
+static int
+first_local_child(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+{
+	struct local_child_cursor *cursor = ctx;
+
+	(void)name;
+	(void)len;
+	(void)dtype;
+	cursor->id = id;
+	cursor->cookie = next;
+	return -1;
+}
+
 static unsigned range_writes_before_failure;
 static bool range_write_failed;
 
@@ -1953,6 +1970,12 @@ cmd_dataless_ranges(const char *path, bool keep_partial)
 	RANGE_CHECK(apfs_fs_write(&v, source, 4 * BS, content + 4 * BS, eof - 4 * BS) == 0);
 	RANGE_CHECK(apfs_fs_set_dataless(&v, file, &header, sizeof(header), &changed) == 0 && changed);
 	RANGE_CHECK(apfs_fs_set_dataless(&v, reset, &header, sizeof(header), &changed) == 0 && changed);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, BS + 1, 1, 4 * BS, &pos, &len) == 0 &&
+	    pos == 0 && len == 4 * BS);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 4 * BS + 1, UINT64_MAX, 4 * BS, &pos, &len) == 0 &&
+	    pos == 4 * BS && len == eof - 4 * BS);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, eof, UINT64_MAX, 4 * BS, &pos, &len) == 0 && len == 0);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 0, 1, 3 * BS, &pos, &len) == EINVAL);
 	RANGE_CHECK(apfs_fs_setxattr(&v, file, APFS_FPFS_PARTIAL_XATTR, "1", 1, 0) == EPERM);
 	RANGE_CHECK(apfs_fs_share_dataless(&v, source, source, 0, 0, BS) == EINVAL);
 	RANGE_CHECK(apfs_fs_share_dataless(&v, file, reset, 0, 0, BS) == EINVAL);
@@ -1973,7 +1996,10 @@ cmd_dataless_ranges(const char *path, bool keep_partial)
 	    memcmp(output, content + 2 * BS, BS) == 0);
 	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, BS, BS) == 0);
 	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, BS, BS) == 0);
-	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 1, eof, &pos, &len) == 0 && pos == BS && len == BS);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 1, eof, 1, &pos, &len) == 0 && pos == BS && len == BS);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, BS + 1, 1, 4 * BS, &pos, &len) == 0 &&
+	    pos == 0 && len == 4 * BS);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 4 * BS, eof, 4 * BS, &pos, &len) == 0 && len == 0);
 	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 4 * BS, BS, BS) == EINVAL);
 	RANGE_CHECK(apfs_fs_write(&v, file, BS, content, BS) == EINVAL);
 	RANGE_CHECK(apfs_fs_truncate(&v, file, BS) == EINVAL);
@@ -2010,7 +2036,7 @@ cmd_dataless_ranges(const char *path, bool keep_partial)
 
 	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, BS, BS, BS) == 0);
 	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 3 * BS, 3 * BS, BS) == 0);
-	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 0, eof, &pos, &len) == 0 && len == 0);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 0, eof, 4 * BS, &pos, &len) == 0 && len == 0);
 	pos = 0;
 	RANGE_CHECK(apfs_fs_seek(&v, file, false, &pos) == 0 && pos == eof);
 	RANGE_CHECK(apfs_fs_seek(&v, file, true, &pos) == ENXIO);
@@ -2069,6 +2095,7 @@ cmd_dataless_dir(const char *path, bool keep_placeholders)
 	uint8_t payload[sizeof(header) + 4], xattr[sizeof(payload)];
 	struct apfs_fs_dataless_dir info;
 	struct apfs_fs_inode st;
+	struct local_child_cursor cursor = {0};
 	struct apfs_fs_attr flags = { .bsd_flags = 0 };
 	uint64_t pkg, plain, temp, member, replaced, local, found, got, gen;
 	uint32_t len, count = 0;
@@ -2098,6 +2125,8 @@ cmd_dataless_dir(const char *path, bool keep_placeholders)
 	DIR_CHECK(apfs_fs_enable_dir_stats(&v, pkg, &changed) == 0 && changed);
 	DIR_CHECK(stats_match(&v, pkg, true, 1, 0, &gen));
 
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, pkg, APFS_COOKIE_FIRST, count_local_entry, &count) == EINVAL);
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, member, APFS_COOKIE_FIRST, count_local_entry, &count) == EINVAL);
 	DIR_CHECK(apfs_fs_set_dataless(&v, root, &header, sizeof(header), &changed) == ENOTSUP && !changed);
 	DIR_CHECK(apfs_fs_set_dataless(&v, member, &header, sizeof(header), &changed) == EINVAL && !changed);
 	memcpy(payload, &header, sizeof(header));
@@ -2145,13 +2174,23 @@ cmd_dataless_dir(const char *path, bool keep_placeholders)
 	    (st.bsd_flags & APFS_DATALESS_FLAGS) == APFS_DATALESS_FLAGS);
 	DIR_CHECK(apfs_fs_dataless_dir_info(&v, pkg, &info) == 0 && info.package &&
 	    info.package_bytes == package_bytes && info.entries == package_entries);
-	DIR_CHECK(apfs_fs_readdir(&v, pkg, APFS_COOKIE_FIRST, count_local_entry, &count) == 0 && count == 2);
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, plain, APFS_COOKIE_FIRST, count_local_entry, &count) == 0 && count == 0);
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, pkg, APFS_COOKIE_FIRST, count_local_entry, &count) == 0 && count == 2);
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, pkg, APFS_COOKIE_FIRST, first_local_child, &cursor) == -1);
+	DIR_CHECK(cursor.id == member || cursor.id == local);
+	uint64_t first = cursor.id;
+
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, pkg, cursor.cookie, first_local_child, &cursor) == -1);
+	DIR_CHECK(cursor.id == (first == member ? local : member));
+	count = 0;
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, pkg, cursor.cookie, count_local_entry, &count) == 0 && count == 0);
 	DIR_CHECK(apfs_fs_lookup(&v, pkg, "data", 4, &found, &dtype) == 0 && found == member);
 	DIR_CHECK(apfs_fs_read(&v, member, 0, data, sizeof(data), &got) == 0 &&
 	    got == sizeof(contents) && memcmp(data, contents, sizeof(data)) == 0);
 
 	DIR_CHECK(apfs_fs_unset_dataless(&v, pkg, &changed) == 0 && changed);
 	DIR_CHECK(apfs_fs_unset_dataless(&v, pkg, &changed) == 0 && !changed);
+	DIR_CHECK(apfs_fs_readdir_dataless(&v, pkg, APFS_COOKIE_FIRST, count_local_entry, &count) == EINVAL);
 	DIR_CHECK(apfs_fs_stat(&v, pkg, &st) == 0 && st.nlink == 2 && !(st.bsd_flags & APFS_DATALESS_FLAGS));
 	DIR_CHECK(apfs_fs_getxattr(&v, pkg, APFS_DECMPFS_XATTR_NAME, NULL, 0, &len) != 0);
 	DIR_CHECK(stats_match(&v, pkg, true, 2, BS, &gen));

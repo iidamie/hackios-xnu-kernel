@@ -812,6 +812,23 @@ apfs_fs_readdir(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_dire
 	return err == -1 ? 0 : err;
 }
 
+int
+apfs_fs_readdir_dataless(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_dirent_cb cb, void *ctx)
+{
+	struct apfs_fs_dataless_dir info;
+	struct apfs_fs_inode st;
+	int err = apfs_fs_stat(v, dir, &st);
+
+	if (err) {
+		return err;
+	}
+	if (S_TYPE(st.mode) != S_DIR || !(st.bsd_flags & APFS_BSD_DATALESS)) {
+		return EINVAL;
+	}
+	err = apfs_fs_dataless_dir_info(v, dir, &info);
+	return err ? err : apfs_fs_readdir(v, dir, cookie, cb, ctx);
+}
+
 /* ---- siblings: the names of an inode with several ---- */
 
 static int
@@ -1399,13 +1416,16 @@ apfs_fs_seek(struct apfs_wvol *v, uint64_t id, bool data, uint64_t *off)
 
 int
 apfs_fs_dataless_gap(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len,
-    uint64_t *gap, uint64_t *gap_len)
+    uint32_t alignment, uint64_t *gap, uint64_t *gap_len)
 {
 	struct apfs_fs_inode st;
-	uint64_t local_eof, eof, end, next;
+	uint64_t local_eof, eof, end, next, offset;
 	int err;
 
-	*gap_len = 0;
+	*gap = *gap_len = 0;
+	if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+		return EINVAL;
+	}
 	if ((err = apfs_fs_stat(v, id, &st)) != 0 || (err = seek_eofs(v, &st, &local_eof, &eof)) != 0) {
 		return err;
 	}
@@ -1413,14 +1433,22 @@ apfs_fs_dataless_gap(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t le
 		return 0;
 	}
 	end = off + MIN(len, eof - off);
-	err = stream_seek(v, st.stream, local_eof, end, false, &off);
-	if (err == 0 && off < end) {
-		*gap = off;
-		next = off;
-		err = stream_seek(v, st.stream, local_eof, end, true, &next);
-		*gap_len = next - off;
+	if ((err = stream_seek(v, st.stream, local_eof, end, false, &off)) != 0 || off == end) {
+		return err;
 	}
-	return err;
+
+	next = off;
+	if ((err = stream_seek(v, st.stream, local_eof, end, true, &next)) != 0) {
+		return err;
+	}
+	/* Cover the missing span in whole VM pages, except for a short last page. */
+	offset = next % alignment;
+	if (offset != 0) {
+		next += MIN((uint64_t)alignment - offset, eof - next);
+	}
+	*gap = off - off % alignment;
+	*gap_len = next - *gap;
+	return 0;
 }
 
 

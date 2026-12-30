@@ -161,9 +161,9 @@ int apfs_fs_share_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst,
     uint64_t src_off, uint64_t dst_off, uint64_t len);
 /* Return the first data/hole at or after *OFF, with EOF as the implicit last hole. */
 int apfs_fs_seek(struct apfs_wvol *v, uint64_t id, bool data, uint64_t *off);
-/* The first missing interval within a read, clipped to the logical EOF. Zero length if local. */
+/* First missing interval of the read, rounded out to ALIGNMENT and clipped to logical EOF. */
 int apfs_fs_dataless_gap(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len,
-    uint64_t *gap, uint64_t *gap_len);
+    uint32_t alignment, uint64_t *gap, uint64_t *gap_len);
 int apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *changed);
 /* Nearest marked directory along the inode's primary path. Zero if there is none. */
 int apfs_fs_find_sync_root(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t *root);
@@ -194,6 +194,8 @@ int apfs_fs_lookup(struct apfs_wvol *v, uint64_t parent, const char *name, size_
 #define APFS_COOKIE_END   (1ULL << 62)
 typedef int (*apfs_fs_dirent_cb)(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next);
 int apfs_fs_readdir(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_dirent_cb cb, void *ctx);
+/* Enumerate local children only while the directory has valid placeholder metadata. */
+int apfs_fs_readdir_dataless(struct apfs_wvol *v, uint64_t dir, uint64_t cookie, apfs_fs_dirent_cb cb, void *ctx);
 
 /*
  * A new inode NAME (LEN bytes) in PARENT: A's mode says what (a directory, a regular file, a symbolic link to TARGET,

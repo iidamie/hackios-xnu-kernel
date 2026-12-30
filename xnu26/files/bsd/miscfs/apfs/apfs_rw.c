@@ -1912,9 +1912,9 @@ rw_read_data(vnode_t vp, struct uio *uio, int ioflag, vfs_context_t ctx)
 	struct apfs_rwmount *rm = node->n_mount;
 	const user_ssize_t initial = uio_resid(uio);
 	const size_t capacity = MIN((uint64_t)initial, 64 * 1024);
-	const uint64_t bs = rm->rm_w.bs;
+	const uint32_t alignment = MAX((uint32_t)PAGE_SIZE, rm->rm_w.bs);
 	uint8_t *buf = NULL;
-	uint64_t resolved = UINT64_MAX;
+	uint64_t resolved = UINT64_MAX, resolved_len = 0;
 	int error = 0;
 
 	while (uio_resid(uio) != 0) {
@@ -1941,10 +1941,8 @@ rw_read_data(vnode_t vp, struct uio *uio, int ioflag, vfs_context_t ctx)
 		error = rm->rm_broken ? EIO : (node->n_gone || node->n_orphan) ? ESTALE :
 		    apfs_fs_read(&rm->rm_v, node->n_id, off, buf, MIN(capacity, (uint64_t)uio_resid(uio)), &got);
 		if (error == ENODATA) {
-			uint64_t end = MIN(off + (uint64_t)uio_resid(uio), (uint64_t)INT64_MAX);
-
-			end = (end + bs - 1) / bs * bs;
-			error = apfs_fs_dataless_gap(&rm->rm_v, node->n_id, off, end - off, &gap, &len);
+			error = apfs_fs_dataless_gap(&rm->rm_v, node->n_id, off, (uint64_t)uio_resid(uio),
+			    alignment, &gap, &len);
 		}
 		rw_unlock_shared(rm);
 		rw_data_drop(node);
@@ -1960,10 +1958,7 @@ rw_read_data(vnode_t vp, struct uio *uio, int ioflag, vfs_context_t ctx)
 		if (len == 0) {
 			break; /* EOF */
 		}
-		/* Expand the request to APFS block boundaries, clipped at logical EOF. */
-		len += gap % bs;
-		gap -= gap % bs;
-		if (gap == resolved) {
+		if (gap == resolved && len == resolved_len) {
 			error = ENODATA;
 			break;
 		}
@@ -1978,6 +1973,7 @@ rw_read_data(vnode_t vp, struct uio *uio, int ioflag, vfs_context_t ctx)
 		}
 		if (!recheck) {
 			resolved = gap;
+			resolved_len = len;
 		}
 	}
 	if (buf != NULL) {
@@ -2943,8 +2939,12 @@ rw_copy_dataless_range(vnode_t svp, vnode_t dvp, const struct rw_apfs_share_rang
 	struct apfs_fs_inode from, to;
 	uint32_t src_state, dst_state;
 	off_t src_size;
+	uint32_t alignment = MAX((uint32_t)PAGE_SIZE, rm->rm_w.bs);
 	int error;
 
+	if (req->target_offset % alignment != 0) {
+		return EINVAL;
+	}
 	if ((error = rw_data_transition_start(src, &src_state)) != 0) {
 		return error;
 	}
@@ -3302,29 +3302,92 @@ rw_query_purge_bytes(vnode_t vp, vfs_context_t ctx, struct rw_apfs_purge_bytes *
 }
 
 struct rw_purge_children {
-	struct apfs_rwmount *rm;
-	uint64_t busy;
+	struct apfs_rwnode *dir;
+	bool check_only;
+	uint64_t id, next;
+	vnode_t vp;
+	uint32_t vid;
+	size_t name_len;
+	char name[256];
 };
 
 static int
-rw_purge_child_busy(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
+rw_purge_child(void *ctx, const char *name, size_t len, uint64_t id, uint8_t dtype, uint64_t next)
 {
 	struct rw_purge_children *scan = ctx;
+	struct apfs_rwmount *rm = scan->dir->n_mount;
 	struct apfs_rwnode *child;
 
-	(void)name;
-	(void)len;
 	(void)dtype;
-	(void)next;
-	/* Reclaim must unhash the vnode before it can be recycled. */
-	lck_mtx_lock(&scan->rm->rm_nlock);
-	child = node_find(scan->rm, id);
-	if (child != NULL && ((child->n_state & N_CREATING) ||
-	    (child->n_vp != NULLVP && vnode_usecount(child->n_vp) > 0))) {
-		scan->busy = id;
+	if (id == scan->dir->n_id || id < APFS_MIN_USER_INO_NUM || len == 0 || len >= sizeof(scan->name)) {
+		return EIO;
 	}
-	lck_mtx_unlock(&scan->rm->rm_nlock);
-	return scan->busy != 0 ? -1 : 0;
+	/* Reclaim must unhash the vnode before it can be recycled. */
+	lck_mtx_lock(&rm->rm_nlock);
+	child = node_find(rm, id);
+	if (child != NULL && (child->n_state & N_CREATING)) {
+		scan->id = id;
+	} else if (child != NULL && child->n_vp != NULLVP) {
+		if (scan->check_only) {
+			if (vnode_usecount(child->n_vp) > 0) {
+				scan->id = id;
+			}
+		} else {
+			/* Hold the allocation until we can acquire an iocount outside these locks. */
+			vnode_hold(child->n_vp);
+			scan->id = id;
+			scan->vp = child->n_vp;
+			scan->vid = child->n_vid;
+			scan->next = next;
+			scan->name_len = len;
+			memcpy(scan->name, name, len);
+		}
+	}
+	lck_mtx_unlock(&rm->rm_nlock);
+	return scan->id != 0 ? -1 : 0;
+}
+
+static int
+rw_force_revoke_child(struct rw_purge_children *scan, uint64_t epoch, vfs_context_t ctx)
+{
+	struct apfs_rwnode *dir = scan->dir;
+	struct apfs_rwmount *rm = dir->n_mount;
+	uint64_t id;
+	uint8_t dtype;
+	int error;
+
+	if (scan->vp == NULLVP) {
+		return EBUSY; /* vnode creation is still in flight */
+	}
+	error = vnode_getwithvid(scan->vp, scan->vid);
+	vnode_drop(scan->vp);
+	if (error != 0) {
+		return 0; /* the vnode has already been recycled */
+	}
+	rw_lock_shared(rm);
+	if (rm->rm_broken || dir->n_gone || dir->n_dir_dataless_epoch != epoch) {
+		error = rm->rm_broken ? EIO : dir->n_gone ? ENOENT : EAGAIN;
+	} else {
+		error = apfs_fs_lookup(&rm->rm_v, dir->n_id, scan->name, scan->name_len, &id, &dtype);
+		if (error == ENOENT || (error == 0 && id != scan->id)) {
+			rw_unlock_shared(rm);
+			vnode_put(scan->vp);
+			return 0;
+		}
+	}
+	rw_unlock_shared(rm);
+	/* Revoke may call inactive and reclaim. The iocount keeps the selected vnode stable. */
+	if (error == 0 && (vnode_isblk(scan->vp) || vnode_ischr(scan->vp))) {
+		/* XNU can revoke aliases on other mounts for a device vnode. */
+		error = ENOTSUP;
+	} else if (error == 0) {
+		error = vn_revoke(scan->vp, REVOKEALL, ctx);
+		if (error == ENOENT) {
+			error = 0;
+		}
+	}
+	vnode_put(scan->vp);
+	return error;
 }
 
 static int
@@ -3332,8 +3395,8 @@ rw_revoke_children(vnode_t vp, vfs_context_t ctx, uint64_t *req)
 {
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
-	struct rw_purge_children scan = { .rm = rm };
-	struct apfs_fs_dataless_dir info;
+	uint64_t cookie = APFS_COOKIE_FIRST, epoch;
+	bool check_only;
 	int error;
 
 	if (req == NULL || *req > 1 || node->n_type != VDIR) {
@@ -3342,24 +3405,34 @@ rw_revoke_children(vnode_t vp, vfs_context_t ctx, uint64_t *req)
 	if ((error = rw_purgeable_authorize(vp, ctx, true)) != 0) {
 		return error;
 	}
-	/* FPFS requests a busy check and uses its own directory removal operations. */
-	if (*req == 0) {
-		return ENOTSUP;
-	}
+	check_only = *req == 1;
 	rw_lock_shared(rm);
-	if (node->n_gone) {
-		error = ENOENT;
-	} else if (!(os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS)) {
-		error = EINVAL;
-	} else if ((error = apfs_fs_dataless_dir_info(&rm->rm_v, node->n_id, &info)) == 0) {
-		error = apfs_fs_readdir(&rm->rm_v, node->n_id, APFS_COOKIE_FIRST, rw_purge_child_busy, &scan);
-		if (error == 0 || (error == -1 && scan.busy != 0)) {
-			*req = scan.busy;
-			error = 0;
+	epoch = node->n_dir_dataless_epoch;
+	for (;;) {
+		struct rw_purge_children scan = { .dir = node, .check_only = check_only };
+
+		if (rm->rm_broken || node->n_gone || node->n_dir_dataless_epoch != epoch) {
+			error = rm->rm_broken ? EIO : node->n_gone ? ENOENT : EAGAIN;
+		} else {
+			error = apfs_fs_readdir_dataless(&rm->rm_v, node->n_id, cookie, rw_purge_child, &scan);
 		}
+		rw_unlock_shared(rm);
+		if (error == 0 || (error == -1 && check_only)) {
+			*req = scan.id;
+			return 0;
+		}
+		if (error != -1) {
+			return error;
+		}
+		if ((error = rw_force_revoke_child(&scan, epoch, ctx)) != 0) {
+			return error;
+		}
+		if (scan.next <= cookie) {
+			return EIO;
+		}
+		cookie = scan.next;
+		rw_lock_shared(rm);
 	}
-	rw_unlock_shared(rm);
-	return error;
 }
 
 static int
