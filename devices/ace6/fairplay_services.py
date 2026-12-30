@@ -17,7 +17,7 @@ import sys
 
 
 REFERENCE_REPOSITORY = 'https://github.com/GIT-LINCC/nx789j-hakios-ios26'
-REFERENCE_COMMIT = '3eb1d045885fee477f614d2b696e014e57d9fba2'
+REFERENCE_COMMIT = 'f8cc66343be075d99d8eba204110374ce1972001'
 PROFILE = 'identity-apns'
 SCHEMA = 1
 MAX_ARTIFACT = 64 << 20
@@ -81,6 +81,10 @@ ROLES = {
             b'3ce4f8abcfadbd1728983b7f55b23098ef2ac14a3ea6f821d43e47dd79bbd145',
             b'31f8c66c156050454a3545136098aa1eeddd864f19c59672618198cdef98834f',
             b'/private/var/hakios_sapd/nac_signer.conf',
+            b'ids-validation',
+            b'Gq3489ugfi',
+            b'kernelcache.release.mac14g',
+            b'initializeValidation',
         ),
     },
     'identity': {
@@ -95,6 +99,11 @@ ROLES = {
             b'AKNativeAnisetteService',
             b'AKAnisetteProvisioningService',
             b'/private/var/hakios_sapd/nac_signer.conf',
+            b'IDSValidationQueue',
+            b'SecKeyP256Private',
+            b'compactPrivateKeyWithAccessControl:',
+            b'getPrivateKeyRefWithError:',
+            b'handleResponseDictionary:',
         ),
     },
 }
