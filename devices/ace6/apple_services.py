@@ -124,16 +124,55 @@ def stage(jobs, original, volume, groups):
     jobs.update(updates)
 
 
-def audit(original, system, payload):
+def verify_jobs(original, volume, base, active, groups, stock):
+    """Compare all profile-controlled jobs to a fresh staging of the System cache."""
+    expected = base.copy()
+    stage(expected, original, volume, groups)
+    managed = {'com.apple.' + name for names in GROUPS.values() for name in names}
+    for label in sorted(managed):
+        path, job = stock[label]
+        if active.get(path) != expected.get(path):
+            raise ValueError(f'Packaged job differs from staged {label}')
+        for other_path, other in active.items():
+            if other_path != path and (
+                    other.get('Label') == label or
+                    path in expected and job['MachServices'].keys() & other.get('MachServices', {}).keys()):
+                raise ValueError(f'Conflicting packaged registration for {label} at {other_path}')
+
+
+def audit(original, system, payload, *, verify=False, expected_groups=None, expected_kernel=None):
     """Read the actual embedded RAM disk, even if there is no auxiliary sidecar."""
     helpers = runpy.run_path(str(BOARD / 'gpu/package-turnip-ios26.py'))
+    digest = helpers['digest']
+    verify = verify or expected_groups is not None or expected_kernel is not None
     manifest = json.loads(payload.with_suffix('.xnup.json').read_bytes())
+    groups = manifest.get('apple_services', [])
+    if verify:
+        if not isinstance(groups, list) or any(not isinstance(group, str) or group not in GROUPS
+                                               for group in groups):
+            raise ValueError('Invalid Apple service groups in XNUP manifest')
+        if expected_groups is not None and set(groups) != set(expected_groups):
+            raise ValueError('Apple service groups do not match the requested selection')
     data = payload.read_bytes()
-    if helpers['digest'](data) != manifest['payload_sha256']:
+    if digest(data) != manifest['payload_sha256']:
         raise ValueError('XNUP digest mismatch')
-    ramdisk = helpers['payload_entries'](data)['ramdisk']
-    if helpers['digest'](ramdisk) != manifest['entry_sha256']['ramdisk']:
+    entries = helpers['payload_entries'](data)
+    ramdisk = entries['ramdisk']
+    kernel_digest = digest(entries['kernel'])
+    if digest(ramdisk) != manifest['entry_sha256']['ramdisk']:
         raise ValueError('RAM disk digest mismatch')
+    if verify:
+        if ({name: digest(entry) for name, entry in entries.items()} != manifest['entry_sha256'] or
+                {name: len(entry) for name, entry in entries.items()} != manifest['entry_bytes']):
+            raise ValueError('XNUP entry digest or size mismatch')
+        if expected_kernel is not None and kernel_digest != digest(expected_kernel.read_bytes()):
+            raise ValueError('XNUP kernel does not match the requested binary')
+        if groups:
+            storage = {'ace6_ufs_ro': '2', 'root_apfs': 'ufs_darwin', 'ace6_data': '1', 'var_apfs': '1'}
+            flags = entries['cmdline'].removesuffix(b'\0').decode().split()
+            for key, value in storage.items():
+                if [flag for flag in flags if flag.startswith(key + '=')] != [f'{key}={value}']:
+                    raise ValueError(f'XNUP is missing the required UFS/APFS Data setting for {key}')
     with system.open('rb') as image:
         if hashlib.file_digest(image, 'sha256').hexdigest() != manifest['system_sha256']:
             raise ValueError('System digest mismatch')
@@ -154,6 +193,8 @@ def audit(original, system, payload):
         base = plistlib.loads(read_file(volume, CACHE))['LaunchDaemons']
         names = set(OBSERVE_ONLY).union(*GROUPS.values())
         selected = stock_jobs(original, volume, names)
+        if verify:
+            verify_jobs(original, volume, base, ram, groups, selected)
         rows = {}
         for label, (path, stock) in sorted(selected.items()):
             active = ram.get(path, {})
@@ -164,7 +205,8 @@ def audit(original, system, payload):
                 'mach_matches': path in ram and active.get('MachServices') == stock.get('MachServices'),
                 'different_triggers': [key for key in TRIGGERS if active.get(key) != stock.get(key)],
             }
-        return {'build': '23G90', 'apple_services': manifest.get('apple_services', []),
+        return {'build': '23G90', 'apple_services': groups, 'verified': verify,
+                'kernel_sha256': kernel_digest,
                 'system_jobs': len(base), 'auxiliary_jobs': len(ram),
                 'cache_sha256': hashlib.sha256(cache).hexdigest(), 'services': rows}
     finally:
@@ -176,5 +218,16 @@ if __name__ == '__main__':
     parser.add_argument('--original', type=Path, required=True, help='Extracted 23G90 rootfs')
     parser.add_argument('--system', type=Path, required=True, help='UFS System APFS image')
     parser.add_argument('--payload', type=Path, required=True, help='XNUP with adjacent .xnup.json')
+    parser.add_argument('--verify', action='store_true',
+                        help='Verify entry hashes, selected jobs and UFS/APFS Data arguments')
+    parser.add_argument('--expect-service', action='append', choices=GROUPS,
+                        help='Require these exact groups (repeatable, implies --verify)')
+    parser.add_argument('--expect-kernel', type=Path, help='Require this kernel binary (implies --verify)')
     args = parser.parse_args()
-    print(json.dumps(audit(args.original, args.system, args.payload), indent=2))
+    try:
+        report = audit(args.original, args.system, args.payload,
+                       verify=args.verify,
+                       expected_groups=args.expect_service, expected_kernel=args.expect_kernel)
+    except ValueError as error:
+        parser.exit(1, f'{error}\n')
+    print(json.dumps(report, indent=2))
