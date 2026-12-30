@@ -5,6 +5,7 @@
 #include "Ace6BatteryRead.h"
 
 enum { ACE6_UFCS_TARGET_MV = 11000, ACE6_UFCS_BOARD_MAX_MA = 10950 };
+enum { ACE6_UFCS_IMPEDANCE_SAMPLES = 10 };
 
 struct ace6_ufcs_caps {
 	struct ace6_ufcs_pdo pdo[ACE6_UFCS_PDO_MAX];
@@ -12,6 +13,53 @@ struct ace6_ufcs_caps {
 	uint64_t emark;
 	uint32_t vendor_limit_ma;
 };
+
+struct ace6_ufcs_source_info {
+	uint32_t mv, ma;
+	int connector_c, adapter_c;
+};
+
+struct ace6_ufcs_impedance {
+	uint32_t mohms[ACE6_UFCS_IMPEDANCE_SAMPLES];
+	uint64_t sum_mohms;
+	unsigned next;
+};
+
+static inline struct ace6_ufcs_source_info
+ace6_ufcs_source_info(uint32_t low, uint32_t high)
+{
+	return (struct ace6_ufcs_source_info){
+		.mv = (low >> 16) * 10, .ma = (low & 0xffff) * 10,
+		.connector_c = (int)(high & 0xff) - 50, .adapter_c = (int)((high >> 8) & 0xff) - 50,
+	};
+}
+
+/* PLQ110's impedance unit resolves to the ufcs_mos node. Update only
+ * with fresh source and gauge measurements from active 2S BYPASS. The
+ * caller initializes history for each attachment as stock does. */
+static inline bool
+ace6_ufcs_mos_vote(struct ace6_ufcs_impedance *history, const struct ace6_ufcs_source_info *source,
+    int32_t min_cell_mv, uint32_t *vote_ma)
+{
+	if (!source->mv || source->mv > UINT16_MAX * 10u || !source->ma ||
+	    min_cell_mv <= 0 || min_cell_mv > ACE6_UFCS_TARGET_MV / 2) return false;
+
+	int32_t drop_mv = (int32_t)source->mv - 2 * min_cell_mv;
+	uint32_t mohms = drop_mv > 0 ? (uint32_t)drop_mv * 1000 / source->ma : 0;
+	history->sum_mohms -= history->mohms[history->next];
+	history->mohms[history->next] = mohms;
+	history->next = (history->next + 1) % ACE6_UFCS_IMPEDANCE_SAMPLES;
+	history->sum_mohms += mohms;
+	uint32_t average = history->sum_mohms / ACE6_UFCS_IMPEDANCE_SAMPLES;
+	static const struct { uint16_t threshold, ma; } drops[] = {
+		{ 125, 10000 }, { 130, 8000 }, { 190, 5000 }, { 250, 4000 },
+		{ 340, 3000 }, { 380, 2000 }, { 480, 0 },
+	};
+	*vote_ma = 11000;
+	for (unsigned i = 0; i < sizeof(drops) / sizeof(drops[0]) && average >= drops[i].threshold; i++)
+		*vote_ma = drops[i].ma;
+	return true;
+}
 
 static inline uint32_t
 ace6_ufcs_bypass_start_mv(int32_t cell_mv)
@@ -40,7 +88,7 @@ ace6_ufcs_vendor_limit(const uint64_t *words, unsigned count)
 }
 
 static inline uint32_t
-ace6_ufcs_source_ceiling_ma(const struct ace6_ufcs_caps *caps, uint32_t mv)
+ace6_ufcs_source_ceiling_ma(const struct ace6_ufcs_caps *caps, uint32_t mv, uint32_t policy_ma)
 {
 	uint32_t cable_mv = ((caps->emark >> 16) & 0xffff) * 10;
 	uint32_t cable_ma = (caps->emark & 0xffff) * 10;
@@ -57,6 +105,7 @@ ace6_ufcs_source_ceiling_ma(const struct ace6_ufcs_caps *caps, uint32_t mv)
 	if (rated < ceiling) ceiling = rated;
 	if (cable_ma < ceiling) ceiling = cable_ma;
 	if (caps->vendor_limit_ma < ceiling) ceiling = caps->vendor_limit_ma;
+	if (policy_ma < ceiling) ceiling = policy_ma;
 
 	uint32_t best = 0;
 	for (unsigned i = 0; i < caps->pdo_count; i++) {

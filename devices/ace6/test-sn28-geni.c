@@ -19,6 +19,9 @@ static uint64_t wire_time;
 static bool stop_requested;
 static bool icc_active;
 static enum ace6_rpmh_bcm_result icc_acquire_result;
+static unsigned sc8517_fault_command, sc8517_write_count;
+static uint16_t sc8517_writes[16];
+static bool sc8517_trace, sc8517_stuck_on;
 
 uint32_t
 ace6_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
@@ -79,7 +82,16 @@ wr(vm_offset_t address, uint32_t value)
 		assert((active_port == &sn28_hub_port ? gcc_votes : se8_votes) & (1u << active_port->bit));
 		assert(address != GENI_MODEL_BASE + GENI_SE_CLK_SEL);
 		assert(address != GENI_MODEL_BASE + GENI_SE_S_CLK_CFG);
+		if (sc8517_trace && address == GENI_MODEL_BASE + GENI_SE_M_CMD0 &&
+		    geni.commands + 1 == sc8517_fault_command) geni.inject = GENI_I2C_NACK;
+		bool sc8517_write = sc8517_trace && address == GENI_MODEL_BASE + GENI_SE_TX_FIFO &&
+		    geni.running && geni.op == GENI_I2C_WRITE && geni.length == 2;
 		geni_model_wr(address, value);
+		if (sc8517_write) {
+			assert(sc8517_write_count < sizeof(sc8517_writes) / sizeof(sc8517_writes[0]));
+			sc8517_writes[sc8517_write_count++] = value;
+			if (sc8517_stuck_on && (uint16_t)value == 0x7802) geni.dev.reg[2] |= 1;
+		}
 		return;
 	}
 	switch (address) {
@@ -111,6 +123,8 @@ setup(void)
 	stop_requested = false;
 	icc_active = false;
 	icc_acquire_result = ACE6_RPMH_BCM_COMPLETED;
+	sc8517_trace = sc8517_stuck_on = false;
+	sc8517_fault_command = sc8517_write_count = 0;
 	return (struct ace6_hub_i2c){
 		.gcc = { .name = "gcc", .base = ACE6_HUB_GCC_BASE },
 		.i2c = { .se = { .name = "hub S1", .base = GENI_MODEL_BASE, .i2c_hub = true }, .source_hz = 19200000 },
@@ -194,6 +208,55 @@ test_sc8517(void)
 	assert(ace6_hub_i2c_end(&device));
 	assert(se8_votes == (1u << 5));
 	restored();
+}
+
+static void
+test_sc8517_work_transitions(void)
+{
+	struct ace6_hub_i2c device = setup();
+	device.port = active_port = &sc8517_hub_port;
+	geni.dev.addr = SC8517_ADDRESS;
+	geni.dev.reg[2] = SC8517_MOS_ON;
+	sc8517_trace = true;
+	assert(!ace6_hub_i2c_begin(&device));
+	bool owned = false;
+	assert(ace6_sc8517_stop_work(&device.i2c, &owned));
+	assert(ace6_sc8517_start_bypass(&device.i2c, &owned));
+	assert(!owned && !sc8517_write_count);
+
+	geni.dev.reg[2] = SC8517_MOS_OFF;
+	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned) && owned);
+	const uint16_t start[] = { 0x3604, 0xd12c, 0x7a02, 0x7b02, 0x3604 };
+	assert(sc8517_write_count == 5 && !memcmp(sc8517_writes, start, sizeof(start)));
+	assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && sc8517_write_count == 5);
+	sc8517_stuck_on = true;
+	assert(ace6_sc8517_stop_work(&device.i2c, &owned) && owned);
+	assert(sc8517_write_count == 7 && geni.dev.reg[4] == SC8517_WATCHDOG_1S);
+	sc8517_stuck_on = false;
+	assert(!ace6_sc8517_stop_work(&device.i2c, &owned) && !owned);
+	const uint16_t stop[] = { 0x7a02, 0x7802, 0x0604 };
+	assert(sc8517_write_count == 10 && !memcmp(sc8517_writes + 7, stop, sizeof(stop)));
+	assert(ace6_hub_i2c_end(&device));
+	restored();
+
+	/* NACK either command of the initial read, each write, or the final
+	 * readback. An untrusted initial state must receive no writes. */
+	for (unsigned command = 1; command <= 9; command++) {
+		device = setup();
+		device.port = active_port = &sc8517_hub_port;
+		geni.dev.addr = SC8517_ADDRESS;
+		geni.dev.reg[2] = SC8517_MOS_OFF;
+		geni.dev.reg[4] = SC8517_WATCHDOG_OFF;
+		sc8517_trace = true;
+		sc8517_fault_command = command;
+		assert(!ace6_hub_i2c_begin(&device));
+		assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && !owned);
+		if (command <= 2) assert(!sc8517_write_count);
+		assert(geni.dev.reg[2] == SC8517_MOS_OFF && geni.dev.reg[4] == SC8517_WATCHDOG_OFF);
+		assert(ace6_hub_i2c_end(&device));
+		restored();
+	}
+	puts("SC8517 BYPASS and watchdog: stock write order, readback, failed start rollback and stuck-output ownership passed");
 }
 
 int
@@ -328,6 +391,7 @@ main(void)
 	assert((gcc_votes & 0x180) == 0x180);
 		assert((active_port == &sn28_hub_port ? gcc_votes : se8_votes) & (1u << active_port->bit));
 	test_sc8517();
+	test_sc8517_work_transitions();
 	puts("SC8517 GENI 400 kHz, status reads, bus errors and shared clock restoration PASS");
 	puts("SN28 GENI register timing, full sample and resource lifecycle PASS");
 	return 0;

@@ -10,13 +10,75 @@ static const struct ace6_hub_port sc8517_hub_port = {
 	.frequency = 400000, .bit = 14,
 };
 
+enum {
+	SC8517_ADDRESS = 0x69,
+	SC8517_WORK = 0x02, SC8517_WATCHDOG = 0x04, SC8517_DETECT = 0x2c,
+	SC8517_WORK_BIT = 1,
+	SC8517_MOS_PREPARE = 0x7a, SC8517_MOS_ON = 0x7b, SC8517_MOS_OFF = 0x78,
+	SC8517_WATCHDOG_1S = 0x36, SC8517_WATCHDOG_OFF = 0x06, SC8517_LOOSE_DETECT = 0xd1,
+};
+
 static inline const char *
 ace6_sc8517_read_work_status(struct hakios_geni_i2c *i2c, bool *enabled)
 {
 	/* Installed sc8517_cp_get_work_status reads bit 0 of register 2. */
 	uint8_t status;
-	const char *error = hakios_geni_i2c_read_reg(i2c, 0x69, 0x02, &status, 1);
-	if (!error) *enabled = (status & 1u) != 0;
+	const char *error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, SC8517_WORK, &status, 1);
+	if (!error) *enabled = (status & SC8517_WORK_BIT) != 0;
+	return error;
+}
+
+static inline const char *
+ace6_sc8517_write(struct hakios_geni_i2c *i2c, uint8_t reg, uint8_t value)
+{
+	return hakios_geni_i2c_write_reg(i2c, SC8517_ADDRESS, reg, &value, 1);
+}
+
+/* The caller serializes transitions, holds the I2C hub and owns the pump
+ * from its first write until shutdown readback. The physical watchdog
+ * stays armed if MOS-off cannot be established. */
+static inline const char *
+ace6_sc8517_stop_work(struct hakios_geni_i2c *i2c, bool *owned)
+{
+	if (!*owned) return "SC8517 stop without ownership";
+	const char *prepare = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_PREPARE);
+	const char *error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_OFF);
+	if (error) return error;
+	bool enabled;
+	error = ace6_sc8517_read_work_status(i2c, &enabled);
+	if (error) return error;
+	if (enabled) return "SC8517 output still enabled";
+	error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_OFF);
+	if (error) return error;
+	*owned = false;
+	return prepare;
+}
+
+/* Low-level work transition for a qualified BYPASS path. Its caller must
+ * establish genuine session authentication, an eligible input rail and
+ * the protection prerequisites before entering here. */
+static inline const char *
+ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
+{
+	if (*owned) return "SC8517 work already owned";
+	uint8_t status;
+	const char *error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, SC8517_WORK, &status, 1);
+	if (error) return error;
+	if (status != SC8517_MOS_OFF) return "SC8517 start requires the disabled work state";
+
+	*owned = true;
+	/* PLQ110 set_work_mode, followed by set_work_start. */
+	error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_1S);
+	if (!error) error = ace6_sc8517_write(i2c, SC8517_DETECT, SC8517_LOOSE_DETECT);
+	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_PREPARE);
+	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_ON);
+	if (!error) error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_1S);
+	if (!error) {
+		bool enabled;
+		error = ace6_sc8517_read_work_status(i2c, &enabled);
+		if (!error && !enabled) error = "SC8517 output did not enable";
+	}
+	if (error) ace6_sc8517_stop_work(i2c, owned);
 	return error;
 }
 

@@ -206,12 +206,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			/* UFCS SOURCE_INFO uses 10 mV and 10 mA units, with
 			 * temperatures offset by 50 C. A zero temperature field
 			 * denotes an unavailable reading. */
-			const uint32_t high = (uint32_t)sample.value;
-			const uint32_t mv = (ufcs->info_low >> 16) * 10;
-			const uint32_t ma = (ufcs->info_low & 0xffff) * 10;
+			const struct ace6_ufcs_source_info source = ace6_ufcs_source_info(ufcs->info_low, sample.value);
 			hakios_tl("ace6-battery: UFCS source mV=%u mA=%u mW=%u usb_C=%d adapter_C=%d (-50 unavailable)\n",
-			    mv, ma, (unsigned)((uint64_t)mv * ma / 1000),
-			    (int)(high & 0xff) - 50, (int)((high >> 8) & 0xff) - 50);
+			    source.mv, source.ma, (unsigned)((uint64_t)source.mv * source.ma / 1000),
+			    source.connector_c, source.adapter_c);
 			battery_ufcs_advance(BATT_UFCS_READ_ADSP_MOS, now);
 			break;
 		}
@@ -221,7 +219,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			struct ace6_charge_gauge gauge;
 			if (ace6_sn28_charge_snapshot(&gauge, now)) {
 				uint32_t start_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);
-				uint32_t ceiling_ma = ace6_ufcs_source_ceiling_ma(&ufcs->caps, ACE6_UFCS_TARGET_MV);
+				uint32_t ceiling_ma = ace6_ufcs_source_ceiling_ma(&ufcs->caps,
+				    ACE6_UFCS_TARGET_MV, ACE6_UFCS_BOARD_MAX_MA);
 				hakios_tl("ace6-battery: UFCS bypass threshold_mV=%u source ceiling_mV=%u ceiling_mA=%u\n",
 				    start_mv, ACE6_UFCS_TARGET_MV, ceiling_ma);
 			}

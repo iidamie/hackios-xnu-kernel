@@ -318,26 +318,70 @@ test_ufcs_source_ceiling(void)
         .pdo = { { 5000, 11000, 500, 10950, 20, 50, 2 } }, .pdo_count = 1,
         .vendor_limit_ma = ace6_ufcs_vendor_limit(words, 3),
     };
-    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950));
     caps.emark = mark ^ (UINT64_C(3) << 40);
-    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950));
     caps.emark = (mark & ~UINT64_C(0xffff0000)) | (UINT64_C(1099) << 16);
-    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950));
     caps.emark = mark;
-    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000) == 10950);
-    assert(!ace6_ufcs_source_ceiling_ma(&caps, 10990));
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950) == 10950);
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000, 10019) == 10000);
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 499));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 0));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 10990, 10950));
     caps.vendor_limit_ma = 8240;
-    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000) == 8200);
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950) == 8200);
     caps.emark &= ~(UINT64_C(7) << 32);
-    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000) == 6500);
+    assert(ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950) == 6500);
     caps.pdo[0].step_ma = 0;
-    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950));
     caps.pdo_count = ACE6_UFCS_PDO_MAX + 1;
-    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000));
+    assert(!ace6_ufcs_source_ceiling_ma(&caps, 11000, 10950));
     assert(ace6_ufcs_bypass_start_mv(3889) == 8150);
     assert(!ace6_ufcs_bypass_start_mv(0));
     assert(!ace6_ufcs_bypass_start_mv(INT32_MAX));
     puts("UFCS source ceiling: vendor and cable ratings, PDO steps and 2S startup threshold passed");
+}
+
+static void
+test_ufcs_mos_vote(void)
+{
+    struct ace6_ufcs_source_info source = ace6_ufcs_source_info((1100u << 16) | 1000, (80u << 8) | 76);
+    assert(source.mv == 11000 && source.ma == 10000 && source.connector_c == 26 && source.adapter_c == 30);
+    uint32_t vote = 0;
+    struct ace6_ufcs_impedance history = { 0 };
+    for (unsigned i = 0; i < 10; i++) {
+        assert(ace6_ufcs_mos_vote(&history, &source, 3800, &vote)); /* 340 mΩ */
+        assert(vote != 0 && history.sum_mohms == 340 * (i + 1));
+    }
+    assert(vote == 3000);
+    source.ma = 0;
+    assert(!ace6_ufcs_mos_vote(&history, &source, 3800, &vote));
+    assert(vote == 3000 && history.sum_mohms == 3400);
+    source.ma = 5000;
+    assert(!ace6_ufcs_mos_vote(&history, &source, INT32_MIN, &vote));
+    assert(!ace6_ufcs_mos_vote(&history, &source, INT32_MAX, &vote));
+    for (unsigned i = 0; i < 10; i++)
+        assert(ace6_ufcs_mos_vote(&history, &source, 3800, &vote)); /* 680 mΩ */
+    assert(vote == 0 && history.sum_mohms == 6800);
+    source.mv = 7500; /* Stock limits negative drop to zero. */
+    for (unsigned i = 0; i < 10; i++)
+        assert(ace6_ufcs_mos_vote(&history, &source, 3800, &vote));
+    assert(vote == 11000 && !history.sum_mohms);
+
+    static const struct { uint32_t mohms, ma; } cases[] = {
+        { 124, 11000 }, { 125, 10000 }, { 130, 8000 }, { 190, 5000 },
+        { 250, 4000 }, { 340, 3000 }, { 380, 2000 }, { 480, 0 },
+    };
+    source.ma = 1000;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        history = (struct ace6_ufcs_impedance){ 0 };
+        source.mv = 7600 + cases[i].mohms;
+        for (unsigned n = 0; n < 10; n++)
+            assert(ace6_ufcs_mos_vote(&history, &source, 3800, &vote));
+        assert(vote == cases[i].ma);
+    }
+    puts("UFCS MOS impedance: stock 10-sample window, every vote threshold, invalid samples and stop passed");
 }
 
 int
@@ -348,5 +392,6 @@ main(void)
     test_ufcs_pump_interlocks();
     test_ufcs_exit_interlocks();
     test_ufcs_source_ceiling();
+    test_ufcs_mos_vote();
     return 0;
 }
