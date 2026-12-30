@@ -19,6 +19,7 @@
  *   apfs-wtest repack IMAGE     every B-tree node of the image taken apart and put together again
  *                               (apfs_enode_load / apfs_enode_store), its checksum made anew, written back in place:
  *                               apfsck must find the image as sound as before
+ *   apfs-wtest dataless-ranges IMAGE [--keep-partial]  check range backfill, sparse source, failure and reopen
  *   apfs-wtest dataless IMAGE   check staging, partial backfill, publication and reopen
  *   apfs-wtest dataless-dir IMAGE [--keep-placeholders]  check in-place directory backfill and reopen
  *   apfs-wtest dir-stats IMAGE  check maintained FPFS totals and generation across mutations and reopen
@@ -1894,6 +1895,161 @@ count_local_entry(void *ctx, const char *name, size_t len, uint64_t id, uint8_t 
 	return 0;
 }
 
+static unsigned range_writes_before_failure;
+static bool range_write_failed;
+
+static int
+range_fault_write(void *ctx, uint64_t off, const void *buf, size_t len)
+{
+	if (range_writes_before_failure == 0) {
+		range_write_failed = true;
+		return EIO;
+	}
+	range_writes_before_failure--;
+	return dev_write(ctx, off, buf, len);
+}
+
+static int
+cmd_dataless_ranges(const char *path, bool keep_partial)
+{
+	static struct apfs_w w;
+	static struct apfs_wvol v;
+	static uint8_t content[4 * BS + 19], output[sizeof(content)];
+	const uint64_t root = APFS_ROOT_DIR_INO_NUM;
+	const uint64_t eof = sizeof(content);
+	const struct apfs_decmpfs_disk_header header = {
+		.compression_magic = APFS_DECMPFS_MAGIC,
+		.compression_type = APFS_DATALESS_FILE_TYPE,
+		.uncompressed_size = sizeof(content)
+	};
+	struct apfs_fs_inode st;
+	uint64_t source, file, reset, pos, len, got, generation;
+	bool changed, partial;
+	int result = 1;
+
+#define RANGE_CHECK(expr) do { \
+	if (!(expr)) { \
+		fprintf(stderr, "dataless-ranges:%d: %s (%s)\n", __LINE__, #expr, w.why ? w.why : "unexpected result"); \
+		goto out; \
+	} \
+} while (0)
+
+	memset(content, 0x18, BS);
+	memset(content + BS, 0x29, BS);
+	memset(content + 2 * BS, 0x3a, BS);
+	memset(content + 4 * BS, 0x4b, sizeof(content) - 4 * BS);
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	RANGE_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	v.now = 1764400000000000000ULL;
+	RANGE_CHECK(apfs_fs_create(&v, root, "source", 0644, &source) == 0);
+	RANGE_CHECK(apfs_fs_create(&v, root, "segmented", 0644, &file) == 0);
+	RANGE_CHECK(apfs_fs_create(&v, root, "reset", 0644, &reset) == 0);
+	RANGE_CHECK(apfs_fs_enable_dir_stats(&v, root, &changed) == 0 && changed);
+	RANGE_CHECK(apfs_fs_write(&v, source, 0, content, 3 * BS) == 0);
+	RANGE_CHECK(apfs_fs_write(&v, source, 4 * BS, content + 4 * BS, eof - 4 * BS) == 0);
+	RANGE_CHECK(apfs_fs_set_dataless(&v, file, &header, sizeof(header), &changed) == 0 && changed);
+	RANGE_CHECK(apfs_fs_set_dataless(&v, reset, &header, sizeof(header), &changed) == 0 && changed);
+	RANGE_CHECK(apfs_fs_setxattr(&v, file, APFS_FPFS_PARTIAL_XATTR, "1", 1, 0) == EPERM);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, source, 0, 0, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, file, reset, 0, 0, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, UINT64_MAX, 0, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 0, 0, UINT64_MAX) == EINVAL);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 0, 0, 19) == EINVAL);
+	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, UINT64_MAX, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, 1, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, 4 * BS, eof - 4 * BS) == 0);
+	RANGE_CHECK(apfs_fs_unset_dataless(&v, file, &changed) == ENODATA && !changed);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 4 * BS, 4 * BS, eof - 4 * BS) == 0);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 0, 0, 3 * BS) == 0);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 0, 0, BS) == EINVAL);
+	pos = 1;
+	RANGE_CHECK(apfs_fs_seek(&v, file, false, &pos) == 0 && pos == 3 * BS);
+	RANGE_CHECK(apfs_fs_seek(&v, file, true, &pos) == 0 && pos == 4 * BS);
+	RANGE_CHECK(apfs_fs_read(&v, file, 2 * BS, output, 2 * BS, &got) == 0 && got == BS &&
+	    memcmp(output, content + 2 * BS, BS) == 0);
+	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, BS, BS) == 0);
+	RANGE_CHECK(apfs_fs_punch_dataless(&v, file, BS, BS) == 0);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 1, eof, &pos, &len) == 0 && pos == BS && len == BS);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 4 * BS, BS, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_write(&v, file, BS, content, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_truncate(&v, file, BS) == EINVAL);
+	RANGE_CHECK(apfs_fs_removexattr(&v, file, APFS_FPFS_PARTIAL_XATTR) == EPERM);
+	RANGE_CHECK(apfs_fs_getxattr(&v, file, APFS_FPFS_PARTIAL_XATTR, NULL, 0, &(uint32_t){0}) != 0);
+	RANGE_CHECK(apfs_fs_unset_dataless(&v, file, &changed) == ENODATA && !changed);
+	RANGE_CHECK(stats_match(&v, root, true, 3, 7 * BS, &generation));
+	RANGE_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+
+	/* Discard a failed transaction after its first physical block was written. */
+	range_writes_before_failure = 1;
+	w.dev.write = range_fault_write;
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, reset, 0, 0, 2 * BS) == EIO && range_write_failed);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	RANGE_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	RANGE_CHECK(apfs_fs_dataless_partial(&v, reset, &partial) == 0 && !partial);
+	RANGE_CHECK(apfs_fs_dataless_partial(&v, file, &partial) == 0 && partial);
+	RANGE_CHECK(apfs_fs_read(&v, file, BS, output, BS, &got) == ENODATA && got == 0);
+	RANGE_CHECK(apfs_fs_read(&v, file, 0, output, BS, &got) == 0 && got == BS && memcmp(output, content, BS) == 0);
+	RANGE_CHECK(apfs_fs_read(&v, file, 4 * BS, output, BS, &got) == 0 && got == eof - 4 * BS &&
+	    memcmp(output, content + 4 * BS, got) == 0);
+	RANGE_CHECK(stats_match(&v, root, true, 3, 7 * BS, &got) && got == generation);
+	if (keep_partial) {
+		puts("dataless-ranges: durable incomplete ranges and checkpoint recovery passed");
+		result = 0;
+		goto out;
+	}
+
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, BS, BS, BS) == 0);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, file, 3 * BS, 3 * BS, BS) == 0);
+	RANGE_CHECK(apfs_fs_dataless_gap(&v, file, 0, eof, &pos, &len) == 0 && len == 0);
+	pos = 0;
+	RANGE_CHECK(apfs_fs_seek(&v, file, false, &pos) == 0 && pos == eof);
+	RANGE_CHECK(apfs_fs_seek(&v, file, true, &pos) == ENXIO);
+	RANGE_CHECK(apfs_fs_stat(&v, file, &st) == 0 && st.dataless_size == eof && st.size == eof &&
+	    st.alloced == 5 * BS && st.sparse == 0 && (st.bsd_flags & APFS_BSD_DATALESS));
+	RANGE_CHECK(apfs_fs_write(&v, source, 0, "x", 1) == 0);
+	RANGE_CHECK(apfs_fs_read(&v, file, 0, output, eof, &got) == 0 && got == eof && memcmp(output, content, eof) == 0);
+	RANGE_CHECK(apfs_fs_unset_dataless(&v, file, &changed) == 0 && changed);
+	RANGE_CHECK(apfs_fs_dataless_partial(&v, file, &partial) == 0 && !partial);
+	RANGE_CHECK(apfs_fs_share_dataless(&v, source, reset, 0, 0, 2 * BS) == 0);
+	RANGE_CHECK(apfs_fs_truncate(&v, reset, 0) == 0);
+	RANGE_CHECK(apfs_fs_dataless_partial(&v, reset, &partial) == 0 && !partial);
+	RANGE_CHECK(apfs_fs_move_dataless(&v, source, reset, &got) == 0 && got == eof);
+	RANGE_CHECK(apfs_fs_unset_dataless(&v, reset, &changed) == 0 && changed);
+	pos = 0;
+	RANGE_CHECK(apfs_fs_seek(&v, reset, false, &pos) == 0 && pos == 3 * BS);
+	RANGE_CHECK(apfs_fs_seek(&v, reset, true, &pos) == 0 && pos == 4 * BS);
+	RANGE_CHECK(stats_match(&v, root, true, 3, 9 * BS, &got) && got != generation);
+	RANGE_CHECK(apfs_wvol_flush(&v) == 0 && apfs_w_commit(&w) == 0);
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+
+	if (open_w(path, &w) != 0) {
+		return 1;
+	}
+	RANGE_CHECK(apfs_wvol_open(&w, 0, &v) == 0);
+	RANGE_CHECK(apfs_fs_read(&v, file, 0, output, eof, &got) == 0 && got == eof && memcmp(output, content, eof) == 0);
+	RANGE_CHECK(apfs_fs_read(&v, file, eof + 1, output, BS, &got) == 0 && got == 0);
+	RANGE_CHECK(apfs_fs_stat(&v, file, &st) == 0 && !(st.bsd_flags & APFS_DATALESS_FLAGS));
+	RANGE_CHECK(stats_match(&v, root, true, 3, 9 * BS, &got));
+	puts("dataless-ranges: out-of-order backfill, punch and retry, sparse source, checkpoint recovery and publication passed");
+	result = 0;
+out:
+	apfs_wvol_close(&v);
+	apfs_w_close(&w);
+	close(fd_dev);
+	return result;
+#undef RANGE_CHECK
+}
+
 static int
 cmd_dataless_dir(const char *path, bool keep_placeholders)
 {
@@ -2035,6 +2191,10 @@ main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "dataless") == 0) {
 		return cmd_dataless(argv[2]);
+	}
+	if ((argc == 3 || (argc == 4 && strcmp(argv[3], "--keep-partial") == 0)) &&
+	    strcmp(argv[1], "dataless-ranges") == 0) {
+		return cmd_dataless_ranges(argv[2], argc == 4);
 	}
 	if (argc >= 3 && strcmp(argv[1], "dataless-dir") == 0) {
 		bool keep_placeholders = argc == 4 && strcmp(argv[3], "--keep-placeholders") == 0;

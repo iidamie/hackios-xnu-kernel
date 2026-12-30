@@ -59,6 +59,7 @@
 #include <sys/disk.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
+#include <sys/file.h>
 #include <sys/fsctl.h>
 #include <sys/kauth.h>
 #include <sys/mount_internal.h>
@@ -73,6 +74,9 @@
 #include <sys/unistd.h>
 #include <sys/vnode_internal.h>
 #include <sys/xattr.h>
+#if CONFIG_MACF
+#include <security/mac_framework.h>
+#endif
 #include <vfs/vfs_support.h>
 #include <miscfs/apfs/apfs_fsw.h>
 #include <miscfs/apfs/apfs_rw.h>
@@ -152,6 +156,8 @@ struct apfs_rwnode {
 	bool                 n_resolving;  /* regular-file resolver state under rm_nlock */
 	uint32_t             n_resolver_waiters;
 	int                  n_resolver_error;
+	uint64_t             n_resolver_op;
+	off_t                n_resolver_offset, n_resolver_length;
 	char                 n_first_writer[32];
 	uint32_t             n_state;
 	bool                 n_orphan;          /* its last name gone while it had this vnode: purged when that goes */
@@ -498,33 +504,47 @@ rw_data_drop(struct apfs_rwnode *node)
 }
 
 /*
- * Share a request among concurrent faults on this vnode. The resolver may
- * reenter this filesystem, so neither mount lock is held across the upcall.
+ * Share the result only with callers requesting the same operation and range.
+ * Other waiters recheck their own range before sending another upcall.
  */
 static int
-rw_resolve_data(vnode_t vp, uint64_t op)
+rw_resolve_data(vnode_t vp, uint64_t op, off_t offset, off_t length, bool *recheck)
 {
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	int error = 0;
 
+	*recheck = false;
 	lck_mtx_lock(&rm->rm_nlock);
+	while (!node->n_resolving && node->n_resolver_waiters != 0 && error == 0) {
+		error = msleep(&node->n_resolver_waiters, &rm->rm_nlock, PINOD | PCATCH, "apfs-rw-resolved", NULL);
+	}
+	if (error) {
+		lck_mtx_unlock(&rm->rm_nlock);
+		return error;
+	}
 	if (node->n_resolving) {
+		bool same = node->n_resolver_op == op &&
+		    node->n_resolver_offset == offset && node->n_resolver_length == length;
+
 		node->n_resolver_waiters++;
 		while (node->n_resolving && error == 0) {
 			error = msleep(&node->n_resolving, &rm->rm_nlock, PINOD | PCATCH, "apfs-rw-dataless", NULL);
 		}
-		node->n_resolver_waiters--;
-		if (error == 0) {
-			error = node->n_resolver_error;
+		if (--node->n_resolver_waiters == 0) {
+			wakeup(&node->n_resolver_waiters);
 		}
-	} else if (node->n_resolver_waiters != 0) {
-		error = node->n_resolver_error;
+		if (error == 0) {
+			*recheck = !same;
+			error = same ? node->n_resolver_error : 0;
+		}
 	} else if (os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS) {
+		node->n_resolver_op = op;
+		node->n_resolver_offset = offset;
+		node->n_resolver_length = length;
 		node->n_resolving = true;
 		lck_mtx_unlock(&rm->rm_nlock);
-		/* This filesystem publishes the whole file, so request an unknown range. */
-		error = vfs_materialize_file(vp, op, -1, -1);
+		error = vfs_materialize_file(vp, op, offset, length);
 		lck_mtx_lock(&rm->rm_nlock);
 		node->n_resolver_error = error;
 		node->n_resolving = false;
@@ -540,24 +560,42 @@ rw_data_enter(vnode_t vp, uint64_t op, vfs_context_t ctx)
 	struct apfs_rwnode *node = NODE(vp);
 	struct apfs_rwmount *rm = node->n_mount;
 	uint32_t state;
-	int error = rw_data_hold(node, &state);
+	bool recheck;
+	int error;
 
+again:
+	error = rw_data_hold(node, &state);
 	if (error || !(state & RW_DATALESS)) {
 		return error;
 	}
 	/* XNU allows the resolver to fill/truncate its local data stream without recursion. */
 	error = vfs_context_dataless_materialization_is_prevented(ctx);
-	if (error == EJUSTRETURN && (op == NAMESPACE_HANDLER_WRITE_OP || op == NAMESPACE_HANDLER_TRUNCATE_OP)) {
+	if (error == EJUSTRETURN && op == NAMESPACE_HANDLER_TRUNCATE_OP) {
 		return 0;
+	}
+	if (error == EJUSTRETURN && op == NAMESPACE_HANDLER_WRITE_OP) {
+		bool partial;
+
+		rw_lock_shared(rm);
+		error = apfs_fs_dataless_partial(&rm->rm_v, node->n_id, &partial);
+		rw_unlock_shared(rm);
+		if (error == 0 && !partial) {
+			return 0;
+		}
+		rw_data_drop(node);
+		return error ? error : EBUSY;
 	}
 	rw_data_drop(node);
 	if (error != 0) {
 		return error == EJUSTRETURN ? EBADF : error;
 	}
 
-	error = rw_resolve_data(vp, op);
+	error = rw_resolve_data(vp, op, -1, -1, &recheck);
 	if (error != 0) {
 		return error;
+	}
+	if (recheck) {
+		goto again;
 	}
 	if ((error = rw_data_hold(node, &state)) != 0) {
 		return error;
@@ -846,9 +884,17 @@ rw_vget(struct apfs_rwmount *rm, uint64_t id, vnode_t dvp, struct componentname 
 			continue;
 		}
 		lck_mtx_unlock(&rm->rm_nlock);
-		/* a vnode to make: what the inode is (and the node, allocated with no lock held) */
+		/* A partial stream uses direct reads until UNSET makes it visible to UBC. */
+		bool partial = false;
+
 		rw_lock_shared(rm);
 		error = apfs_fs_stat(&rm->rm_v, id, &st);
+		if (error == 0 && vtype_of(st.mode) == VREG && (st.bsd_flags & SF_DATALESS)) {
+			error = apfs_fs_dataless_partial(&rm->rm_v, id, &partial);
+			if (error == 0 && partial) {
+				st.size = 0;
+			}
+		}
 		rw_unlock_shared(rm);
 		if (error != 0) {
 			if (fresh != NULL) {
@@ -1838,11 +1884,95 @@ apfs_rw_setattr(struct vnop_setattr_args *ap)
 
 /* ---- contents ---- */
 
+/*
+ * A page may straddle local and missing blocks. Keep dataless reads out of
+ * UBC so neither a speculative read nor a VM page can cache a missing block.
+ */
+static int
+rw_read_data(vnode_t vp, struct uio *uio, int ioflag, vfs_context_t ctx)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	const user_ssize_t initial = uio_resid(uio);
+	const size_t capacity = MIN((uint64_t)initial, 64 * 1024);
+	const uint64_t bs = rm->rm_w.bs;
+	uint8_t *buf = NULL;
+	uint64_t resolved = UINT64_MAX;
+	int error = 0;
+
+	while (uio_resid(uio) != 0) {
+		uint64_t off = (uint64_t)uio_offset(uio), got = 0, gap = 0, len = 0;
+		uint32_t state;
+		bool recheck;
+
+		if ((error = rw_data_hold(node, &state)) != 0) {
+			break;
+		}
+		if (!(state & RW_DATALESS)) {
+			error = cluster_read(vp, uio, ubc_getsize(vp), ioflag);
+			rw_data_drop(node);
+			break;
+		}
+		if (buf == NULL) {
+			buf = kalloc_data(capacity, Z_WAITOK);
+			if (buf == NULL) {
+				rw_data_drop(node);
+				return ENOMEM;
+			}
+		}
+		rw_lock_shared(rm);
+		error = rm->rm_broken ? EIO : (node->n_gone || node->n_orphan) ? ESTALE :
+		    apfs_fs_read(&rm->rm_v, node->n_id, off, buf, MIN(capacity, (uint64_t)uio_resid(uio)), &got);
+		if (error == ENODATA) {
+			uint64_t end = MIN(off + (uint64_t)uio_resid(uio), (uint64_t)INT64_MAX);
+
+			end = (end + bs - 1) / bs * bs;
+			error = apfs_fs_dataless_gap(&rm->rm_v, node->n_id, off, end - off, &gap, &len);
+		}
+		rw_unlock_shared(rm);
+		rw_data_drop(node);
+		if (error != 0) {
+			break;
+		}
+		if (got != 0) {
+			if ((error = uiomove((caddr_t)buf, (int)got, uio)) != 0) {
+				break;
+			}
+			continue;
+		}
+		if (len == 0) {
+			break; /* EOF */
+		}
+		/* Expand the request to APFS block boundaries, clipped at logical EOF. */
+		len += gap % bs;
+		gap -= gap % bs;
+		if (gap == resolved) {
+			error = ENODATA;
+			break;
+		}
+		error = vfs_context_dataless_materialization_is_prevented(ctx);
+		if (error != 0) {
+			error = error == EJUSTRETURN ? EBADF : error;
+			break;
+		}
+		error = rw_resolve_data(vp, NAMESPACE_HANDLER_READ_OP, (off_t)gap, (off_t)len, &recheck);
+		if (error) {
+			break;
+		}
+		if (!recheck) {
+			resolved = gap;
+		}
+	}
+	if (buf != NULL) {
+		kfree_data(buf, capacity);
+	}
+	return uio_resid(uio) == initial ? error : 0;
+}
+
 static int
 apfs_rw_read(struct vnop_read_args *ap)
 {
 	vnode_t vp = ap->a_vp;
-	int error;
 
 	if (vnode_isdir(vp)) {
 		return EISDIR;
@@ -1853,12 +1983,7 @@ apfs_rw_read(struct vnop_read_args *ap)
 	if (uio_resid(ap->a_uio) == 0) {
 		return 0;
 	}
-	error = rw_data_enter(vp, NAMESPACE_HANDLER_READ_OP, ap->a_context);
-	if (error == 0) {
-		error = cluster_read(vp, ap->a_uio, ubc_getsize(vp), ap->a_ioflag);
-		rw_data_drop(NODE(vp));
-	}
-	return error;
+	return rw_read_data(vp, ap->a_uio, ap->a_ioflag, ap->a_context);
 }
 
 static int
@@ -2362,6 +2487,15 @@ struct rw_apfs_dataless_req {
 	uint64_t address;
 	uint64_t length;
 };
+struct rw_apfs_share_range {
+	int32_t source_fd;
+	uint32_t reserved;
+	uint64_t source_offset, target_offset, length;
+};
+
+_Static_assert(sizeof(struct rw_apfs_share_range) == 32, "23G90 share-range ioctl ABI");
+#define RW_APFSIOC_SHARE_RANGE _IOW('J', 76, struct rw_apfs_share_range)
+
 _Static_assert(sizeof(struct rw_apfs_dataless_req) == 16, "23G90 dataless ioctl ABI");
 
 #define RW_APFSIOC_SET_DATALESS         _IOW('J', 57, struct rw_apfs_dataless_req)
@@ -2526,6 +2660,9 @@ rw_change_dataless(vnode_t vp, vfs_context_t ctx, const struct rw_apfs_dataless_
 	rw_unlock(rm);
 end_transition:
 	if (regular) {
+		if (changed && payload == NULL) {
+			(void)ubc_setsize(vp, (off_t)st.size);
+		}
 		os_atomic_store(&node->n_data_state, state, release);
 	} else if (changed) {
 		cache_purge_negatives(vp);
@@ -2622,6 +2759,210 @@ release_src:
 }
 
 static int
+rw_range_target(vnode_t vp, vfs_context_t ctx)
+{
+	if (vfs_isrdonly(vnode_mount(vp))) {
+		return EROFS;
+	}
+	if (!vnode_isreg(vp)) {
+		return EINVAL;
+	}
+	if (!IOTaskHasEntitlement(vfs_context_task(ctx), "com.apple.private.vfs.dataless-manipulation")) {
+		return EPERM;
+	}
+#if CONFIG_MACF
+	int error = mac_vnode_check_write(ctx, vfs_context_ucred(ctx), vp);
+
+	if (error != 0) {
+		return error;
+	}
+#endif
+	return vnode_authorize(vp, NULLVP, KAUTH_VNODE_WRITE_DATA, ctx);
+}
+
+static int
+rw_range_ready(struct apfs_rwnode *node, uint32_t state)
+{
+	if (!(state & RW_DATALESS)) {
+		return ENOTSUP;
+	}
+	return (state & RW_DATA_MAP_SEEN) || ubc_getsize(node->n_vp) != 0 ||
+	       ubc_is_mapped(node->n_vp, NULL) ? EBUSY : 0;
+}
+
+/* Check after rw_may_change(), which can let go of the mount lock to commit. */
+static int
+rw_range_live(struct apfs_rwnode *node, struct apfs_fs_inode *st, uint32_t forbidden)
+{
+	int error = node->n_gone || node->n_orphan ? ESTALE : apfs_fs_stat(&node->n_mount->rm_v, node->n_id, st);
+
+	return error ? error : (st->bsd_flags & forbidden) ? EPERM : 0;
+}
+
+static int
+rw_punch_dataless(vnode_t vp, vfs_context_t ctx, const fpunchhole_t *req)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	struct apfs_fs_inode st;
+	uint32_t state;
+	int error;
+
+	if (req == NULL || req->fp_flags != 0 || req->reserved != 0 || req->fp_offset < 0 || req->fp_length <= 0) {
+		return EINVAL;
+	}
+	if (!(os_atomic_load(&node->n_data_state, acquire) & RW_DATALESS)) {
+		return ENOTSUP;
+	}
+	if ((error = rw_range_target(vp, ctx)) != 0 || (error = rw_data_transition_start(node, &state)) != 0) {
+		return error;
+	}
+	if ((error = rw_range_ready(node, state)) == 0) {
+		rw_lock(rm);
+		if ((error = rw_may_change(rm, 0)) == 0 &&
+		    (error = rw_range_live(node, &st, IMMUTABLE | APPEND)) == 0) {
+			rw_begin(rm);
+			error = apfs_fs_punch_dataless(&rm->rm_v, node->n_id, req->fp_offset, req->fp_length);
+			if (error == 0 || error == EIO) {
+				map_drop(rm, node);
+				error = rw_changed(rm, error, "punching a dataless range");
+			}
+		}
+		rw_unlock(rm);
+	}
+	os_atomic_store(&node->n_data_state, state, release);
+	return error;
+}
+
+static int
+rw_copy_dataless_range(vnode_t svp, vnode_t dvp, const struct rw_apfs_share_range *req)
+{
+	struct apfs_rwnode *src = NODE(svp), *dst = NODE(dvp);
+	struct apfs_rwmount *rm = dst->n_mount;
+	struct apfs_fs_inode from, to;
+	uint32_t src_state, dst_state;
+	off_t src_size;
+	int error;
+
+	if ((error = rw_data_transition_start(src, &src_state)) != 0) {
+		return error;
+	}
+	if ((error = rw_data_transition_start(dst, &dst_state)) != 0) {
+		goto out_src;
+	}
+	if ((src_state & (RW_DATALESS | RW_DATA_MAP_SEEN)) || ubc_is_mapped(svp, NULL)) {
+		error = EBUSY;
+		goto out_dst;
+	}
+	if ((error = rw_range_ready(dst, dst_state)) != 0) {
+		goto out_dst;
+	}
+	src_size = ubc_getsize(svp);
+	if (req->source_offset > (uint64_t)src_size || req->length > (uint64_t)src_size - req->source_offset) {
+		error = EINVAL;
+		goto out_dst;
+	}
+	if ((error = ubc_msync(svp, 0, src_size, NULL, UBC_PUSHDIRTY | UBC_SYNC)) != 0) {
+		goto out_dst;
+	}
+	rw_lock(rm);
+	if ((error = rw_may_change(rm, (req->length + rm->rm_w.bs - 1) / rm->rm_w.bs)) == 0 &&
+	    (error = rw_range_live(src, &from, 0)) == 0 &&
+	    (error = rw_range_live(dst, &to, IMMUTABLE | APPEND)) == 0) {
+		rw_begin(rm);
+		error = apfs_fs_share_dataless(&rm->rm_v, src->n_id, dst->n_id,
+		    req->source_offset, req->target_offset, req->length);
+		if (error == 0 || error == EIO) {
+			map_drop(rm, dst);
+			error = rw_changed(rm, error, "copying a dataless range");
+		}
+	}
+	rw_unlock(rm);
+out_dst:
+	os_atomic_store(&dst->n_data_state, dst_state, release);
+out_src:
+	os_atomic_store(&src->n_data_state, src_state, release);
+	return error;
+}
+
+static int
+rw_range_source(vnode_t vp, vfs_context_t ctx)
+{
+#if CONFIG_MACF
+	int error = mac_vnode_check_read(ctx, vfs_context_ucred(ctx), vp);
+
+	if (error != 0) {
+		return error;
+	}
+#endif
+	return vnode_authorize(vp, NULLVP, KAUTH_VNODE_READ_DATA, ctx);
+}
+
+static int
+rw_share_dataless(vnode_t dvp, vfs_context_t ctx, const struct rw_apfs_share_range *req)
+{
+	vnode_t svp;
+	uint32_t vid;
+	int error;
+
+	if (req == NULL || req->reserved != 0 || req->length == 0 || req->length > INT64_MAX ||
+	    req->source_offset > INT64_MAX - req->length || req->target_offset > INT64_MAX - req->length ||
+	    vfs_context_proc(ctx) != current_proc()) {
+		return EINVAL;
+	}
+	if (!IOTaskHasEntitlement(vfs_context_task(ctx), "com.apple.private.apfs.share-range")) {
+		return EPERM;
+	}
+	if ((error = rw_range_target(dvp, ctx)) != 0 ||
+	    (error = file_vnode_ext(req->source_fd, &svp, &vid, FREAD)) != 0) {
+		return error;
+	}
+	if ((error = vnode_getwithvid(svp, vid)) == 0) {
+		if (vnode_mount(svp) != vnode_mount(dvp)) {
+			error = EXDEV;
+		} else if (svp == dvp || !vnode_isreg(svp)) {
+			error = EINVAL;
+		} else if ((error = rw_range_source(svp, ctx)) == 0) {
+			error = rw_copy_dataless_range(svp, dvp, req);
+		}
+		vnode_put(svp);
+	}
+	file_drop(req->source_fd);
+	return error;
+}
+
+static int
+rw_seek_data(vnode_t vp, off_t *offset, bool data)
+{
+	struct apfs_rwnode *node = NODE(vp);
+	struct apfs_rwmount *rm = node->n_mount;
+	uint32_t state;
+	uint64_t off;
+	int error;
+
+	if (offset == NULL || *offset < 0 || !vnode_isreg(vp)) {
+		return EINVAL;
+	}
+	if ((error = rw_data_hold(node, &state)) != 0) {
+		return error;
+	}
+	off = (uint64_t)*offset;
+	if (!(state & RW_DATALESS) && ubc_getsize(vp) != 0) {
+		error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+	}
+	if (error == 0) {
+		rw_lock_shared(rm);
+		error = rm->rm_broken ? EIO : apfs_fs_seek(&rm->rm_v, node->n_id, data, &off);
+		rw_unlock_shared(rm);
+	}
+	rw_data_drop(node);
+	if (error == 0) {
+		*offset = (off_t)off;
+	}
+	return error;
+}
+
+static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 {
 	struct apfs_rwnode *node = NODE(ap->a_vp);
@@ -2632,6 +2973,17 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	int error;
 
 	switch (ap->a_command) {
+	case F_PUNCHHOLE:
+		/* fcntl supplies the fpunchhole_t and passes zero here. */
+		if (ap->a_fflag != 0) {
+			return ENOTTY;
+		}
+		return rw_punch_dataless(ap->a_vp, ap->a_context, (const fpunchhole_t *)(const void *)ap->a_data);
+	case RW_APFSIOC_SHARE_RANGE:
+		return rw_share_dataless(ap->a_vp, ap->a_context, (const struct rw_apfs_share_range *)(const void *)ap->a_data);
+	case FSIOC_FIOSEEKHOLE:
+	case FSIOC_FIOSEEKDATA:
+		return rw_seek_data(ap->a_vp, (off_t *)(void *)ap->a_data, ap->a_command == FSIOC_FIOSEEKDATA);
 	case RW_APFSIOC_SET_DATALESS:
 		return ap->a_data == NULL ? EINVAL :
 		    rw_change_dataless(ap->a_vp, ap->a_context, (const struct rw_apfs_dataless_req *)(const void *)ap->a_data);

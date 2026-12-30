@@ -116,6 +116,17 @@ int apfs_fs_set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, 
 int apfs_fs_unset_dataless(struct apfs_wvol *v, uint64_t id, bool *changed);
 /* Move the local data stream of a temporary regular file into an empty placeholder. */
 int apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t *size);
+/* The filesystem-owned marker distinguishes published ranges from full-file staging. */
+#define APFS_FPFS_PARTIAL_XATTR "com.hakios.fpfs.partial"
+int apfs_fs_dataless_partial(struct apfs_wvol *v, uint64_t id, bool *partial);
+int apfs_fs_punch_dataless(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len);
+int apfs_fs_share_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst,
+    uint64_t src_off, uint64_t dst_off, uint64_t len);
+/* Return the first data/hole at or after *OFF, with EOF as the implicit last hole. */
+int apfs_fs_seek(struct apfs_wvol *v, uint64_t id, bool data, uint64_t *off);
+/* The first missing interval within a read, clipped to the logical EOF. Zero length if local. */
+int apfs_fs_dataless_gap(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len,
+    uint64_t *gap, uint64_t *gap_len);
 int apfs_fs_set_sync_root(struct apfs_wvol *v, uint64_t id, bool enabled, bool *changed);
 /* Nearest marked directory along the inode's primary path. Zero if there is none. */
 int apfs_fs_find_sync_root(struct apfs_wvol *v, uint64_t id, bool include_self, uint64_t *root);

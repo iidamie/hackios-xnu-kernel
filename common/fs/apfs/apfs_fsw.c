@@ -1301,6 +1301,128 @@ stream_put_bytes(struct apfs_wvol *v, uint64_t stream, uint64_t off, const uint8
 
 /* ---- a regular file's contents ---- */
 
+static int xattr_remove(struct apfs_wvol *v, uint64_t id, const char *name);
+static int xattr_set(struct apfs_wvol *v, uint64_t id, const char *name, const void *data, uint32_t len, uint16_t flags);
+
+static int
+extent_owned(struct apfs_wvol *v, uint64_t stream, const struct extent *e)
+{
+	struct apfs_j_phys_ext_val ref;
+	uint64_t key = jkey(e->phys, APFS_TYPE_EXTENT);
+	uint32_t len;
+
+	if (e->phys != 0 && (apfs_bt_get(&v->extref, &key, sizeof(key), &ref, sizeof(ref), &len) != 0 ||
+	    len != sizeof(ref) || ref.refcnt != 1 || ref.owning_obj_id != stream ||
+	    (ref.len_and_kind & APFS_PEXT_LEN_MASK) != e->length / v->w->bs)) {
+		return ENOTSUP;
+	}
+	return 0;
+}
+
+/* A run of either local blocks or holes starts at OFF. The tail beyond the local EOF is a hole. */
+static int
+stream_region(struct apfs_wvol *v, uint64_t stream, uint64_t local_eof, uint64_t end,
+    uint64_t off, bool *data, uint64_t *next)
+{
+	struct extent e;
+	int err;
+
+	if (off >= local_eof) {
+		*data = false;
+		*next = end;
+		return 0;
+	}
+	err = extent_at(v, stream, off, &e);
+	if (err != 0) {
+		return err == ENOENT ? EIO : err;
+	}
+	*data = e.phys != 0;
+	*next = MIN(MIN(end, local_eof), e.logical + e.length);
+	return 0;
+}
+
+static int
+stream_seek(struct apfs_wvol *v, uint64_t stream, uint64_t local_eof, uint64_t end,
+    bool data, uint64_t *off)
+{
+	while (*off < end) {
+		bool found_data;
+		uint64_t next;
+		int err = stream_region(v, stream, local_eof, end, *off, &found_data, &next);
+
+		if (err || found_data == data) {
+			return err;
+		}
+		*off = next;
+	}
+	return 0;
+}
+
+static int
+seek_eofs(struct apfs_wvol *v, const struct apfs_fs_inode *st, uint64_t *local_eof, uint64_t *eof)
+{
+	bool partial;
+	int err;
+
+	if (S_TYPE(st->mode) != S_REG) {
+		return EINVAL;
+	}
+	if (!(st->bsd_flags & APFS_BSD_DATALESS)) {
+		*local_eof = *eof = st->size;
+		return 0;
+	}
+	if ((err = apfs_fs_dataless_partial(v, st->id, &partial)) != 0) {
+		return err;
+	}
+	*eof = st->dataless_size;
+	*local_eof = partial ? st->size : 0;
+	return 0;
+}
+
+int
+apfs_fs_seek(struct apfs_wvol *v, uint64_t id, bool data, uint64_t *off)
+{
+	struct apfs_fs_inode st;
+	uint64_t local_eof, eof;
+	int err;
+
+	if ((err = apfs_fs_stat(v, id, &st)) != 0 || (err = seek_eofs(v, &st, &local_eof, &eof)) != 0) {
+		return err;
+	}
+	if (*off >= eof) {
+		return ENXIO;
+	}
+	err = stream_seek(v, st.stream, local_eof, eof, data, off);
+	return err ? err : (data && *off == eof) ? ENXIO : 0;
+}
+
+int
+apfs_fs_dataless_gap(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len,
+    uint64_t *gap, uint64_t *gap_len)
+{
+	struct apfs_fs_inode st;
+	uint64_t local_eof, eof, end, next;
+	int err;
+
+	*gap_len = 0;
+	if ((err = apfs_fs_stat(v, id, &st)) != 0 || (err = seek_eofs(v, &st, &local_eof, &eof)) != 0) {
+		return err;
+	}
+	if (!(st.bsd_flags & APFS_BSD_DATALESS) || off >= eof || len == 0) {
+		return 0;
+	}
+	end = off + MIN(len, eof - off);
+	err = stream_seek(v, st.stream, local_eof, end, false, &off);
+	if (err == 0 && off < end) {
+		*gap = off;
+		next = off;
+		err = stream_seek(v, st.stream, local_eof, end, true, &next);
+		*gap_len = next - off;
+	}
+	return err;
+}
+
+
 static int
 file_stream(struct apfs_wvol *v, struct ino *i, struct stream *s)
 {
@@ -1367,15 +1489,7 @@ apfs_fs_move_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst, uint64_t 
 	}
 	/* The writer owns these extents outright. Validate that before changing their keys. */
 	for (uint32_t k = 0; k < ex.n; k++) {
-		const struct extent *e = &ex.e[k];
-		struct apfs_j_phys_ext_val ref;
-		uint64_t key = jkey(e->phys, APFS_TYPE_EXTENT);
-		uint32_t len;
-
-		if (e->phys != 0 && (apfs_bt_get(&v->extref, &key, 8, &ref, sizeof(ref), &len) != 0 ||
-		    len != sizeof(ref) || ref.refcnt != 1 || ref.owning_obj_id != src ||
-		    (ref.len_and_kind & APFS_PEXT_LEN_MASK) != e->length / v->w->bs)) {
-			err = ENOTSUP;
+		if ((err = extent_owned(v, src, &ex.e[k])) != 0) {
 			goto free_extents;
 		}
 	}
@@ -1418,6 +1532,224 @@ free_extents:
 out:
 	ino_free(v, &to);
 	ino_free(v, &from);
+	return err;
+}
+
+/* Replace the allocated part of an extent by a hole, splitting its physical reference. */
+static int
+punch_extent(struct apfs_wvol *v, struct stream *s, const struct extent *e, uint64_t start, uint64_t end)
+{
+	uint32_t bs = v->w->bs;
+	uint64_t before = start - e->logical, after = e->logical + e->length - end;
+	uint64_t phys = e->phys + before / bs, tail = phys + (end - start) / bs;
+	int err;
+
+	if ((err = extent_owned(v, s->id, e)) != 0 ||
+	    (err = ext_del(v, s->id, e->logical)) != 0 ||
+	    (err = ref_del(v, e->phys)) != 0) {
+		return err;
+	}
+	if (before != 0 && ((err = ext_put(v, s->id, e->logical, before, e->phys)) != 0 ||
+	    (err = ref_put(v, e->phys, before / bs, s->id)) != 0)) {
+		return err;
+	}
+	if (after != 0 && ((err = ext_put(v, s->id, end, after, tail)) != 0 ||
+	    (err = ref_put(v, tail, after / bs, s->id)) != 0)) {
+		return err;
+	}
+	if ((err = ext_put(v, s->id, start, end - start, 0)) == 0) {
+		err = apfs_w_free(v->w, phys, (end - start) / bs);
+	}
+	if (err == 0) {
+		*s->sparse += end - start;
+	}
+	return err;
+}
+
+/* Both operations use aligned starts. Only the final block of the logical file can be short. */
+static int
+partial_target(struct apfs_wvol *v, struct ino *i, struct stream *s, uint64_t off, uint64_t len, bool *partial)
+{
+	uint64_t size = IV(i)->uncompressed_size;
+	uint32_t bs = v->w->bs;
+	int err;
+
+	if (!(IV(i)->bsd_flags & APFS_BSD_DATALESS) || S_TYPE(IV(i)->mode) != S_REG) {
+		return ENOTSUP;
+	}
+	if (len == 0 || off % bs || off >= size || len > size - off ||
+	    (off + len + bs - 1) / bs > APFS_J_FILE_EXTENT_LEN_MASK / bs || (len % bs && len != size - off)) {
+		return EINVAL;
+	}
+	if ((err = file_stream(v, i, s)) != 0 ||
+	    (err = apfs_fs_dataless_partial(v, i->id, partial)) != 0) {
+		return err;
+	}
+	if (s->id != i->id || (!*partial && (i->ds.size != 0 || i->ds.alloced_size != 0))) {
+		return EBUSY;
+	}
+	return 0;
+}
+
+static int
+partial_store(struct apfs_wvol *v, struct ino *i, bool partial, uint64_t old_bytes)
+{
+	const uint8_t version = 1;
+	bool changed;
+	int err;
+
+	if (!partial && (err = xattr_set(v, i->id, APFS_FPFS_PARTIAL_XATTR, &version, sizeof(version),
+	    APFS_XATTR_FILE_SYSTEM_OWNED)) != 0) {
+		return err;
+	}
+	touch(v, i, true);
+	return (err = ino_store(v, i)) != 0 ? err : stats_file_write(v, i, old_bytes, &changed);
+}
+
+int
+apfs_fs_punch_dataless(struct apfs_wvol *v, uint64_t id, uint64_t off, uint64_t len)
+{
+	struct ino i;
+	struct stream s;
+	bool partial;
+	int err = ino_load(v, id, &i);
+
+	if (err != 0) {
+		return err;
+	}
+	if ((err = partial_target(v, &i, &s, off, len, &partial)) == 0) {
+		uint64_t bs = v->w->bs, end = MIN(i.ds.alloced_size, (off + len + bs - 1) / bs * bs);
+		uint64_t old_bytes = ino_data_bytes(&i);
+
+		op_begin(v);
+		while (off < end && err == 0) {
+			struct extent e;
+			uint64_t next;
+
+			if ((err = extent_at(v, s.id, off, &e)) != 0) {
+				break;
+			}
+			next = MIN(end, e.logical + e.length);
+			if (e.phys != 0) {
+				err = punch_extent(v, &s, &e, off, next);
+			}
+			off = next;
+		}
+		if (err == 0 && (!partial || old_bytes != ino_data_bytes(&i))) {
+			err = partial_store(v, &i, partial, old_bytes);
+		}
+		err = op_end(v, err ? EIO : 0);
+	}
+	ino_free(v, &i);
+	return err;
+}
+
+/*
+ * Copy each source block into a freshly allocated destination block. A sparse
+ * source block is resident zero data after the copy. No physical refs are shared.
+ */
+static int
+copy_range(struct apfs_wvol *v, const struct apfs_fs_inode *from, struct stream *to,
+    uint64_t src_off, uint64_t dst_off, uint64_t len, uint8_t *buf)
+{
+	struct apfs_w *w = v->w;
+	uint64_t bs = w->bs, blocks = (len + bs - 1) / bs;
+	struct extent source = {0};
+	int err = stream_extend(v, to, dst_off / bs + blocks);
+
+	while (blocks != 0 && err == 0) {
+		uint64_t phys, run;
+
+		if ((err = stream_fill(v, to, dst_off / bs, blocks, &phys, &run)) != 0) {
+			break;
+		}
+		for (uint64_t i = 0; i < run && err == 0; i++) {
+			if (src_off >= source.logical + source.length &&
+			    (err = extent_at(v, from->stream, src_off, &source)) != 0) {
+				break;
+			}
+			if (source.phys == 0) {
+				memset(buf, 0, bs);
+			} else {
+				uint64_t block = source.phys + (src_off - source.logical) / bs;
+
+				if ((err = w->dev.read(w->dev.ctx, block * bs, buf, bs)) != 0) {
+					break;
+				}
+				if (len < bs) {
+					memset(buf + len, 0, bs - len);
+				}
+			}
+			err = w->dev.write(w->dev.ctx, (phys + i) * bs, buf, bs);
+			src_off += bs;
+			len -= MIN(len, bs);
+		}
+		dst_off += run * bs;
+		blocks -= run;
+	}
+	return err;
+}
+
+int
+apfs_fs_share_dataless(struct apfs_wvol *v, uint64_t src, uint64_t dst,
+    uint64_t src_off, uint64_t dst_off, uint64_t len)
+{
+	struct apfs_fs_inode from;
+	struct ino to;
+	struct stream s;
+	uint8_t *buf;
+	uint64_t bs = v->w->bs, first_data, end, old_bytes;
+	bool partial;
+	int err;
+
+	if (src == dst || src_off % bs) {
+		return EINVAL;
+	}
+	if ((err = apfs_fs_stat(v, src, &from)) != 0) {
+		return err;
+	}
+	if (S_TYPE(from.mode) != S_REG || (from.bsd_flags & APFS_DATALESS_FLAGS) ||
+	    src_off > from.size || len > from.size - src_off || (len % bs && len != from.size - src_off)) {
+		return EINVAL;
+	}
+	if ((err = ino_load(v, dst, &to)) != 0) {
+		return err;
+	}
+	if ((err = partial_target(v, &to, &s, dst_off, len, &partial)) != 0) {
+		goto out;
+	}
+	end = dst_off + len;
+	first_data = dst_off;
+	if ((err = stream_seek(v, s.id, to.ds.size, end, true, &first_data)) != 0) {
+		goto out;
+	}
+	if (first_data != end) {
+		err = EINVAL;
+		goto out;
+	}
+	if ((buf = apfs_alloc(bs)) == NULL) {
+		err = ENOMEM;
+		goto out;
+	}
+	if (apfs_w_space(v->w) < (len + bs - 1) / bs) {
+		apfs_free(buf, bs);
+		err = ENOSPC;
+		goto out;
+	}
+
+	old_bytes = ino_data_bytes(&to);
+	op_begin(v);
+	err = copy_range(v, &from, &s, src_off, dst_off, len, buf);
+	apfs_free(buf, bs);
+	if (err == 0) {
+		to.ds.size = MAX(to.ds.size, end);
+		to.ds.total_bytes_written += len;
+		to.has_ds = true;
+		err = partial_store(v, &to, partial, old_bytes);
+	}
+	err = op_end(v, err ? EIO : 0);
+out:
+	ino_free(v, &to);
 	return err;
 }
 
@@ -1475,6 +1807,15 @@ apfs_fs_map(struct apfs_wvol *v, uint64_t id, uint64_t lblk, uint64_t want, bool
 	if ((err = ino_load(v, id, &i)) != 0) {
 		return op_end(v, err);
 	}
+	if (IV(&i)->bsd_flags & APFS_BSD_DATALESS) {
+		bool partial;
+
+		err = apfs_fs_dataless_partial(v, id, &partial);
+		if (err || partial) {
+			ino_free(v, &i);
+			return op_end(v, err ? err : EINVAL);
+		}
+	}
 	old_bytes = ino_data_bytes(&i);
 	if ((err = file_stream(v, &i, &s)) == 0 && (err = stream_extend(v, &s, lblk + want)) == 0 &&
 	    (err = stream_fill(v, &s, lblk, want, pblk, run)) == 0) {
@@ -1496,6 +1837,7 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 	uint64_t old_bytes;
 	struct stream s;
 	struct ino i;
+	bool partial = false;
 	int err;
 
 	op_begin(v);
@@ -1506,7 +1848,22 @@ resize(struct apfs_wvol *v, uint64_t id, uint64_t size, bool shrink, bool touch_
 	if ((err = file_stream(v, &i, &s)) != 0) {
 		goto out;
 	}
-	if (size > i.ds.size) {
+	if (IV(&i)->bsd_flags & APFS_BSD_DATALESS) {
+		if ((err = apfs_fs_dataless_partial(v, id, &partial)) != 0) {
+			goto out;
+		}
+		if (partial && (!shrink || size != 0)) {
+			err = EINVAL;
+			goto out;
+		}
+	}
+	if (partial) {
+		/* A resolver may intentionally restart using the full-file path. */
+		if ((err = stream_shrink(v, &s, 0)) != 0 ||
+		    (err = xattr_remove(v, id, APFS_FPFS_PARTIAL_XATTR)) != 0) {
+			err = EIO;
+		}
+	} else if (size > i.ds.size) {
 		/* longer: a hole to the new end (past what is allocated already) */
 		err = stream_extend(v, &s, (size + bs - 1) / bs);
 	} else if (size < i.ds.size && shrink) {
@@ -1576,6 +1933,19 @@ apfs_fs_write(struct apfs_wvol *v, uint64_t id, uint64_t off, const void *buf, u
 	if (len == 0) {
 		return 0;
 	}
+	struct apfs_fs_inode st;
+
+	if ((err = apfs_fs_stat(v, id, &st)) != 0) {
+		return err;
+	}
+	if (st.bsd_flags & APFS_BSD_DATALESS) {
+		bool partial;
+
+		err = apfs_fs_dataless_partial(v, id, &partial);
+		if (err || partial) {
+			return err ? err : EINVAL;
+		}
+	}
 	last = (off + len - 1) / bs;
 	op_begin(v);
 	/* blocks where there are none; a new one the write covers only in part is zeroed first (it reads as zeroes) */
@@ -1630,19 +2000,33 @@ int
 apfs_fs_read(struct apfs_wvol *v, uint64_t id, uint64_t off, void *buf, uint64_t len, uint64_t *got)
 {
 	struct apfs_fs_inode st;
+	uint64_t eof;
 	int err;
 
 	*got = 0;
 	if ((err = apfs_fs_stat(v, id, &st)) != 0) {
 		return err;
 	}
+	eof = st.size;
 	if (st.bsd_flags & APFS_BSD_DATALESS) {
-		return ENODATA;
+		uint64_t local_eof, first_hole;
+
+		if ((err = seek_eofs(v, &st, &local_eof, &eof)) != 0) {
+			return err;
+		}
+		if (off < eof && len != 0) {
+			first_hole = off;
+			err = stream_seek(v, st.stream, local_eof, off + MIN(len, eof - off), false, &first_hole);
+			if (err || first_hole == off) {
+				return err ? err : ENODATA;
+			}
+			len = first_hole - off;
+		}
 	}
-	if (off >= st.size) {
+	if (off >= eof || len == 0) {
 		return 0;
 	}
-	len = MIN(len, st.size - off);
+	len = MIN(len, eof - off);
 	if ((err = stream_read(v, st.stream, off, buf, len)) == 0) {
 		*got = len;
 	}
@@ -1871,13 +2255,37 @@ xattr_flags_sync(struct apfs_wvol *v, struct ino *i)
 	return 0;
 }
 
+int
+apfs_fs_dataless_partial(struct apfs_wvol *v, uint64_t id, bool *partial)
+{
+	uint8_t key[XATTR_KEY_MAX], val[5];
+	uint32_t klen = xattr_key(id, APFS_FPFS_PARTIAL_XATTR, key), len;
+	uint16_t flags, size;
+	int err = apfs_bt_get(&v->fs, key, klen, val, sizeof(val), &len);
+
+	*partial = false;
+	if (err != 0) {
+		return err == ENOENT ? 0 : err;
+	}
+	if (len != sizeof(val)) {
+		return EIO;
+	}
+	memcpy(&flags, val, sizeof(flags));
+	memcpy(&size, val + sizeof(flags), sizeof(size));
+	if (flags != (APFS_XATTR_FILE_SYSTEM_OWNED | APFS_XATTR_DATA_EMBEDDED) || size != 1 || val[4] != 1) {
+		return EIO;
+	}
+	*partial = true;
+	return 0;
+}
+
 static int
 xattr_check_mutable(struct apfs_wvol *v, uint64_t id, const char *name)
 {
 	struct apfs_fs_inode st;
 	int err;
 
-	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0 || strcmp(name, APFS_FPFS_PARTIAL_XATTR) == 0) {
 		return EPERM;
 	}
 	if (strcmp(name, APFS_DECMPFS_XATTR_NAME) != 0) {
@@ -2019,7 +2427,7 @@ set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len
 {
 	struct apfs_decmpfs_disk_header header = { 0 };
 	struct ino i;
-	bool regular, setting = payload != NULL;
+	bool regular, partial = false, setting = payload != NULL;
 	int err;
 
 	*changed = false;
@@ -2090,6 +2498,14 @@ set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len
 	} else if (!(IV(&i)->bsd_flags & APFS_BSD_DATALESS)) {
 		err = 0;
 		goto out;
+	} else if (regular) {
+		if ((err = apfs_fs_dataless_partial(v, id, &partial)) != 0) {
+			goto out;
+		}
+		if (partial && (i.ds.size != IV(&i)->uncompressed_size || i.sparse != 0)) {
+			err = ENODATA;
+			goto out;
+		}
 	}
 
 	op_begin(v);
@@ -2103,6 +2519,9 @@ set_dataless(struct apfs_wvol *v, uint64_t id, const void *payload, uint32_t len
 		}
 	} else {
 		err = xattr_remove(v, id, APFS_DECMPFS_XATTR_NAME);
+		if (err == 0 && partial) {
+			err = xattr_remove(v, id, APFS_FPFS_PARTIAL_XATTR);
+		}
 		IV(&i)->bsd_flags &= ~APFS_DATALESS_FLAGS;
 		IV(&i)->internal_flags &= ~APFS_INODE_HAS_UNCOMPRESSED_SIZE;
 		IV(&i)->uncompressed_size = 0;
@@ -2147,7 +2566,7 @@ apfs_fs_getxattr(struct apfs_wvol *v, uint64_t id, const char *name, void *buf, 
 	struct xrec *x;
 	int err;
 
-	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0) {
+	if (strcmp(name, APFS_DIR_STATS_XATTR) == 0 || strcmp(name, APFS_FPFS_PARTIAL_XATTR) == 0) {
 		return ENOATTR_APFS;
 	}
 	if (klen == 0) {
