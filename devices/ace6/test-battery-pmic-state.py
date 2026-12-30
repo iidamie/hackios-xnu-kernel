@@ -40,6 +40,7 @@ struct hakios_battery_state {
 static uint64_t now = 100;
 static unsigned wakeups, sent, query, probes, ufcs_notices;
 static struct ace6_ufcs_pdo mock_pdo;
+static uint64_t mock_ufcs_word;
 static unsigned usbtemp_requests, usbtemp_invalidations;
 static unsigned mode = ACE6_BATTERY_SN28_GENI;
 static int last_probe[4];
@@ -170,6 +171,8 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
     if (!current_error && pending) {
         *sample = (struct ace6_pmic_sample){ .value = reply_value, .typec = reply_typec, .port = reply_port };
         if (query == ACE6_UFCS_PDOS) sample->pdo[0] = mock_pdo;
+        if (query == ACE6_UFCS_EMARK || query == ACE6_UFCS_POWER_INFO)
+            sample->ufcs_words[0] = mock_ufcs_word;
     }
     reply_typec = ACE6_TYPEC_UNKNOWN;
     reply_port = (struct ace6_pmic_typec){ 0 };

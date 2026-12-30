@@ -287,8 +287,12 @@ control requires a confirmed PLQ110 firmware interface.
 
 `--battery-ufcs-probe` selects mode 11. On a qualified 5 V DCP attachment,
 the PMIC worker uses the stock ADSP to identify the adapter, reads device
-info, PDOs and measured adapter output, and checks that the session has
-ended before starting normal DCP AICL. The existing connector protections
-and initial ICL remain active.
-Adapter authentication, cable capability, SC8517 operation, and UFCS power
+info, PDOs, vendor e-marker capability, vendor power data, and measured
+adapter output. The firmware's verify-ready indication and ADSP MOS readback
+are separate observations. A MOS observed active must clear after UFCS exits
+before normal DCP AICL can resume. Existing connector protections and the
+initial ICL remain active.
+
+This profile performs capability discovery at 5 V. Genuine adapter
+authentication, physical SC8517 control, and dynamic UFCS voltage/current
 requests require further integration and device acceptance.

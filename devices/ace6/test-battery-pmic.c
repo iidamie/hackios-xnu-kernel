@@ -67,7 +67,7 @@ static bool
 glink_try_take_their_intent(struct glink_intent_pool *pool, uint32_t size, uint32_t *id)
 {
 	assert(size == ACE6_BATT_BYTES || size == ACE6_PMIC_SUBSCRIBE_BYTES || size == ACE6_OEM_REQ_BYTES ||
-	    size == ACE6_UFCS_PDO_REQ_BYTES);
+	    size == ACE6_UFCS_BUFFER_REQ_BYTES);
 	if (!pool->head || !available) return false;
 	available = false;
 	*id = peer.id;
@@ -523,9 +523,22 @@ make_ufcs_pdo(uint8_t *frame, unsigned index, unsigned min_mv, unsigned max_mv,
 }
 
 static void
+receive_ufcs_buffer(const uint8_t frame[ACE6_UFCS_BUFFER_REPLY_BYTES])
+{
+	for (unsigned offset = 0; offset < ACE6_UFCS_BUFFER_REPLY_BYTES;) {
+		unsigned chunk = ACE6_UFCS_BUFFER_REPLY_BYTES - offset;
+		if (chunk > 32) chunk = 32;
+		memcpy(incoming + 16, frame + offset, chunk);
+		unsigned command = offset ? GLINK_TX_DATA_CONT : GLINK_TX_DATA;
+		offset += chunk;
+		assert(pmic_receive(command, 1, 0, chunk, ACE6_UFCS_BUFFER_REPLY_BYTES - offset));
+	}
+}
+
+static void
 test_ufcs_wire(void)
 {
-	uint8_t frame[ACE6_UFCS_PDO_REPLY_BYTES] = { 0 };
+	uint8_t frame[ACE6_UFCS_BUFFER_REPLY_BYTES] = { 0 };
 	ace6_battery_put(frame, ACE6_BATT_OWNER);
 	ace6_battery_put(frame + 4, ACE6_BATT_REQ_RESP);
 	ace6_battery_put(frame + 8, 0x10005);
@@ -533,22 +546,22 @@ test_ufcs_wire(void)
 	make_ufcs_pdo(frame + 16, 1, 3300, 5000, 500, 6000);
 	make_ufcs_pdo(frame + 24, 2, 5000, 11000, 500, 10950);
 	struct ace6_pmic_sample sample = { 0 };
-	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_VALUE);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_PDOS, frame, sizeof(frame), &sample) == ACE6_BATT_VALUE);
 	assert(sample.value == 2 && sample.pdo[0].index == 1 && sample.pdo[1].index == 2);
 	assert(sample.pdo[0].min_mv == 3300 && sample.pdo[0].max_mv == 5000 && sample.pdo[0].max_ma == 6000);
 	assert(sample.pdo[1].min_mv == 5000 && sample.pdo[1].max_mv == 11000 && sample.pdo[1].max_ma == 10950);
 	assert(sample.pdo[1].min_ma == 500 && sample.pdo[1].step_mv == 20 && sample.pdo[1].step_ma == 50);
-	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame) - 1, &sample) == ACE6_BATT_UNMATCHED);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_PDOS, frame, sizeof(frame) - 1, &sample) == ACE6_BATT_UNMATCHED);
 	ace6_battery_put(frame + 148, 1);
-	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_UNMATCHED);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_PDOS, frame, sizeof(frame), &sample) == ACE6_BATT_UNMATCHED);
 	ace6_battery_put(frame + 148, 0);
 	ace6_battery_put(frame + 144, 17);
-	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_PDOS, frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
 	ace6_battery_put(frame + 144, 136);
-	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_PDOS, frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
 	ace6_battery_put(frame + 144, 128);
 	make_ufcs_pdo(frame + 24, 1, 5000, 11000, 500, 10950);
-	assert(ace6_ufcs_decode_pdo(frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_PDOS, frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
 	assert(sample.value == 2 && sample.pdo[1].index == 2);
 	make_ufcs_pdo(frame + 24, 2, 5000, 11000, 500, 10950);
 
@@ -573,15 +586,61 @@ test_ufcs_wire(void)
 	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_PDO_READY);
 	assert(ace6_adsp_pmic_take_ufcs_notices() == 0);
 	assert(ace6_adsp_pmic_result(&sample) == EAGAIN);
-	for (unsigned offset = 0; offset < sizeof(frame);) {
-		unsigned chunk = sizeof(frame) - offset;
-		if (chunk > 32) chunk = 32;
-		memcpy(message, frame + offset, chunk);
-		unsigned command = offset ? GLINK_TX_DATA_CONT : GLINK_TX_DATA;
-		offset += chunk;
-		assert(pmic_receive(command, 1, 0, chunk, sizeof(frame) - offset));
-	}
+	receive_ufcs_buffer(frame);
 	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 2 && sample.pdo[1].max_ma == 10950);
+
+	available = true;
+	assert(!ace6_adsp_pmic_send(ACE6_UFCS_EMARK));
+	assert(ace6_battery_word(outgoing + 24) == 0x10005 && ace6_battery_word(outgoing + 32) == 2);
+	ace6_battery_put(message, ACE6_BATT_OWNER);
+	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
+	for (unsigned code = 0x75; code <= 0x77; code++) {
+		ace6_battery_put(message + 12, code);
+		assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	}
+	assert(ace6_adsp_pmic_take_ufcs_notices() ==
+	    (ACE6_UFCS_VERIFY_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY));
+	memset(frame + 16, 0, sizeof(frame) - 16);
+	ace6_battery_put(frame + 16, (1100u << 16) | 1200);
+	ace6_battery_put(frame + 20, (2u << 8) | 7);
+	ace6_battery_put(frame + 144, 8);
+	ace6_battery_put(frame + 148, 1); /* A vendor power reply cannot complete an e-marker request. */
+	receive_ufcs_buffer(frame);
+	assert(ace6_adsp_pmic_result(&sample) == EAGAIN);
+	ace6_battery_put(frame + 148, 2);
+	receive_ufcs_buffer(frame);
+	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 1 &&
+	    sample.ufcs_words[0] == ((UINT64_C(0x207) << 32) | (1100u << 16) | 1200));
+
+	available = true;
+	assert(!ace6_adsp_pmic_send(ACE6_UFCS_POWER_INFO));
+	assert(ace6_battery_word(outgoing + 32) == 1);
+	ace6_battery_put(frame + 16, (1100u << 16) | 1095);
+	ace6_battery_put(frame + 20, 8);
+	ace6_battery_put(frame + 144, 16);
+	ace6_battery_put(frame + 148, 1);
+	receive_ufcs_buffer(frame);
+	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 1 &&
+	    sample.ufcs_words[0] == ((UINT64_C(8) << 32) | (1100u << 16) | 1095));
+	ace6_battery_put(frame + 144, 4);
+	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_POWER_INFO, frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
+
+	/* START clears ready events already in the transport, but retains an
+	 * unplug or a newly delivered handshake before the SET reply. */
+	pmic.ufcs_notices = ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED;
+	available = true;
+	assert(!ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1));
+	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_ATTACHMENT_CHANGED);
+	ace6_battery_put(message, ACE6_BATT_OWNER);
+	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
+	ace6_battery_put(message + 12, 0x71);
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	make_set_reply(message, 0x33, 0x36, 0);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(!ace6_adsp_pmic_result(NULL));
+	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_HANDSHAKE);
 
 	uint8_t wire[ACE6_BATT_BYTES];
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 1, wire));
@@ -600,11 +659,17 @@ test_ufcs_wire(void)
 	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 16) == 0x3e);
 	assert(ace6_battery_encode(ACE6_UFCS_SOURCE_HIGH, wire, sizeof(wire)));
 	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 16) == 0x3f);
+	assert(ace6_battery_encode(ACE6_UFCS_ADSP_MOS, wire, sizeof(wire)));
+	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 16) == 0x27);
+	make_reply(ACE6_UFCS_ADSP_MOS, 1, 0, wire);
+	assert(ace6_battery_decode(ACE6_UFCS_ADSP_MOS, wire, sizeof(wire), &sample) == ACE6_BATT_VALUE && sample.value == 1);
+	make_reply(ACE6_UFCS_ADSP_MOS, 2, 0, wire);
+	assert(ace6_battery_decode(ACE6_UFCS_ADSP_MOS, wire, sizeof(wire), &sample) == ACE6_BATT_REJECTED);
 	make_reply(ACE6_UFCS_DEVICE_HIGH, 0x89abcdef, 0, wire);
 	assert(ace6_battery_word(wire + 8) == 0x32 && ace6_battery_word(wire + 12) == 0x3b);
 	assert(ace6_battery_decode(ACE6_UFCS_DEVICE_HIGH, wire, sizeof(wire), &sample) == ACE6_BATT_VALUE);
 	assert((uint32_t)sample.value == 0x89abcdef);
-	puts("UFCS PMIC codec: raw device info, bounded PDO decoding, fragmented replies and interleaved events passed");
+	puts("UFCS PMIC codec: PDOs, cable and vendor power, MOS readback, fragmented replies and interleaved events passed");
 }
 
 int

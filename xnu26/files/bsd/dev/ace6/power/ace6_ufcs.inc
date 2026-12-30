@@ -3,8 +3,16 @@
  * ordinary buck policy retains its initial 5 V limit during the probe. */
 enum {
 	UFCS_EVENT_MS = 120, UFCS_REPLY_MS = 2500,
+	UFCS_EMARK_EVENT_MS = 600, UFCS_POWER_EVENT_MS = 200,
 	UFCS_EXIT_POLLS = 30, UFCS_EXIT_POLL_MS = 20, UFCS_EXIT_SETTLE_MS = 300,
 };
+
+static void
+battery_ufcs_wait_power(uint64_t now)
+{
+	battery.ufcs.phase = BATT_UFCS_WAIT_POWER;
+	battery.ufcs.deadline_ms = now + UFCS_POWER_EVENT_MS;
+}
 
 static void
 battery_ufcs_advance(enum battery_ufcs_phase phase, uint64_t due)
@@ -119,6 +127,24 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    (unsigned)pdo->index, pdo->min_mv, pdo->max_mv, (unsigned)pdo->step_mv,
 				    pdo->min_ma, pdo->max_ma, (unsigned)pdo->step_ma);
 			}
+			ufcs->phase = BATT_UFCS_WAIT_EMARK;
+			ufcs->deadline_ms = now + UFCS_EMARK_EVENT_MS;
+			break;
+		case BATT_UFCS_READ_EMARK: {
+			uint64_t mark = sample.ufcs_words[0];
+			hakios_tl("ace6-battery: UFCS e-marker type=%u version=%u max_mV=%u max_mA=%u\n",
+			    (unsigned)((mark >> 40) & 3), (unsigned)((mark >> 32) & 0xff),
+			    (unsigned)((mark >> 16) & 0xffff) * 10, (unsigned)(mark & 0xffff) * 10);
+			battery_ufcs_wait_power(now);
+			break;
+		}
+		case BATT_UFCS_READ_POWER:
+			for (int32_t i = 0; i < sample.value; i++) {
+				uint64_t info = sample.ufcs_words[i];
+				hakios_tl("ace6-battery: UFCS vendor power index=%u type=%u max_mV=%u max_mA=%u\n",
+				    (unsigned)((info >> 35) & 0x1f), (unsigned)((info >> 32) & 7),
+				    (unsigned)((info >> 16) & 0xffff) * 10, (unsigned)(info & 0xffff) * 10);
+			}
 			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
 			break;
 		case BATT_UFCS_SOURCE_LOW:
@@ -130,14 +156,23 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			 * temperatures offset by 50 C. A zero temperature field
 			 * denotes an unavailable reading. */
 			const uint32_t high = (uint32_t)sample.value;
-			hakios_tl("ace6-battery: UFCS source mV=%u mA=%u usb_C=%d adapter_C=%d (-50 unavailable)\n",
-			    (ufcs->info_low >> 16) * 10, (ufcs->info_low & 0xffff) * 10,
+			const uint32_t mv = (ufcs->info_low >> 16) * 10;
+			const uint32_t ma = (ufcs->info_low & 0xffff) * 10;
+			hakios_tl("ace6-battery: UFCS source mV=%u mA=%u mW=%u usb_C=%d adapter_C=%d (-50 unavailable)\n",
+			    mv, ma, (unsigned)((uint64_t)mv * ma / 1000),
 			    (int)(high & 0xff) - 50, (int)((high >> 8) & 0xff) - 50);
-			return battery_ufcs_end(now, 0);
+			battery_ufcs_advance(BATT_UFCS_READ_ADSP_MOS, now);
+			break;
 		}
+		case BATT_UFCS_READ_ADSP_MOS:
+			ufcs->mos_active = sample.value != 0;
+			hakios_tl("ace6-battery: UFCS ADSP MOS=%d verify_ready=%u\n",
+			    sample.value, (unsigned)((ufcs->notices & ACE6_UFCS_VERIFY_READY) != 0));
+			return battery_ufcs_end(now, 0);
 		case BATT_UFCS_EXIT_CHECK:
 			if (sample.value == 0) {
-				battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now + UFCS_EXIT_SETTLE_MS);
+				battery_ufcs_advance(ufcs->mos_active ? BATT_UFCS_EXIT_MOS : BATT_UFCS_RELEASE_DPDM,
+				    now + UFCS_EXIT_SETTLE_MS);
 			} else if (!ufcs->exit_sent) {
 				battery_ufcs_advance(BATT_UFCS_EXIT, now);
 			} else if (++ufcs->exit_polls == UFCS_EXIT_POLLS) {
@@ -149,6 +184,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		case BATT_UFCS_EXIT:
 			ufcs->exit_sent = true;
 			battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, now);
+			break;
+		case BATT_UFCS_EXIT_MOS:
+			/* If the firmware enabled MOS during negotiation, keep
+			 * the buck path at its initial limit until it drops. */
+			if (sample.value != 0) return battery_ufcs_end(now, EBUSY);
+			ufcs->mos_active = false;
+			battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
 			break;
 		case BATT_UFCS_RELEASE_DPDM:
 			ufcs->owns_session = false;
@@ -175,6 +217,22 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return now < ufcs->deadline_ms ? 10 : battery_ufcs_end(now, ETIMEDOUT);
 		battery_ufcs_advance(BATT_UFCS_READ_PDO, now);
 	}
+	if (ufcs->phase == BATT_UFCS_WAIT_EMARK) {
+		if (ufcs->notices & ACE6_UFCS_EMARK_READY)
+			battery_ufcs_advance(BATT_UFCS_READ_EMARK, now);
+		else if (now < ufcs->deadline_ms)
+			return 10;
+		else
+			battery_ufcs_wait_power(now);
+	}
+	if (ufcs->phase == BATT_UFCS_WAIT_POWER) {
+		if (ufcs->notices & ACE6_UFCS_VENDOR_POWER_READY)
+			battery_ufcs_advance(BATT_UFCS_READ_POWER, now);
+		else if (now < ufcs->deadline_ms)
+			return 10;
+		else
+			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
+	}
 	if (now < ufcs->due_ms) return 10;
 	int error;
 	switch (ufcs->phase) {
@@ -190,11 +248,21 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		error = ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1);
 		if (!error) {
 			ufcs->owns_session = true;
-			ufcs->notices &= ~(ACE6_UFCS_HANDSHAKE | ACE6_UFCS_PDO_READY);
+			ufcs->notices &= ~ACE6_UFCS_SESSION_READY;
 		}
 		break;
 	case BATT_UFCS_READ_PDO:
 		error = ace6_adsp_pmic_send(ACE6_UFCS_PDOS);
+		break;
+	case BATT_UFCS_READ_EMARK:
+		error = ace6_adsp_pmic_send(ACE6_UFCS_EMARK);
+		break;
+	case BATT_UFCS_READ_POWER:
+		error = ace6_adsp_pmic_send(ACE6_UFCS_POWER_INFO);
+		break;
+	case BATT_UFCS_READ_ADSP_MOS:
+	case BATT_UFCS_EXIT_MOS:
+		error = ace6_adsp_pmic_send(ACE6_UFCS_ADSP_MOS);
 		break;
 	case BATT_UFCS_DEVICE_LOW:
 	case BATT_UFCS_DEVICE_HIGH:

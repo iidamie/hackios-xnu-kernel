@@ -101,8 +101,8 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
 			if (!pmic.set_deadline) {
-				pmic.reply = pmic.pending_id == ACE6_UFCS_PDOS ?
-				    ace6_ufcs_decode_pdo(frame->data, total, &pmic.sample) :
+				pmic.reply = ace6_battery_ufcs_buffer(pmic.pending_id) ?
+				    ace6_ufcs_decode_buffer(pmic.pending_id, frame->data, total, &pmic.sample) :
 				    ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.sample);
 			} else if (now_us() < pmic.set_deadline) {
 				pmic.reply = ace6_pmic_decode_control(pmic.pending_id, frame->data, total);
@@ -205,6 +205,7 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 			pmic.pending_id = id;
 			pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
 			pmic.reply = ACE6_BATT_UNMATCHED;
+			if (set && id == ACE6_PMIC_UFCS_START) pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
 			error = 0;
 		} else if (pmic.advertised) {
 			uint64_t now = now_us();
@@ -222,9 +223,9 @@ int
 ace6_adsp_pmic_send(unsigned query)
 {
 	uint8_t data[ACE6_BATT_BYTES];
-	if (query == ACE6_UFCS_PDOS) {
-		ace6_ufcs_encode_pdo(data);
-		return pmic_send_request(query, data, ACE6_UFCS_PDO_REQ_BYTES, false);
+	if (ace6_battery_ufcs_buffer(query)) {
+		ace6_ufcs_encode_buffer(query, data);
+		return pmic_send_request(query, data, ACE6_UFCS_BUFFER_REQ_BYTES, false);
 	}
 	if (!ace6_battery_encode(query, data, sizeof(data))) return EINVAL;
 	return pmic_send_request(query, data, ace6_battery_request_bytes(query), false);
