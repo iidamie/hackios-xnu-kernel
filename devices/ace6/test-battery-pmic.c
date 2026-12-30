@@ -626,12 +626,24 @@ test_ufcs_wire(void)
 	ace6_battery_put(frame + 144, 4);
 	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_POWER_INFO, frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
 
-	/* START clears ready events already in the transport, but retains an
-	 * unplug or a newly delivered handshake before the SET reply. */
+	/* Cancellation under the transport lock sends neither START nor
+	 * DP/DM writes to an attachment that changed after preflight. */
 	pmic.ufcs_notices = ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED;
 	available = true;
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == ECANCELED);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PREPARE_DPDM, 0) == ECANCELED);
+	assert(available && !pmic.pending);
+	assert(ace6_adsp_pmic_take_ufcs_notices() ==
+	    (ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED));
+	pmic.ufcs_notices = ACE6_UFCS_FIRMWARE_EXIT;
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == ECANCELED);
+	assert(available && !pmic.pending);
+	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_FIRMWARE_EXIT);
+
+	/* A new START drops old ready events but preserves a new handshake. */
+	pmic.ufcs_notices = ACE6_UFCS_SESSION_READY;
 	assert(!ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1));
-	assert(ace6_adsp_pmic_take_ufcs_notices() == ACE6_UFCS_ATTACHMENT_CHANGED);
+	assert(ace6_adsp_pmic_take_ufcs_notices() == 0);
 	ace6_battery_put(message, ACE6_BATT_OWNER);
 	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
 	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);

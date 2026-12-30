@@ -194,6 +194,15 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 	} else if (!pmic.open_sent) {
 		pmic.open_sent = glink_send_open(PMIC_CID, PMIC_CHANNEL);
 	} else if (pmic.opened && pmic.remote && !pmic.pending) {
+		/* An attachment event can arrive after the worker checked the
+		 * notices. Check again before submitting START or switching DP/DM. */
+		unsigned cancelled_by = 0;
+		if (set && id == ACE6_PMIC_UFCS_START) cancelled_by = ACE6_UFCS_SESSION_ABORT;
+		if (set && id == ACE6_PMIC_UFCS_PREPARE_DPDM) cancelled_by = ACE6_UFCS_ATTACHMENT_CHANGED;
+		if (pmic.ufcs_notices & cancelled_by) {
+			lck_mtx_unlock(&glink_rx_lock);
+			return ECANCELED;
+		}
 		while (pmic.advertised < PMIC_INITIAL_INTENTS && pmic_advertise_intent()) {}
 		if (pmic.advertised && pmic.subscribe_usb && !pmic.subscribed) {
 			uint8_t subscription[ACE6_PMIC_SUBSCRIBE_BYTES];

@@ -49,6 +49,10 @@ battery_ufcs_end(uint64_t now, int error)
 		battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, retry ? now + BATT_PERIOD_MS : now);
 		return UFCS_EXIT_POLL_MS;
 	}
+	if (ufcs->foreign_session) {
+		battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
+		return UFCS_EXIT_POLL_MS;
+	}
 	ufcs->phase = BATT_UFCS_IDLE;
 	battery_restart(now);
 	return 0;
@@ -66,8 +70,14 @@ static bool
 battery_ufcs_attachment_ok(uint64_t now)
 {
 	battery.ufcs.notices |= ace6_adsp_pmic_take_ufcs_notices();
-	return battery_check_notice() && !(battery.ufcs.notices &
-	    (ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_FIRMWARE_EXIT)) && battery_ufcs_safe(now);
+	return battery_check_notice() && !(battery.ufcs.notices & ACE6_UFCS_SESSION_ABORT) && battery_ufcs_safe(now);
+}
+
+static void
+battery_ufcs_read_exit_input(uint64_t now)
+{
+	battery.ufcs.notices &= ~ACE6_UFCS_ATTACHMENT_CHANGED;
+	battery_ufcs_advance(BATT_UFCS_EXIT_INPUT, now);
 }
 
 static unsigned
@@ -77,8 +87,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	bool connected = battery_check_notice();
 	ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices();
 	bool exiting = ufcs->phase >= BATT_UFCS_EXIT_CHECK;
-	bool abort_probe = !exiting && (stopping || (!ufcs->foreign_session && (!connected || !battery_ufcs_safe(now) ||
-	    (ufcs->notices & (ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_FIRMWARE_EXIT)))));
+	bool abort_probe = !exiting && !ufcs->foreign_session &&
+	    (stopping || !connected || !battery_ufcs_safe(now) || (ufcs->notices & ACE6_UFCS_SESSION_ABORT));
 	bool set = ufcs->phase == BATT_UFCS_DPDM || ufcs->phase == BATT_UFCS_START ||
 	    ufcs->phase == BATT_UFCS_EXIT || ufcs->phase == BATT_UFCS_RELEASE_DPDM;
 	if (ufcs->waiting) {
@@ -88,25 +98,35 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		ufcs->waiting = false;
 		if (error) {
 			if (error != EPROTO) ace6_adsp_pmic_reconnect();
-			if (ufcs->foreign_session && !stopping) {
-				battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
-				return UFCS_EXIT_POLL_MS;
+			if (ufcs->phase == BATT_UFCS_CHECK_IDLE || ufcs->phase == BATT_UFCS_CHECK_MOS) {
+				/* Missing readback cannot establish that the buck path
+				 * is free to resume on this attachment. */
+				ufcs->foreign_session = true;
 			}
 			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 		}
-		if (abort_probe) {
+		if (ufcs->phase >= BATT_UFCS_EXIT_INPUT && (ufcs->notices & ACE6_UFCS_ATTACHMENT_CHANGED))
+			return battery_ufcs_end(now, ECANCELED);
+		if (abort_probe && ufcs->phase != BATT_UFCS_CHECK_IDLE && ufcs->phase != BATT_UFCS_CHECK_MOS) {
 			/* Acknowledged START can still be establishing the session. */
 			return battery_ufcs_end(ufcs->phase == BATT_UFCS_START ? now + UFCS_EVENT_MS : now, ECANCELED);
 		}
 		switch (ufcs->phase) {
-		case BATT_UFCS_CHECK_IDLE: {
+		case BATT_UFCS_CHECK_IDLE:
 			if (sample.value != 0) {
 				/* Keep the buck path at its initial limit while an
 				 * existing firmware session still owns DP/DM. */
 				if (!ufcs->foreign_session) hakios_tl("ace6-battery: UFCS already active in firmware\n");
 				ufcs->foreign_session = true;
 				battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
-				break;
+			} else {
+				battery_ufcs_advance(BATT_UFCS_CHECK_MOS, now);
+			}
+			break;
+		case BATT_UFCS_CHECK_MOS: {
+			if (sample.value != 0) {
+				ufcs->foreign_session = true;
+				return battery_ufcs_end(now, EBUSY);
 			}
 			bool pump_active;
 			int pump_error = ace6_sc8517_read_enabled(&pump_active);
@@ -117,8 +137,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				break;
 			}
 			now = battery_now_ms();
-			if (ufcs->foreign_session) return battery_ufcs_end(now, 0);
-			if (!battery_ufcs_attachment_ok(now)) return battery_ufcs_end(now, ECANCELED);
+			if (ufcs->foreign_session) {
+				battery_ufcs_read_exit_input(now);
+				break;
+			}
+			if (abort_probe || !battery_ufcs_attachment_ok(now))
+				return battery_ufcs_end(now, ECANCELED);
 			battery_ufcs_advance(BATT_UFCS_DPDM, now);
 			break;
 		}
@@ -224,6 +248,25 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			if (sample.value != 0) return battery_ufcs_end(now, EBUSY);
 			battery_ufcs_advance(BATT_UFCS_EXIT_PUMP, now);
 			break;
+		case BATT_UFCS_EXIT_INPUT:
+			ufcs->exit_input_present = sample.value != 0;
+			battery_ufcs_advance(BATT_UFCS_EXIT_VBUS, now);
+			break;
+		case BATT_UFCS_EXIT_VBUS:
+			/* The buck policy accepts 4.3-5.5 V. A missing or low
+			 * measurement is unsafe while physical input is present. */
+			if (sample.value < 0 || sample.value > 5500000 ||
+			    (ufcs->exit_input_present && sample.value < 4300000)) {
+				hakios_tl("ace6-battery: UFCS exit input=%u VBUS_uV=%d\n",
+				    (unsigned)ufcs->exit_input_present, sample.value);
+				return battery_ufcs_end(now, EBUSY);
+			}
+			if (ufcs->foreign_session) {
+				ufcs->foreign_session = false;
+				return battery_ufcs_end(now, 0);
+			}
+			battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
+			break;
 		case BATT_UFCS_RELEASE_DPDM:
 			ufcs->owns_session = false;
 			hakios_tl("ace6-battery: UFCS exit confirmed by ADSP\n");
@@ -234,7 +277,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	}
 	if (!stopping && !battery.protection.applied && ace6_usbtemp_snapshot().trip &&
 	    battery_start_usb_protection(false)) return 10;
-	if (abort_probe) {
+	if (abort_probe && ufcs->phase != BATT_UFCS_CHECK_MOS) {
 		uint64_t due = ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE ? ufcs->deadline_ms : now;
 		return battery_ufcs_end(due, ECANCELED);
 	}
@@ -271,8 +314,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		int pump_error = ace6_sc8517_read_enabled(&pump_active);
 		if (pump_error || pump_active) return battery_ufcs_end(now, pump_error ? pump_error : EBUSY);
 		hakios_tl("ace6-battery: SC8517 output disabled\n");
-		battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
+		battery_ufcs_read_exit_input(now);
 	}
+	if (ufcs->phase >= BATT_UFCS_EXIT_INPUT && (ufcs->notices & ACE6_UFCS_ATTACHMENT_CHANGED))
+		return battery_ufcs_end(now, ECANCELED);
 	int error;
 	switch (ufcs->phase) {
 	case BATT_UFCS_CHECK_IDLE:
@@ -300,8 +345,15 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		error = ace6_adsp_pmic_send(ACE6_UFCS_POWER_INFO);
 		break;
 	case BATT_UFCS_READ_ADSP_MOS:
+	case BATT_UFCS_CHECK_MOS:
 	case BATT_UFCS_EXIT_MOS:
 		error = ace6_adsp_pmic_send(ACE6_UFCS_ADSP_MOS);
+		break;
+	case BATT_UFCS_EXIT_INPUT:
+		error = ace6_adsp_pmic_send(ACE6_USB_IN_STATUS);
+		break;
+	case BATT_UFCS_EXIT_VBUS:
+		error = ace6_adsp_pmic_send(ACE6_USB_VOLTAGE);
 		break;
 	case BATT_UFCS_DEVICE_LOW:
 	case BATT_UFCS_DEVICE_HIGH:
@@ -320,9 +372,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		return battery_ufcs_end(now, EPROTO);
 	}
 	if (error == EAGAIN && now < ufcs->deadline_ms) return 10;
-	if (error && ufcs->foreign_session && !stopping) {
-		battery_ufcs_advance(BATT_UFCS_CHECK_IDLE, now + BATT_PERIOD_MS);
-		return UFCS_EXIT_POLL_MS;
+	if (error && (ufcs->phase == BATT_UFCS_CHECK_IDLE || ufcs->phase == BATT_UFCS_CHECK_MOS)) {
+		ufcs->foreign_session = true;
 	}
 	if (error) return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 	ufcs->waiting = true;
