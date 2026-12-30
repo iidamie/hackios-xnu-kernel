@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 import plistlib
 import runpy
+import struct
 import tempfile
 
 
 BOARD = Path(__file__).resolve().parent
 CACHE = 'System/Library/xpc/launchd.plist'
 VERSION = 'System/Library/CoreServices/SystemVersion.plist'
+PROFILE_VERSION = 2
 GROUPS = {
     'clock': ('timed',),
     'account': ('accountsd', 'akd', 'appleaccountd'),
@@ -27,6 +29,28 @@ OBSERVE_ONLY = (
     'duetexpertd', 'runningboardd', 'cloudsettingssyncagent', 'mobile.keybagd',
     'backupd', 'mobileassetd',
 )
+NATIVE_DEPENDENCIES = {
+    'account': {
+        'notifyd': 'com.apple.system.notification_center',
+        'securityd': 'com.apple.securityd',
+        'timed': 'com.apple.timed.xpc',
+        'trustd': 'com.apple.trustd',
+    },
+    'store': {
+        'accountsd': 'com.apple.accountsd.accountmanager',
+        'configd': 'com.apple.SystemConfiguration.DNSConfiguration',
+        'fairplayd.H2': 'com.apple.fairplayd.xpc',
+        'lsd': 'com.apple.lsd.installation',
+        'mDNSResponder.reloaded': 'com.apple.dnssd.service',
+        'mobile.installd': 'com.apple.mobile.installd',
+        'securityd': 'com.apple.securityd',
+        'trustd': 'com.apple.trustd',
+    },
+}
+JOB_IDENTITY = ('Label', 'Program', 'ProgramArguments', 'MachServices', 'UserName', 'GroupName',
+                'Disabled', 'SandboxProfile', '_SandboxProfile')
+AUTHKIT_EXTENSIONS = ('AKSecondFactorAlert', 'AKSecondFactorEntryAlert')
+STORE_STARTUP = {'amsaccountsd': 'RunAtLoad', 'itunesstored': 'KeepAlive'}
 TRIGGERS = ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval',
             'WatchPaths', 'QueueDirectories', 'StartOnMount', 'LaunchEvents')
 ON_DEMAND = frozenset(GROUPS['icloud'] + GROUPS['drive'])
@@ -71,7 +95,7 @@ def matches_system(original, volume, job):
     return read_file(volume, path) == (original / path.lstrip('/')).read_bytes()
 
 
-def launch_triggers(name, stock):
+def launch_triggers(name, stock, profile_version):
     if name in ON_DEMAND:
         # CloudKit and Drive piggyback on existing Mach services. Keep periodic
         # maintenance out of the first qualification payload.
@@ -87,10 +111,90 @@ def launch_triggers(name, stock):
         selected['QueueDirectories'] = stock['QueueDirectories']
     if name == 'installcoordinationd':
         selected['KeepAlive'] = stock['KeepAlive']
+    if profile_version >= 2 and name in STORE_STARTUP:
+        key = STORE_STARTUP[name]
+        selected[key] = stock[key]
     return selected
 
 
-def stage(jobs, original, volume, groups):
+def check_registration(jobs, path, stock, endpoint=None, *, source='launchd'):
+    label = stock['Label']
+    endpoints = stock.get('MachServices', {})
+    if not endpoints or stock.get('Disabled', False) or (endpoint is not None and endpoint not in endpoints):
+        raise ValueError(f'No enabled stock Mach services for {label}')
+    for other_path, other in jobs.items():
+        if other_path != path and (label == other.get('Label')
+                                   or endpoints.keys() & other.get('MachServices', {}).keys()):
+            raise ValueError(f'Conflicting {source} registration for {label} at {other_path}')
+
+
+def check_identity(current, stock):
+    for key in JOB_IDENTITY:
+        if current.get(key) != stock.get(key):
+            raise ValueError(f"Unexpected {key} for {stock['Label']}")
+
+
+def verify_dependencies(jobs, original, volume, groups):
+    endpoints = {}
+    for group in groups:
+        endpoints.update(NATIVE_DEPENDENCIES.get(group, {}))
+    if not endpoints:
+        return []
+    stock = stock_jobs(original, volume, endpoints)
+    for label, (path, job) in stock.items():
+        if path not in jobs:
+            raise ValueError(f'Missing native service dependency: {label}')
+        if not matches_system(original, volume, job):
+            raise ValueError(f'System executable differs from 23G90: {label}')
+        check_identity(jobs[path], job)
+        check_registration(jobs, path, job, endpoints[label.removeprefix('com.apple.')])
+    return sorted(stock)
+
+
+def verify_bundle(original, volume, path, executable_name, identifier, *, reference_optional=False):
+    info = plistlib.loads(read_file(volume, f'{path}/Info.plist'))
+    if (info.get('CFBundleIdentifier'), info.get('CFBundleExecutable')) != (identifier, executable_name):
+        raise ValueError(f'Unexpected identity for native bundle: {path}')
+    executable_path = f'{path}/{executable_name}'
+    entry = volume.lookup(executable_path)
+    if not entry:
+        raise ValueError(f'Missing native bundle executable: {executable_path}')
+    inode = volume.inode(entry[0])
+    if not inode.is_reg:
+        raise ValueError(f'Native bundle executable is not a regular file: {executable_path}')
+    data = inode.contents()
+    if len(data) < 32:
+        raise ValueError(f'Invalid native bundle executable: {executable_path}')
+    magic, cpu, _, filetype = struct.unpack_from('<4I', data)
+    if (magic, cpu, filetype) != (0xfeedfacf, 0x0100000c, 2):
+        raise ValueError(f'Expected an arm64 Mach-O executable: {executable_path}')
+    reference = original / executable_path.lstrip('/')
+    if reference_optional and not reference.is_file():
+        return 'System03'
+    if not reference.is_file() or reference.read_bytes() != data:
+        raise ValueError(f'Native bundle executable differs from 23G90: {executable_path}')
+    return '23G90 rootfs'
+
+
+def verify_native_ui(original, volume, cache, groups):
+    bundles = {}
+    if 'account' in groups:
+        for name in ('Preferences', 'AppleIDSetupUIService', 'AuthKitUIService'):
+            bundles[name] = verify_bundle(original, volume, f'/Applications/{name}.app', name,
+                                          f'com.apple.{name}')
+        stock_extensions = plistlib.loads((original / CACHE).read_bytes())['AppExtensions']
+        for name in AUTHKIT_EXTENSIONS:
+            path = f'/System/Library/PrivateFrameworks/AuthKitUI.framework/PlugIns/{name}.appex'
+            if path not in stock_extensions or cache.get('AppExtensions', {}).get(path) != stock_extensions[path]:
+                raise ValueError(f'Missing or altered AuthKit extension registration: {name}')
+            bundles[name] = verify_bundle(original, volume, path, name, f'com.apple.AuthKitUI.{name}')
+    if 'store' in groups:
+        bundles['AppStore'] = verify_bundle(original, volume, '/Applications/AppStore.app', 'AppStore',
+                                            'com.apple.AppStore', reference_optional=True)
+    return bundles
+
+
+def stage(jobs, original, volume, groups, *, profile_version=PROFILE_VERSION):
     """Validate the whole selection before changing any jobs in the cache."""
     names = {name for group in groups for name in GROUPS[group]}
     selected = stock_jobs(original, volume, names)
@@ -99,45 +203,37 @@ def stage(jobs, original, volume, groups):
         name = label.removeprefix('com.apple.')
         if not matches_system(original, volume, stock):
             raise ValueError(f'System executable differs from 23G90: {label}')
-        endpoints = stock.get('MachServices', {})
-        if not endpoints or stock.get('Disabled', False):
-            raise ValueError(f'No enabled stock Mach services for {label}')
-        for other_path, other in {**jobs, **updates}.items():
-            if path == other_path:
-                continue
-            if label == other.get('Label') or endpoints.keys() & other.get('MachServices', {}).keys():
-                raise ValueError(f'Conflicting launchd registration for {label} at {other_path}')
+        check_registration({**jobs, **updates}, path, stock)
 
         current = jobs.get(path)
         if current is None:
             if name not in RESTORE_MISSING:
                 raise ValueError(f'Missing base launchd job: {label}')
             current = stock
-        for key in ('Label', 'Program', 'ProgramArguments', 'MachServices', 'UserName', 'Disabled'):
-            if current.get(key) != stock.get(key):
-                raise ValueError(f'Unexpected {key} for {label}')
+        check_identity(current, stock)
 
         # Keep the Ace 6 job metadata and native endpoints while changing its schedule.
         job = {key: value for key, value in current.items() if key not in TRIGGERS}
-        job.update(launch_triggers(name, stock))
+        job.update(launch_triggers(name, stock, profile_version))
         updates[path] = job
+    if profile_version >= 2:
+        verify_dependencies({**jobs, **updates}, original, volume, groups)
     jobs.update(updates)
 
 
-def verify_jobs(original, volume, base, active, groups, stock):
+def verify_jobs(original, volume, base, active, groups, stock, *, profile_version=PROFILE_VERSION):
     """Compare all profile-controlled jobs to a fresh staging of the System cache."""
     expected = base.copy()
-    stage(expected, original, volume, groups)
+    stage(expected, original, volume, groups, profile_version=profile_version)
     managed = {'com.apple.' + name for names in GROUPS.values() for name in names}
     for label in sorted(managed):
         path, job = stock[label]
         if active.get(path) != expected.get(path):
             raise ValueError(f'Packaged job differs from staged {label}')
-        for other_path, other in active.items():
-            if other_path != path and (
-                    other.get('Label') == label or
-                    path in expected and job['MachServices'].keys() & other.get('MachServices', {}).keys()):
-                raise ValueError(f'Conflicting packaged registration for {label} at {other_path}')
+        if path in expected:
+            check_registration(active, path, job, source='packaged')
+        elif any(other.get('Label') == label for other in active.values()):
+            raise ValueError(f'Unexpected packaged registration for {label}')
 
 
 def audit(original, system, payload, *, verify=False, expected_groups=None, expected_kernel=None):
@@ -147,7 +243,10 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
     verify = verify or expected_groups is not None or expected_kernel is not None
     manifest = json.loads(payload.with_suffix('.xnup.json').read_bytes())
     groups = manifest.get('apple_services', [])
+    profile_version = manifest.get('apple_services_profile_version', 1)
     if verify:
+        if type(profile_version) is not int or profile_version not in (1, PROFILE_VERSION):
+            raise ValueError('Unsupported Apple service profile version')
         if not isinstance(groups, list) or any(not isinstance(group, str) or group not in GROUPS
                                                for group in groups):
             raise ValueError('Invalid Apple service groups in XNUP manifest')
@@ -183,7 +282,8 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
         try:
             aux = helpers['pick_volume'](container, 'Hakios')
             cache = read_file(aux, 'xpc/launchd.plist')
-            ram = plistlib.loads(cache)['LaunchDaemons']
+            ram_cache = plistlib.loads(cache)
+            ram = ram_cache['LaunchDaemons']
         finally:
             container.close()
 
@@ -193,8 +293,14 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
         base = plistlib.loads(read_file(volume, CACHE))['LaunchDaemons']
         names = set(OBSERVE_ONLY).union(*GROUPS.values())
         selected = stock_jobs(original, volume, names)
+        native = {}
         if verify:
-            verify_jobs(original, volume, base, ram, groups, selected)
+            verify_jobs(original, volume, base, ram, groups, selected, profile_version=profile_version)
+            if profile_version >= 2 and set(groups) & NATIVE_DEPENDENCIES.keys():
+                native = {
+                    'dependencies': verify_dependencies(ram, original, volume, groups),
+                    'bundles': verify_native_ui(original, volume, ram_cache, groups),
+                }
         rows = {}
         for label, (path, stock) in sorted(selected.items()):
             active = ram.get(path, {})
@@ -205,7 +311,8 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
                 'mach_matches': path in ram and active.get('MachServices') == stock.get('MachServices'),
                 'different_triggers': [key for key in TRIGGERS if active.get(key) != stock.get(key)],
             }
-        return {'build': '23G90', 'apple_services': groups, 'verified': verify,
+        return {'build': '23G90', 'apple_services': groups, 'profile_version': profile_version,
+                'verified': verify, 'native_account_store': native,
                 'kernel_sha256': kernel_digest,
                 'system_jobs': len(base), 'auxiliary_jobs': len(ram),
                 'cache_sha256': hashlib.sha256(cache).hexdigest(), 'services': rows}

@@ -406,6 +406,7 @@ def stage_job_cache(system, tree, original, tap_args=None, wifi=False, wifi_test
                 if ipa:
                     ipa['add_job'](jobs)
                 if apple_services:
+                    APPLE_SERVICES['verify_native_ui'](original, volume, cache, apple_services)
                     APPLE_SERVICES['stage'](jobs, original, volume, apple_services)
                 content = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY)
             (target / name).write_bytes(content)
@@ -1164,6 +1165,7 @@ def main():
             metadata['trollstore'] = ipa_files
         if args.apple_services:
             metadata['apple_services'] = sorted(set(args.apple_services))
+            metadata['apple_services_profile_version'] = APPLE_SERVICES['PROFILE_VERSION']
         if args.tap_script is not None:
             metadata['tap_script_sha256'] = sha(args.tap_script)
             metadata['tap_input_path'] = 'kernel-touch' if args.kernel_taps else 'direct-hid'
