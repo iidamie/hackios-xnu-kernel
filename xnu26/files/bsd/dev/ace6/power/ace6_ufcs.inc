@@ -231,6 +231,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		case BATT_UFCS_READ_ADSP_MOS: {
 			hakios_tl("ace6-battery: UFCS ADSP MOS=%d verify_ready=%u\n",
 			    sample.value, (unsigned)((ufcs->notices & ACE6_UFCS_VERIFY_READY) != 0));
+			const struct ace6_ufcs_btb_sample btb = ace6_usbtemp_btb_snapshot();
+			if (btb.valid)
+				hakios_tl("ace6-battery: UFCS BTB battery_mC=%d usb_mC=%d mos_mC=%d hot=%d\n",
+				    btb.battery_mc, btb.usb_mc, btb.mos_mc, ace6_ufcs_btb_hot(&btb));
+			else hakios_tl("ace6-battery: UFCS BTB sample unavailable\n");
 			struct ace6_charge_gauge gauge;
 			if (ace6_sn28_charge_snapshot(&gauge, now)) {
 				uint32_t start_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);

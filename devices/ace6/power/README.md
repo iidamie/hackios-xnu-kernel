@@ -304,3 +304,9 @@ exports MOS temperature. The device tree omits ADSP work-start and
 watchdog-reset operations for that child. Host coverage includes physical
 watchdog configuration readback and the stock shell-temperature current
 vote. The probe sends no pump controls.
+
+Mode 11 also reads the separate battery connector, USB connector, and MOS
+thermistors through the existing SDAM0 worker. Connector overheat confirmation
+and recovery take precedence over these readings. Host checks cover the
+same-device ADC5 conversion and the 80 °C, ten-observation UFCS stop rule.
+The high-power monitor still requires runtime integration and acceptance.

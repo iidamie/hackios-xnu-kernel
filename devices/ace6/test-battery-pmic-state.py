@@ -67,7 +67,7 @@ static bool monitor_active;
 static struct ace6_usbtemp_status connector;
 static bool discharge_readable, discharge_active, discharge_configured;
 static bool discharge_write_ok = true, recovery_finish_ok = true;
-bool ace6_usbtemp_start(void) { return true; }
+bool ace6_usbtemp_start(bool ufcs) { (void)ufcs; return true; }
 void ace6_usbtemp_stop(void) { ace6_usbtemp_invalidate(); }
 bool ace6_usbdischg_start(bool configure) { discharge_configured = configure; return true; }
 void ace6_usbdischg_stop(void) {}
@@ -109,6 +109,7 @@ void ace6_usbtemp_invalidate(void)
     usbtemp_invalidations++;
 }
 struct ace6_usbtemp_status ace6_usbtemp_snapshot(void) { return connector; }
+struct ace6_ufcs_btb_sample ace6_usbtemp_btb_snapshot(void) { return (struct ace6_ufcs_btb_sample){ 0 }; }
 static struct ace6_charge_gauge mock_gauge;
 bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
 {

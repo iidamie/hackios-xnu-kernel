@@ -237,7 +237,7 @@ battery_start(void)
 	if (!ace6_adsp_pmic_start(battery.usb_only)) return false;
 	if (battery.sdp_qualify && !ace6_usbdischg_start(battery.native_policy))
 		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO not ready\n");
-	if (battery.sdp_qualify && !ace6_usbtemp_start())
+	if (battery.sdp_qualify && !ace6_usbtemp_start(battery.ufcs_probe))
 		hakios_tl("ace6-battery: SDP connector ADC unavailable\n");
 	return true;
 }

@@ -14,6 +14,7 @@
 #include "mmio.h"
 #include "Ace6PmicGpio.h"
 #include "Ace6PowerSpmi.h"
+#include "Ace6Adc5Therm.h"
 #include "Ace6UsbTempAdc.h"
 #include "ace6_usbtemp.h"
 
@@ -29,6 +30,7 @@ extern void gic_v3_spi_detach(uint32_t);
 enum {
 	SDAM0_PPID = 0x090,
 	PMIH010X_USB_TEMP_LEFT_PPID = 0x78d, PMIH010X_USB_TEMP_RIGHT_PPID = 0x799,
+	PMIH010X_MOS_BTB_PPID = 0x796, /* GPIO15 on SID 7 at 0x9600. */
 };
 
 /* PLQ110 FDT: bus 0 periph_irq is PDC pin 1, level high. The first
@@ -65,6 +67,8 @@ static bool active, valid, battery_present;
 static enum ace6_adc_result previous_result;
 static struct ace6_ntc sample[2];
 static struct ace6_usbtemp_policy policy;
+static bool btb_enabled;
+static struct ace6_ufcs_btb_sample btb_sample;
 static LCK_GRP_DECLARE(usbtemp_group, "ace6-usbtemp");
 static LCK_MTX_DECLARE(usbtemp_lock, &usbtemp_group);
 
@@ -323,6 +327,29 @@ usbtemp_schedule(unsigned delay_ms)
 	}
 }
 
+static struct ace6_ufcs_btb_sample
+usbtemp_read_btb(uint64_t started_at)
+{
+	static const uint8_t channels[] = { ACE6_ADC_BATT_BTB, ACE6_ADC_USB_BTB, ACE6_ADC_MOS_BTB };
+	struct ace6_ufcs_btb_sample next = { .started_ms = started_at / 1000 };
+	int32_t *const readings[] = { &next.battery_mc, &next.usb_mc, &next.mos_mc };
+	adc.deadline_us = started_at + ACE6_USBTEMP_MONITOR_MS * 1000;
+	bool complete = true;
+	for (unsigned i = 0; i < sizeof(channels); i++) {
+		uint16_t raw;
+		if (ace6_adc_read_code(&adc, channels[i], &raw) != ACE6_ADC_OK ||
+		    !ace6_adc5_therm_mc(raw, readings[i])) {
+			complete = false;
+			break;
+		}
+	}
+	const uint64_t now = usbtemp_now_us();
+	next.sampled_ms = now / 1000;
+	next.valid = complete && now < adc.deadline_us;
+	adc.deadline_us = 0;
+	return next;
+}
+
 static void
 usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 {
@@ -350,6 +377,7 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 	struct ace6_charge_gauge gauge = { 0 };
 	bool gauge_valid = ace6_sn28_charge_snapshot(&gauge, now / 1000);
 
+	bool read_btb = false;
 	lck_mtx_lock(&usbtemp_lock);
 	if (active && (uintptr_t)tag == generation) {
 		if (result != previous_result && result != ACE6_ADC_OK) {
@@ -370,13 +398,33 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 		}
 		const unsigned delay = ace6_usbtemp_observe(&policy, now / 1000, ntc, valid,
 		    gauge.temperature_centi, battery_present && gauge_valid);
-		if (delay) usbtemp_schedule(delay);
+		/* Connector confirmation and recovery always get the immediate slot. */
+		if (!ace6_usbtemp_pair_safe(valid, ntc[0], ntc[1]) || policy.trip || policy.checking) {
+			btb_sample.valid = false;
+		} else if (btb_enabled && battery_present && delay == ACE6_USBTEMP_MONITOR_MS) {
+			/* Start one connector interval early so a 500 ms consumer
+			 * can see fresh data even when the two workers are out of phase. */
+			read_btb = !btb_sample.started_ms || now / 1000 - btb_sample.started_ms >=
+			    ACE6_UFCS_MONITOR_MS - ACE6_USBTEMP_MONITOR_MS;
+		}
+		if (delay && !read_btb) usbtemp_schedule(delay);
+	}
+	lck_mtx_unlock(&usbtemp_lock);
+	if (!read_btb) return;
+
+	/* Both groups use the same owner and SDAM0 immediate slot. */
+	const struct ace6_ufcs_btb_sample next = usbtemp_read_btb(now);
+	const uint64_t elapsed_ms = (usbtemp_now_us() - now) / 1000;
+	lck_mtx_lock(&usbtemp_lock);
+	if (active && (uintptr_t)tag == generation) {
+		btb_sample = next;
+		usbtemp_schedule(elapsed_ms < ACE6_USBTEMP_MONITOR_MS ? ACE6_USBTEMP_MONITOR_MS - elapsed_ms : 0);
 	}
 	lck_mtx_unlock(&usbtemp_lock);
 }
 
 bool
-ace6_usbtemp_start(void)
+ace6_usbtemp_start(bool ufcs)
 {
 	const struct hakios_board *board = hakios_board();
 	if (!board || strcmp(board->name, "ace6") != 0) return false;
@@ -392,6 +440,7 @@ ace6_usbtemp_start(void)
 		ace6_usbtemp_stop();
 		return false;
 	}
+	btb_enabled = ufcs && usbtemp_prepare_pin(PMIH010X_MOS_BTB_PPID, ACE6_PMIC_GPIO_SUBTYPE_LV_VIN2);
 	const bool interrupt = usbtemp_irq_start();
 	if (!interrupt) usbtemp_irq_stop();
 	hakios_tl("ace6-usbtemp: PMK8550 SDAM0 APID=%u completion=%s\n", sdam.apid,
@@ -418,6 +467,7 @@ usbtemp_invalidate_locked(void)
 {
 	generation++;
 	valid = false;
+	btb_sample = (struct ace6_ufcs_btb_sample){ 0 };
 	active = false;
 	battery_present = false;
 	previous_result = ACE6_ADC_OK;
@@ -453,6 +503,16 @@ ace6_usbtemp_snapshot(void)
 	}
 	lck_mtx_unlock(&usbtemp_lock);
 	return status;
+}
+
+struct ace6_ufcs_btb_sample
+ace6_usbtemp_btb_snapshot(void)
+{
+	lck_mtx_lock(&usbtemp_lock);
+	struct ace6_ufcs_btb_sample snapshot = btb_sample;
+	snapshot.valid = ace6_ufcs_btb_fresh(&snapshot, usbtemp_now_us() / 1000);
+	lck_mtx_unlock(&usbtemp_lock);
+	return snapshot;
 }
 
 /* Called after GPIO-low verification and ACK of the stock Type-C recovery

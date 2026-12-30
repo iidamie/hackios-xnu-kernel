@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempAdc.h"
+#include "../../xnu26/files/bsd/dev/ace6/power/Ace6Adc5Therm.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempNtc.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempPolicy.h"
 
@@ -121,7 +122,9 @@ write_sdam(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 		}
 		assert(sdam->reg[ACE6_ADC_SID] == 7);
 		assert(sdam->reg[ACE6_ADC_SID + 2] == 1);
-		assert(sdam->reg[ACE6_ADC_SID + 3] == 0xe7);
+		const uint8_t channel = sdam->reg[ACE6_ADC_SID + 5];
+		assert(sdam->reg[ACE6_ADC_SID + 3] ==
+		    ((channel == ACE6_ADC_LEFT || channel == ACE6_ADC_RIGHT) ? 0xe7 : 0xd7));
 		assert(sdam->reg[ACE6_ADC_SID + 4] == 0xf8);
 		assert(sdam->reg[ACE6_ADC_SID + 6] == 0xf2);
 		assert(!(sdam->reg[ACE6_ADC_EOC] & 1));
@@ -175,7 +178,22 @@ test_adc(void)
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 	assert(sdam.starts == 1 && sdam.acknowledgments == 2 && sdam.reg[ACE6_ADC_EOC] == 4);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
-	assert(ace6_adc_read_code(&io, 0x4b, &code) == ACE6_ADC_INVALID && sdam.starts == 2);
+	assert(ace6_adc_read_code(&io, 0x4c, &code) == ACE6_ADC_INVALID && sdam.starts == 2);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_BATT_BTB, &code) == ACE6_ADC_OK && code == 0x3544);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_USB_BTB, &code) == ACE6_ADC_OK && code == 0x3547);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_MOS_BTB, &code) == ACE6_ADC_OK && code == 0x354b);
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
+	assert(sdam.reg[ACE6_ADC_EOC] == 4);
+
+	io = adc_io(&sdam);
+	sdam.conversion_us = 55000;
+	io.deadline_us = 50000;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_MOS_BTB, &code) == ACE6_ADC_TIMEOUT);
+	assert(elapsed == 50000 && io.slot_state == ACE6_ADC_SLOT_UNRESOLVED);
+	io.deadline_us = 0;
+	sdam.conversion_us = 500;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.disables == 1);
 
 	io = adc_io(&sdam);
 	sdam.slot_eoc_only = true;
@@ -252,6 +270,14 @@ test_adc(void)
 	assert(ace6_ntc_decode(0x70e4, &temp) && temp.mv == 950 && temp.celsius == 24);
 	assert(!ace6_ntc_decode(0, &temp) && !ace6_ntc_decode(0x8000, &temp));
 	assert(ace6_ntc_celsius(0) == 125);
+	/* Same-device IIO output and raw SDAM0 results from the same reads. */
+	int32_t mc;
+	assert(ace6_adc5_therm_mc(0x6316, &mc) && mc == 35850);
+	assert(ace6_adc5_therm_mc(0x62e5, &mc) && mc == 35924);
+	assert(ace6_adc5_therm_mc(0x644e, &mc) && mc == 35398);
+	assert(ace6_adc5_therm_mc(0x7fff, &mc) && mc == 25600);
+	assert(!ace6_adc5_therm_mc(0, &mc) && !ace6_adc5_therm_mc(0xfffe, &mc) &&
+	    !ace6_adc5_therm_mc(UINT16_MAX, &mc));
 	assert(ace6_usbtemp_pair_safe(true, 26, 27));
 	assert(!ace6_usbtemp_pair_safe(false, 26, 27) && !ace6_usbtemp_pair_safe(true, 26, 100) &&
 	    !ace6_usbtemp_pair_safe(true, 26, 125) && !ace6_usbtemp_pair_safe(true, -21, 27));

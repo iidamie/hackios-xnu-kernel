@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /* PMK8550 ADC5 SDAM0 immediate slot, as used by the PLQ110 Android
- * qcom-spmi-adc5-gen3 driver. Both inputs select Gen4 on SID 7. */
+ * qcom-spmi-adc5-gen3 driver. All board thermistors select Gen4 on SID 7. */
 enum {
 	ACE6_ADC_HS = 0x45, ACE6_ADC_STATUS = 0x46,
 	ACE6_ADC_EOC = 0x4a, ACE6_ADC_EOC_CLR = 0x4b,
@@ -16,6 +16,7 @@ enum {
 	ACE6_ADC_READY = 1, ACE6_ADC_DONE = 1, ACE6_ADC_FAULT = 0x80,
 	ACE6_ADC_START = 1, ACE6_ADC_SAMPLE = 0x80,
 	ACE6_ADC_LEFT = 0x4a, ACE6_ADC_RIGHT = 0x5e,
+	ACE6_ADC_BATT_BTB = 0x44, ACE6_ADC_USB_BTB = 0x47, ACE6_ADC_MOS_BTB = 0x4b,
 };
 
 enum ace6_adc_result {
@@ -50,6 +51,7 @@ struct ace6_adc_io {
 	void (*wait_us)(unsigned);
 	unsigned (*irq_sequence)(void);
 	void (*wait_completion)(unsigned, unsigned);
+	uint64_t deadline_us; /* Optional budget for low-priority conversions. */
 	enum ace6_adc_wait_stage wait_stage;
 	enum ace6_adc_slot_state slot_state;
 };
@@ -66,6 +68,7 @@ ace6_adc_wait_idle(const struct ace6_adc_io *io)
 	/* The PLQ110 module bounds handshake reads, including when the
 	 * sleep or the SPMI transaction takes longer than its nominal time. */
 	for (unsigned poll = 0; poll < ACE6_ADC_HS_POLLS; poll++) {
+		if (io->deadline_us && io->now_us() >= io->deadline_us) return ACE6_ADC_TIMEOUT;
 		if (poll) io->wait_us(ACE6_ADC_HS_POLL_US);
 		uint8_t hs, request;
 		if (!io->read(io->ctx, ACE6_ADC_HS, &hs, 1)) return ACE6_ADC_IO;
@@ -149,7 +152,9 @@ ace6_adc_prepare_slot(struct ace6_adc_io *io)
 static inline enum ace6_adc_result
 ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 {
-	if (channel != ACE6_ADC_LEFT && channel != ACE6_ADC_RIGHT) return ACE6_ADC_INVALID;
+	const bool btb = channel == ACE6_ADC_BATT_BTB || channel == ACE6_ADC_USB_BTB ||
+	    channel == ACE6_ADC_MOS_BTB;
+	if (!btb && channel != ACE6_ADC_LEFT && channel != ACE6_ADC_RIGHT) return ACE6_ADC_INVALID;
 	enum ace6_adc_result result = ace6_adc_prepare_slot(io);
 	if (result != ACE6_ADC_OK) return result;
 
@@ -158,7 +163,8 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 	config[0] = 7;
 	config[1] = ACE6_ADC_SAMPLE;
 	config[2] = 1; /* Immediate timer. */
-	config[3] = (config[3] & ~0x3c) | 0x24; /* Absolute calibration and Gen4 decimation 340. */
+	/* Gen4 decimation 340. BTB inputs are ratiometric, USB protection inputs absolute. */
+	config[3] = (config[3] & ~0x3c) | (btb ? 0x14 : 0x24);
 	config[4] = (config[4] & ~0x07) | 0x80; /* Fast average with one sample. */
 	config[5] = channel;
 	config[6] = (config[6] & ~0x0f) | 0x02; /* 200 µs hardware settling. */
@@ -170,6 +176,7 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 	for (unsigned i = 0; i < sizeof(config); i++) {
 		if (readback[i] != config[i]) return ACE6_ADC_CONFIG_MISMATCH;
 	}
+	if (io->deadline_us && io->now_us() >= io->deadline_us) return ACE6_ADC_TIMEOUT;
 	io->slot_state = ACE6_ADC_SLOT_UNRESOLVED;
 	if (!ace6_adc_write_byte(io, ACE6_ADC_REQUEST, ACE6_ADC_START)) return ACE6_ADC_IO;
 
@@ -205,9 +212,15 @@ ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
 		}
 		/* Poll after every wait, including the last. An early or unrelated
 		 * IRQ cannot move the next polling deadline or qualify a sample. */
-		const uint64_t elapsed = io->now_us() - start;
+		const uint64_t now = io->now_us();
+		const uint64_t elapsed = now - start;
 		if (elapsed >= ACE6_ADC_EOC_TIMEOUT_US) return ACE6_ADC_TIMEOUT;
-		const unsigned interval = ACE6_ADC_EOC_WINDOW_US - elapsed % ACE6_ADC_EOC_WINDOW_US;
+		unsigned interval = ACE6_ADC_EOC_WINDOW_US - elapsed % ACE6_ADC_EOC_WINDOW_US;
+		if (io->deadline_us) {
+			if (now >= io->deadline_us) return ACE6_ADC_TIMEOUT;
+			const uint64_t remaining = io->deadline_us - now;
+			if (remaining < interval) interval = (unsigned)remaining;
+		}
 		if (io->wait_completion) io->wait_completion(interval, irq);
 		else io->wait_us(interval < ACE6_ADC_POLL_US ? interval : ACE6_ADC_POLL_US);
 	}

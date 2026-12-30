@@ -548,6 +548,7 @@ monitor_sample(uint64_t sampled_ms)
 {
     return (struct ace6_ufcs_monitor_sample){
         .session = monitor_session, .sampled_ms = sampled_ms,
+        .btb = { .started_ms = sampled_ms, .sampled_ms = sampled_ms, .valid = true },
         .source = { .mv = 9600, .ma = 10950 }, .cell_min_mv = 3800,
         .strategy_ma = 10950, .shell_temp_decic = 390,
         .pack_verified = true, .gauge_safe = true, .connector_safe = true, .temperature_valid = true,
@@ -579,17 +580,18 @@ test_ufcs_monitor(void)
     struct ace6_ufcs_monitor monitor = { 0 };
     struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
     uint32_t ceiling = 0;
-    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_NO_VERDICT, 1000));
-    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_DENIED, 1000));
+    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_NO_VERDICT, 1000, &sample.btb));
+    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_DENIED, 1000, &sample.btb));
     struct ace6_ufcs_session_id new_attachment = { 11, 20 };
-    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, new_attachment, ACE6_UFCS_VERIFIED, 1000));
-    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000));
+    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, new_attachment, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1000, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 10950 && monitor.impedance.next == 1);
     sample.shell_temp_decic = 425;
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1499, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 10950 && monitor.impedance.next == 1);
     sample.sampled_ms = 1500;
+    sample.btb.started_ms = sample.btb.sampled_ms = 1500;
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 6000 && monitor.impedance.next == 2);
     sample.strategy_ma = 4570;
@@ -600,6 +602,7 @@ test_ufcs_monitor(void)
     sample.source.ma = 5000; /* 400 mΩ */
     for (uint64_t ms = 2010; ms <= 7010; ms += 500) {
         sample.sampled_ms = ms;
+        sample.btb.started_ms = sample.btb.sampled_ms = ms;
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) ==
             ACE6_UFCS_MONITOR_LIMIT);
     }
@@ -607,6 +610,7 @@ test_ufcs_monitor(void)
     sample.source.ma = 3000;
     for (uint64_t ms = 7510; ms <= 9010; ms += 500) {
         sample.sampled_ms = ms;
+        sample.btb.started_ms = sample.btb.sampled_ms = ms;
         enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling);
         if (ms == 9010) {
             assert(action == ACE6_UFCS_MONITOR_STOP && !ceiling);
@@ -625,10 +629,11 @@ static void
 test_ufcs_monitor_faults(void)
 {
     uint32_t ceiling;
-    for (unsigned i = 0; i < 13; i++) {
+    const struct ace6_ufcs_monitor_sample initial = monitor_sample(1000);
+    for (unsigned i = 0; i < 17; i++) {
         struct ace6_ufcs_monitor monitor = { 0 };
         struct ace6_ufcs_monitor_sample sample = monitor_sample(1500);
-        assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000));
+        assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &initial.btb));
         switch (i) {
         case 0: sample.session.attachment++; break;
         case 1: sample.session.transport++; break;
@@ -643,16 +648,57 @@ test_ufcs_monitor_faults(void)
         case 10: sample.cell_min_mv = 0; break;
         case 11: sample.strategy_ma = 0; break;
         case 12: sample.source.ma = 0; break;
+        case 13: sample.btb.valid = false; break;
+        case 14: sample.btb.started_ms = 999; break;
+        case 15: sample.btb.sampled_ms = 1501; break;
+        case 16: sample.btb.started_ms = 1501; break;
         }
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_STOP);
         assert(monitor.stopping && !ceiling);
     }
     struct ace6_ufcs_monitor monitor = { 0 };
     struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
-    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000));
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &initial.btb));
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1501, &ceiling) == ACE6_UFCS_MONITOR_STOP);
     assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
     puts("UFCS monitor: stale inputs, replaced session, MOS conflict and missing protections passed");
+}
+
+static void
+test_ufcs_monitor_btb(void)
+{
+    struct ace6_ufcs_monitor monitor = { 0 };
+    struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
+    uint32_t ceiling;
+    sample.btb.mos_mc = 80000;
+    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+    sample.btb.mos_mc = 79999;
+    assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1501, &sample.btb));
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+
+    uint64_t ms = 1500;
+    for (unsigned i = 0; i < 18; i++, ms += 500) {
+        sample = monitor_sample(ms);
+        sample.btb.battery_mc = i < 8 ? 80000 : 79999;
+        sample.btb.usb_mc = i > 8 ? 80000 : 79999;
+        assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+        const unsigned expected = i < 8 ? i + 1 : i - 8;
+        assert(monitor.btb_hot_samples == expected);
+        assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms + 1, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+        assert(monitor.btb_hot_samples == expected);
+    }
+    sample = monitor_sample(ms);
+    sample.btb.mos_mc = 80000;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+    assert(monitor.stopping && !ceiling);
+    assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+    assert(monitor.btb_hot_samples == 0);
+
+    sample = monitor_sample(ms);
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, ms, &sample.btb));
+    sample.sampled_ms = ms + 501;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms + 501, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+    puts("UFCS BTB: admission, independent freshness, distinct hot groups, cooldown and verified stop passed");
 }
 
 int
@@ -671,5 +717,6 @@ main(void)
     test_ufcs_temperature();
     test_ufcs_monitor();
     test_ufcs_monitor_faults();
+    test_ufcs_monitor_btb();
     return 0;
 }
