@@ -11,6 +11,7 @@ import tempfile
 
 
 BOARD = Path(__file__).resolve().parent
+FAIRPLAY = runpy.run_path(str(BOARD / 'fairplay_services.py'))
 CACHE = 'System/Library/xpc/launchd.plist'
 VERSION = 'System/Library/CoreServices/SystemVersion.plist'
 PROFILE_VERSION = 2
@@ -44,6 +45,14 @@ NATIVE_DEPENDENCIES = {
         'mDNSResponder.reloaded': 'com.apple.dnssd.service',
         'mobile.installd': 'com.apple.mobile.installd',
         'securityd': 'com.apple.securityd',
+        'trustd': 'com.apple.trustd',
+    },
+    'apns': {
+        'configd': 'com.apple.SystemConfiguration.DNSConfiguration',
+        'mDNSResponder.reloaded': 'com.apple.dnssd.service',
+        'notifyd': 'com.apple.system.notification_center',
+        'securityd': 'com.apple.securityd',
+        'timed': 'com.apple.timed.xpc',
         'trustd': 'com.apple.trustd',
     },
 }
@@ -92,7 +101,12 @@ def executable(job):
 
 def matches_system(original, volume, job):
     path = executable(job)
-    return read_file(volume, path) == (original / path.lstrip('/')).read_bytes()
+    entry = volume.lookup(path)
+    reference = original / path.lstrip('/')
+    if not entry or not reference.is_file():
+        return False
+    inode = volume.inode(entry[0])
+    return inode.is_reg and inode.contents() == reference.read_bytes()
 
 
 def launch_triggers(name, stock, profile_version):
@@ -216,8 +230,8 @@ def stage(jobs, original, volume, groups, *, profile_version=PROFILE_VERSION):
         job = {key: value for key, value in current.items() if key not in TRIGGERS}
         job.update(launch_triggers(name, stock, profile_version))
         updates[path] = job
-    if profile_version >= 2:
-        verify_dependencies({**jobs, **updates}, original, volume, groups)
+    dependency_groups = groups if profile_version >= 2 else [group for group in groups if group == 'apns']
+    verify_dependencies({**jobs, **updates}, original, volume, dependency_groups)
     jobs.update(updates)
 
 
@@ -279,11 +293,15 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
         image = Path(directory) / 'auxiliary.apfs'
         image.write_bytes(ramdisk)
         container = helpers['Container'](image)
+        fairplay_audit = None
         try:
             aux = helpers['pick_volume'](container, 'Hakios')
             cache = read_file(aux, 'xpc/launchd.plist')
             ram_cache = plistlib.loads(cache)
             ram = ram_cache['LaunchDaemons']
+            if verify and FAIRPLAY['KEY'] in manifest:
+                fairplay_audit = FAIRPLAY['verify_aux'](
+                    aux, read_file, ram, manifest[FAIRPLAY['KEY']])
         finally:
             container.close()
 
@@ -294,13 +312,17 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
         names = set(OBSERVE_ONLY).union(*GROUPS.values())
         selected = stock_jobs(original, volume, names)
         native = {}
+        apns = {}
         if verify:
             verify_jobs(original, volume, base, ram, groups, selected, profile_version=profile_version)
-            if profile_version >= 2 and set(groups) & NATIVE_DEPENDENCIES.keys():
+            account_store = set(groups) & {'account', 'store'}
+            if profile_version >= 2 and account_store:
                 native = {
-                    'dependencies': verify_dependencies(ram, original, volume, groups),
-                    'bundles': verify_native_ui(original, volume, ram_cache, groups),
+                    'dependencies': verify_dependencies(ram, original, volume, sorted(account_store)),
+                    'bundles': verify_native_ui(original, volume, ram_cache, account_store),
                 }
+            if 'apns' in groups:
+                apns = {'dependencies': verify_dependencies(ram, original, volume, ('apns',))}
         rows = {}
         for label, (path, stock) in sorted(selected.items()):
             active = ram.get(path, {})
@@ -312,7 +334,8 @@ def audit(original, system, payload, *, verify=False, expected_groups=None, expe
                 'different_triggers': [key for key in TRIGGERS if active.get(key) != stock.get(key)],
             }
         return {'build': '23G90', 'apple_services': groups, 'profile_version': profile_version,
-                'verified': verify, 'native_account_store': native,
+                'verified': verify, 'native_account_store': native, 'native_apns': apns,
+                'fairplay_services': fairplay_audit,
                 'kernel_sha256': kernel_digest,
                 'system_jobs': len(base), 'auxiliary_jobs': len(ram),
                 'cache_sha256': hashlib.sha256(cache).hexdigest(), 'services': rows}

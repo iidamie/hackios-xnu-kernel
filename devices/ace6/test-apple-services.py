@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the Apple ID and App Store policies on a local 23G90 System image."""
+"""Exercise the native Apple service policies on a local 23G90 System image."""
 
 import argparse
 from contextlib import closing
@@ -34,6 +34,50 @@ class MissingFile:
         return self.volume.inode(oid)
 
 
+def check_apns(original, volume, base, stock, services):
+    stage = services["stage"]
+    groups = ("apns",)
+    aps_path, aps_stock = stock["com.apple.apsd"]
+    dns_path, dns_stock = stock["com.apple.configd"]
+    trust_path, trust_stock = stock["com.apple.trustd"]
+    jobs = base.copy()
+    stage(jobs, original, volume, groups)
+    apsd = jobs[aps_path]
+    assert apsd["MachServices"] == {"com.apple.apsd": True, "com.apple.apsd.nsxpc": True}
+    assert apsd["UserName"] == "mobile"
+    assert apsd["KeepAlive"] == aps_stock["KeepAlive"]
+    assert apsd["LaunchEvents"] == aps_stock["LaunchEvents"]
+    assert {path for path in base if jobs[path] != base[path]} == {aps_path}
+    assert set(services["verify_dependencies"](jobs, original, volume, groups)) == {
+        "com.apple.configd", "com.apple.mDNSResponder.reloaded", "com.apple.notifyd",
+        "com.apple.securityd", "com.apple.timed", "com.apple.trustd",
+    }
+
+    missing_dns = base.copy()
+    del missing_dns[dns_path]
+    duplicate_dns = {"Label": "test.apns-dns", "MachServices": dns_stock["MachServices"]}
+    cases = (
+        (missing_dns, volume, "Missing native service dependency: com.apple.configd"),
+        ({**base, trust_path: dict(trust_stock, Disabled=True)}, volume,
+         "Unexpected Disabled for com.apple.trustd"),
+        ({**base, "/test.apns-dns.plist": duplicate_dns},
+         volume, "Conflicting launchd registration for com.apple.configd"),
+        (base, MissingFile(volume, services["executable"](aps_stock)),
+         "System executable differs from 23G90: com.apple.apsd"),
+        (base, MissingFile(volume, services["executable"](trust_stock)),
+         "System executable differs from 23G90: com.apple.trustd"),
+    )
+    for source, image, message in cases:
+        candidate = source.copy()
+        rejects(lambda: stage(candidate, original, image, groups), message)
+        assert candidate == source
+
+    broken = {**jobs, aps_path: dict(apsd, KeepAlive=True)}
+    rejects(lambda: services["verify_jobs"](original, volume, base, broken, groups, stock),
+            "Packaged job differs from staged com.apple.apsd")
+    print(f"Native APNs staging and six dependencies passed and {len(cases) + 1} negative cases were rejected")
+
+
 def check(system, original, helpers, services):
     stage = services["stage"]
     verify_ui = services["verify_native_ui"]
@@ -49,7 +93,7 @@ def check(system, original, helpers, services):
         media_path, media_stock = stock["com.apple.amsaccountsd"]
         download_path, download_stock = stock["com.apple.itunesstored"]
         changed_paths = {media_path, download_path}
-        for groups in ((), ("account",), ("store",), ("account", "store"), tuple(services["GROUPS"])):
+        for groups in ((), ("account",), ("store",), ("account", "store"), ("apns",), tuple(services["GROUPS"])):
             current = base.copy()
             legacy = base.copy()
             stage(current, original, volume, groups)
@@ -65,7 +109,9 @@ def check(system, original, helpers, services):
             verify_jobs(original, volume, base, legacy, groups, stock, profile_version=1)
         rejects(lambda: verify_jobs(original, volume, base, legacy, tuple(services["GROUPS"]), stock),
                 "Packaged job differs from staged com.apple.amsaccountsd")
-        print("Default, account, store, combined and six-profile staging passed for both cache versions")
+        print("Default, account, store, APNs, account/store and six-profile staging passed for both cache versions")
+
+        check_apns(original, volume, base, stock, services)
 
         profiles = ("account", "store")
         assert set(verify_ui(original, volume, cache, profiles)) == {
