@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Candidate UFCS PDO executor, built by the host PMIC fixture. The 5 V
+ * capability probe has no runtime caller for these writes. Before enabling
+ * one, the battery worker must own the authenticated session, supply a fresh
+ * protection ceiling, and own pump shutdown and verified handoff.
+ */
+#include "../power/Ace6UfcsControl.h"
+
+enum ufcs_pdo_phase {
+	UFCS_PDO_IDLE, UFCS_PDO_WAIT_READY, UFCS_PDO_WAIT_VOLTAGE_ACK,
+	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_FINISHED,
+};
+
+enum { UFCS_PDO_READY_TIMEOUT_US = 37 * 20000 };
+
+struct ufcs_pdo_transaction {
+	struct ace6_ufcs_session_id session;
+	struct ace6_ufcs_request request;
+	uint64_t send_deadline;
+	enum ufcs_pdo_phase phase;
+	bool cancelled;
+	int result;
+};
+
+static bool
+ufcs_pdo_begin(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    enum ace6_ufcs_verdict verdict, const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request)
+{
+	if (pdo->phase != UFCS_PDO_IDLE || verdict != ACE6_UFCS_VERIFIED ||
+	    !verified.attachment || !verified.transport || !request.ma ||
+	    ace6_ufcs_source_ceiling_ma(caps, request.mv, request.ma) != request.ma)
+		return false;
+	*pdo = (struct ufcs_pdo_transaction){
+		.session = verified, .request = request, .phase = UFCS_PDO_WAIT_READY,
+		.send_deadline = now_us() + UFCS_PDO_READY_TIMEOUT_US,
+	};
+	return true;
+}
+
+/* Caller holds glink_rx_lock. On cancellation drain an in-flight ACK on
+ * its original channel, or let the PMIC timeout retire the slot. */
+static int
+ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    enum ace6_ufcs_verdict verdict, uint32_t protection_ma)
+{
+	if (!adsp_hw_up || !pmic.wanted || !pmic.opened || !pmic.remote || pmic.closing ||
+	    !ace6_ufcs_same_transport(pdo->session, pmic_ufcs_session))
+		return ECANCELED;
+
+	if (!ace6_ufcs_same_session(pdo->session, pmic_ufcs_session) ||
+	    !ace6_ufcs_same_session(pdo->session, verified) || verdict != ACE6_UFCS_VERIFIED ||
+	    pdo->request.ma > protection_ma || (pmic.ufcs_notices & ACE6_UFCS_SESSION_ABORT))
+		pdo->cancelled = true;
+
+	if (pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK || pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK) {
+		unsigned expected = pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK ?
+		    ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA;
+		if (!pmic.pending || pmic.pending_id != expected) return ECANCELED;
+		int error = pmic_result_locked(NULL, &pdo->session);
+		if (error) return error;
+		if (pdo->cancelled) return ECANCELED;
+		if (pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK) {
+			/* Stock clears readiness after the pair. Do not treat a
+			 * repeated level notification during the pair as new credit. */
+			pmic.ufcs_notices &= ~ACE6_UFCS_POWER_READY;
+			return 0;
+		}
+		pdo->phase = UFCS_PDO_SEND_CURRENT;
+		pdo->send_deadline = now_us() + PMIC_SET_TIMEOUT_US;
+	}
+	if (pdo->cancelled) return ECANCELED;
+	if (now_us() >= pdo->send_deadline) return ETIMEDOUT;
+
+	bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
+	if (pmic.pending || (voltage && !(pmic.ufcs_notices & ACE6_UFCS_POWER_READY))) return EAGAIN;
+	enum ace6_pmic_control control = voltage ? ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA;
+	uint8_t wire[ACE6_BATT_BYTES];
+	if (!ace6_pmic_encode_control(control, voltage ? pdo->request.mv : pdo->request.ma, wire)) return EINVAL;
+	int error = pmic_queue_request(control, wire, sizeof(wire), true);
+	if (error) return error;
+	pdo->phase = voltage ? UFCS_PDO_WAIT_VOLTAGE_ACK : UFCS_PDO_WAIT_CURRENT_ACK;
+	return EAGAIN;
+}
+
+/* The owner serializes this transaction with other PMIC work and leaves
+ * the verified pair unchanged until success. Every terminal error requests
+ * exit, including a lost ACK after a write the firmware may have applied.
+ * The owner must verify shutdown before handing power back to the buck path. */
+static int
+ufcs_pdo_poll(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    enum ace6_ufcs_verdict verdict, uint32_t protection_ma)
+{
+	if (pdo->phase == UFCS_PDO_IDLE) return EINVAL;
+	if (pdo->phase == UFCS_PDO_FINISHED) return pdo->result;
+	lck_mtx_lock(&glink_rx_lock);
+	int error = ufcs_pdo_step_locked(pdo, verified, verdict, protection_ma);
+	lck_mtx_unlock(&glink_rx_lock);
+	if (error != EAGAIN) {
+		pdo->phase = UFCS_PDO_FINISHED;
+		pdo->result = error;
+	}
+	return error;
+}

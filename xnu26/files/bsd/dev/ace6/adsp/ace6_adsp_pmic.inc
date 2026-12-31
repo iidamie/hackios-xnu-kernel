@@ -193,6 +193,32 @@ ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
 	return notices;
 }
 
+/* Caller holds glink_rx_lock and has qualified the live channel and slot. */
+static int
+pmic_queue_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
+{
+	while (pmic.advertised < PMIC_INITIAL_INTENTS && pmic_advertise_intent()) {}
+	if (pmic.advertised && pmic.subscribe_usb && !pmic.subscribed) {
+		uint8_t subscription[ACE6_PMIC_SUBSCRIBE_BYTES];
+		ace6_pmic_encode_subscribe(subscription);
+		pmic.subscribed = pmic_send_payload(subscription, sizeof(subscription));
+	}
+	if (pmic.advertised && pmic_send_payload(data, bytes)) {
+		pmic.pending = true;
+		pmic.pending_id = id;
+		pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
+		pmic.reply = ACE6_BATT_UNMATCHED;
+		if (set && id == ACE6_PMIC_UFCS_START) pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
+		return 0;
+	}
+	uint64_t now = now_us();
+	if (pmic.advertised && now >= pmic.intent_retry_at &&
+	    glink_send_cmd2(GLINK_RX_INTENT_REQ, PMIC_CID,
+	    pmic.subscribe_usb && !pmic.subscribed ? ACE6_PMIC_SUBSCRIBE_BYTES : bytes))
+		pmic.intent_retry_at = now + 1000000;
+	return EAGAIN;
+}
+
 static int
 pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
     const struct ace6_ufcs_session_id *session)
@@ -222,26 +248,7 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 			lck_mtx_unlock(&glink_rx_lock);
 			return ECANCELED;
 		}
-		while (pmic.advertised < PMIC_INITIAL_INTENTS && pmic_advertise_intent()) {}
-		if (pmic.advertised && pmic.subscribe_usb && !pmic.subscribed) {
-			uint8_t subscription[ACE6_PMIC_SUBSCRIBE_BYTES];
-			ace6_pmic_encode_subscribe(subscription);
-			pmic.subscribed = pmic_send_payload(subscription, sizeof(subscription));
-		}
-		if (pmic.advertised && pmic_send_payload(data, bytes)) {
-			pmic.pending = true;
-			pmic.pending_id = id;
-			pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
-			pmic.reply = ACE6_BATT_UNMATCHED;
-			if (set && id == ACE6_PMIC_UFCS_START) pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
-			error = 0;
-		} else if (pmic.advertised) {
-			uint64_t now = now_us();
-			if (now >= pmic.intent_retry_at &&
-			    glink_send_cmd2(GLINK_RX_INTENT_REQ, PMIC_CID,
-			    pmic.subscribe_usb && !pmic.subscribed ? ACE6_PMIC_SUBSCRIBE_BYTES : bytes))
-				pmic.intent_retry_at = now + 1000000;
-		}
+		error = pmic_queue_request(id, data, bytes, set);
 	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;
@@ -269,6 +276,8 @@ int
 ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
     const struct ace6_ufcs_session_id *session)
 {
+	/* The capability probe has no PDO execution or authenticated pump owner. */
+	if (control == ACE6_PMIC_UFCS_PDO_MV || control == ACE6_PMIC_UFCS_PDO_MA) return EOPNOTSUPP;
 	uint8_t data[ACE6_BATT_BYTES];
 	if (!ace6_pmic_encode_control(control, value, data)) return EINVAL;
 	return pmic_send_request(control, data, sizeof(data), true, session);
@@ -280,25 +289,40 @@ ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 	return ace6_adsp_pmic_set_in_session(control, value, NULL);
 }
 
-int
-ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
+/* Drain a reply from this transport after an attachment change, without
+ * returning the old result. A replacement transport owns its own slot. */
+static int
+pmic_result_locked(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session)
 {
-	int error = EAGAIN;
-	lck_mtx_lock(&glink_rx_lock);
-	if (!adsp_hw_up || !pmic.pending) {
-		error = ENOTCONN;
-	} else if ((!sample) != (pmic.set_deadline != 0)) {
-		error = EINVAL;
-	} else if (pmic.reply != ACE6_BATT_UNMATCHED) {
-		error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
+	if (session && !ace6_ufcs_same_transport(*session, pmic_ufcs_session)) return ECANCELED;
+	if (!adsp_hw_up || !pmic.pending) return ENOTCONN;
+	if ((!sample) != (pmic.set_deadline != 0)) return EINVAL;
+	if (pmic.reply != ACE6_BATT_UNMATCHED) {
+		int error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
+		if (session && !ace6_ufcs_same_session(*session, pmic_ufcs_session)) error = ECANCELED;
 		if (!error && sample) *sample = pmic.sample;
 		pmic.pending = false;
+		return error;
 	} else if (pmic.set_deadline && now_us() >= pmic.set_deadline) {
 		/* The protocol has no transaction ID. Close before reusing the
 		 * channel so a late response cannot complete the next write. */
 		pmic_begin_close();
-		error = ETIMEDOUT;
+		return ETIMEDOUT;
 	}
+	return EAGAIN;
+}
+
+int
+ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	int error = pmic_result_locked(sample, session);
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;
+}
+
+int
+ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
+{
+	return ace6_adsp_pmic_result_in_session(sample, NULL);
 }

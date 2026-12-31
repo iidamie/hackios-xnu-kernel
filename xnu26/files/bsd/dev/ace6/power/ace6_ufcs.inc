@@ -99,16 +99,17 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	    ufcs->phase == BATT_UFCS_EXIT || ufcs->phase == BATT_UFCS_RELEASE_DPDM;
 	if (ufcs->waiting) {
 		struct ace6_pmic_sample sample = { 0 };
-		int error = ace6_adsp_pmic_result(set ? NULL : &sample);
+		int error = ace6_adsp_pmic_result_in_session(set ? NULL : &sample, &ufcs->request_session);
 		if (error == EAGAIN && now < ufcs->deadline_ms) return 10;
 		ufcs->waiting = false;
 		if (error) {
-			if (error != EPROTO) ace6_adsp_pmic_reconnect();
+			if (error != EPROTO && error != ECANCELED) ace6_adsp_pmic_reconnect();
 			if (ufcs->phase == BATT_UFCS_CHECK_IDLE || ufcs->phase == BATT_UFCS_CHECK_MOS) {
 				/* Missing readback cannot establish that the buck path
 				 * is free to resume on this attachment. */
 				ufcs->foreign_session = true;
 			}
+			if (error == ECANCELED && ufcs->phase == BATT_UFCS_START) now += UFCS_EVENT_MS;
 			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 		}
 		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);

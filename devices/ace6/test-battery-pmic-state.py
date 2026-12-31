@@ -208,6 +208,14 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
     set_pending = false;
     return current_error;
 }
+int ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session)
+{
+    if (!ace6_ufcs_same_transport(*session, mock_ufcs_session)) return ECANCELED;
+    struct ace6_pmic_sample ignored;
+    bool stale = !ace6_ufcs_same_session(*session, mock_ufcs_session);
+    int error = ace6_adsp_pmic_result(stale && sample ? &ignored : sample);
+    return stale && error != EAGAIN ? ECANCELED : error;
+}
 '''
 
 test = Path(__file__).with_name('test-battery-pmic-cases.inc').read_text()

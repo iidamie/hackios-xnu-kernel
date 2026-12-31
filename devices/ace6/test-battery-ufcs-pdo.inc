@@ -1,0 +1,211 @@
+/* SPDX-License-Identifier: MIT */
+#include "../../xnu26/files/bsd/dev/ace6/adsp/ace6_ufcs_pdo.inc"
+
+static void
+ufcs_pdo_test_open(void)
+{
+	pmic_reset_channel();
+	adsp_hw_up = available = true;
+	pmic.wanted = pmic.open_sent = pmic.opened = true;
+	pmic.subscribe_usb = pmic.subscribed = true;
+	pmic.advertised = PMIC_INITIAL_INTENTS;
+	pmic.remote = 17;
+	pmic.intents.head = &peer;
+}
+
+static void
+ufcs_pdo_notice(uint32_t id)
+{
+	uint8_t *frame = incoming + 16;
+	ace6_battery_put(frame, ACE6_BATT_OWNER);
+	ace6_battery_put(frame + 4, ACE6_PMIC_NOTIFY);
+	ace6_battery_put(frame + 8, ACE6_PMIC_NOTIFY_IND);
+	ace6_battery_put(frame + 12, id);
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, ACE6_PMIC_NOTIFY_BYTES, 0));
+}
+
+static void
+ufcs_pdo_reply(uint32_t property, uint32_t result)
+{
+	make_set_reply(incoming + 16, 0x33, property, result);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	available = true;
+}
+
+static void
+ufcs_pdo_check_write(unsigned property, unsigned value)
+{
+	assert(ace6_battery_word(outgoing + 8) == ACE6_BATT_BYTES);
+	assert(ace6_battery_word(outgoing + 16) == ACE6_BATT_OWNER);
+	assert(ace6_battery_word(outgoing + 20) == ACE6_BATT_REQ_RESP);
+	assert(ace6_battery_word(outgoing + 24) == 0x33);
+	assert(ace6_battery_word(outgoing + 28) == 0);
+	assert(ace6_battery_word(outgoing + 32) == property);
+	assert(ace6_battery_word(outgoing + 36) == value);
+}
+
+static const struct ace6_ufcs_caps ufcs_pdo_test_caps = {
+	.pdo_count = 1, .vendor_limit_ma = 10950,
+	.pdo = { { .min_mv = 5000, .max_mv = 11000, .min_ma = 500, .max_ma = 10950,
+	    .step_mv = 20, .step_ma = 50, .index = 1 } },
+	.emark = UINT64_C(2) << 40 | UINT64_C(6) << 32 | UINT64_C(1100) << 16 | UINT64_C(1200),
+};
+
+static const struct ace6_ufcs_request ufcs_pdo_test_pair = { 8200, 800 };
+
+static int
+ufcs_pdo_test_poll(struct ufcs_pdo_transaction *pdo, uint32_t protection_ma)
+{
+	return ufcs_pdo_poll(pdo, pdo->session, ACE6_UFCS_VERIFIED, protection_ma);
+}
+
+static void
+test_ufcs_pdo_transaction(void)
+{
+	ufcs_pdo_test_open();
+	struct ufcs_pdo_transaction pdo = { 0 };
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_DENIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps,
+	    (struct ace6_ufcs_request){ 8210, 800 }));
+	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps,
+	    (struct ace6_ufcs_request){ 8200, 801 }));
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PDO_MV, 8200) == EOPNOTSUPP);
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_PDO_MA, 800, &session) == EOPNOTSUPP);
+	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	ufcs_pdo_notice(0x74);
+	ufcs_pdo_notice(0x75);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
+
+	/* The shared slot is busy. Readiness stays valid while the GET drains. */
+	assert(!ace6_adsp_pmic_send(ACE6_BATT_UFCS_RUNNING));
+	ufcs_pdo_notice(0x70);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending_id == ACE6_BATT_UFCS_RUNNING);
+	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	struct ace6_pmic_sample sample;
+	assert(!ace6_adsp_pmic_result_in_session(&sample, &session) && sample.value == 1);
+	available = true;
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
+	ufcs_pdo_check_write(0x37, 8200);
+	ufcs_pdo_reply(0x38, 0);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
+	ufcs_pdo_reply(0x37, 0);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_CURRENT_ACK);
+	ufcs_pdo_check_write(0x38, 800);
+	ufcs_pdo_notice(0x70);
+	ufcs_pdo_reply(0x37, 0);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_CURRENT_ACK);
+	ufcs_pdo_reply(0x38, 0);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == 0 && !pmic.pending);
+	assert(!(pmic.ufcs_notices & ACE6_UFCS_POWER_READY));
+
+	pdo = (struct ufcs_pdo_transaction){ 0 };
+	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
+	ufcs_pdo_notice(0x70);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
+	puts("UFCS PDO: fresh power-ready, serialized voltage/current and independent ACKs passed");
+}
+
+static void
+test_ufcs_pdo_failures(void)
+{
+	enum { WAIT_READY, WAIT_VOLTAGE_ACK, WAIT_CURRENT_ACK };
+	enum { TIMEOUT, REJECT, UNPLUG, REPLACE, DERATE, REVOKE };
+	for (unsigned stage = WAIT_READY; stage <= WAIT_CURRENT_ACK; ++stage) {
+		for (unsigned scenario = TIMEOUT; scenario <= REVOKE; ++scenario) {
+			if (stage == WAIT_READY && scenario == REJECT) continue;
+			ufcs_pdo_test_open();
+			struct ufcs_pdo_transaction pdo = { 0 };
+			assert(ufcs_pdo_begin(&pdo, pmic_ufcs_session, ACE6_UFCS_VERIFIED,
+			    &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+			uint32_t property = 0x37;
+			if (stage != WAIT_READY) {
+				ufcs_pdo_notice(0x70);
+				assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending);
+			}
+			if (stage == WAIT_CURRENT_ACK) {
+				ufcs_pdo_reply(0x37, 0);
+				assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending_id == ACE6_PMIC_UFCS_PDO_MA);
+				property = 0x38;
+			}
+			int expected = ECANCELED;
+			uint32_t ceiling_ma = 800;
+			enum ace6_ufcs_verdict verdict = ACE6_UFCS_VERIFIED;
+			if (scenario == TIMEOUT) {
+				clock_us += stage == WAIT_READY ? UFCS_PDO_READY_TIMEOUT_US : PMIC_SET_TIMEOUT_US;
+				expected = ETIMEDOUT;
+			} else if (scenario == REJECT) {
+				ufcs_pdo_reply(property, 1);
+				expected = EPROTO;
+			} else if (scenario == UNPLUG) {
+				ufcs_pdo_notice(0x50);
+				if (stage != WAIT_READY) {
+					assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending);
+					ufcs_pdo_reply(property, 0);
+				}
+			} else if (scenario == REPLACE) {
+				ufcs_pdo_test_open();
+				assert(!ace6_adsp_pmic_set(ACE6_PMIC_SET_ICL_UA, 0));
+				assert(ufcs_pdo_test_poll(&pdo, 800) == ECANCELED && pmic.pending);
+				assert(pmic.pending_id == ACE6_PMIC_SET_ICL_UA);
+				continue;
+			} else if (scenario == REVOKE) {
+				verdict = ACE6_UFCS_NO_VERDICT;
+				if (stage != WAIT_READY) ufcs_pdo_reply(property, 0);
+			} else if (stage != WAIT_READY) {
+				/* A recovered ceiling cannot reauthorize this pair. */
+				assert(ufcs_pdo_test_poll(&pdo, 799) == EAGAIN && pmic.pending);
+				ufcs_pdo_reply(property, 0);
+			} else {
+				ceiling_ma = 799;
+			}
+			assert(ufcs_pdo_poll(&pdo, pdo.session, verdict, ceiling_ma) == expected);
+			assert(ufcs_pdo_test_poll(&pdo, 800) == expected && !pmic.pending);
+			assert(pmic.closing == (scenario == TIMEOUT && stage != WAIT_READY));
+		}
+	}
+
+	/* The voltage took effect, but no TX intent is available for current.
+	 * The terminal failure allows the owner to issue EXIT on this session. */
+	ufcs_pdo_test_open();
+	struct ufcs_pdo_transaction pdo = { 0 };
+	assert(ufcs_pdo_begin(&pdo, pmic_ufcs_session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	ufcs_pdo_notice(0x70);
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN);
+	ufcs_pdo_reply(0x37, 0);
+	available = false;
+	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_SEND_CURRENT);
+	clock_us += PMIC_SET_TIMEOUT_US;
+	assert(ufcs_pdo_test_poll(&pdo, 800) == ETIMEDOUT && !pmic.closing && !pmic.pending);
+	available = true;
+	assert(!ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &pdo.session));
+	ufcs_pdo_check_write(0x3d, 1);
+	ufcs_pdo_reply(0x3d, 0);
+	assert(!ace6_adsp_pmic_result_in_session(NULL, &pdo.session));
+	puts("UFCS PDO: rejection, timeouts, protection revocation, unplug and transport replacement passed");
+}
+
+static void
+test_ufcs_session_results(void)
+{
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	assert(!ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &session));
+	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	ufcs_pdo_notice(0x73);
+	struct ace6_pmic_sample sample = { .value = -1 };
+	assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED);
+	assert(sample.value == -1 && !pmic.pending);
+
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id replacement = pmic_ufcs_session;
+	assert(!ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &replacement));
+	make_reply(ACE6_BATT_UFCS_RUNNING, 0, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED && pmic.pending);
+	assert(!ace6_adsp_pmic_result_in_session(&sample, &replacement) && sample.value == 0);
+	puts("UFCS PMIC: stale attachment reply drained and replacement channel reply preserved");
+}

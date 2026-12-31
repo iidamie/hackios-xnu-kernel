@@ -348,12 +348,21 @@ test_ufcs_dpdm_before_start(void)
 }
 
 static void
+ufcs_replace_channel(void)
+{
+    ++mock_ufcs_session.transport;
+    ace6_adsp_pmic_reconnect(); /* Closing clears the old channel's slot. */
+    reply_error = EAGAIN;
+    ++now;
+    assert(battery_poll());
+}
+
+static void
 test_ufcs_channel_replacement(void)
 {
     ufcs_read_pdo(ACE6_UFCS_EMARK_READY);
     assert(pending && query == ACE6_UFCS_EMARK);
-    mock_ufcs_session.transport++;
-    ufcs_reply(1);
+    ufcs_replace_channel();
     assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && battery.ufcs.owns_dpdm);
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(1);
@@ -403,8 +412,7 @@ test_ufcs_attachment_replacement(void)
     ufcs_reply(0);
     assert(pending && query == ACE6_USB_IN_STATUS);
     ufcs_reply(1);
-    mock_ufcs_session.transport++;
-    ufcs_reply(5000000);
+    ufcs_replace_channel();
     assert(!pending && !set_pending && !ace6_adsp_battery_client.release());
 
     /* A complete idle, MOS and VBUS chain in the new generation can

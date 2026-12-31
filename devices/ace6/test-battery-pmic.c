@@ -735,6 +735,8 @@ test_ufcs_wire(void)
 	puts("UFCS PMIC codec: PDOs, cable and vendor power, MOS readback, fragmented replies and interleaved events passed");
 }
 
+#include "test-battery-ufcs-pdo.inc"
+
 int
 main(void)
 {
@@ -744,6 +746,9 @@ main(void)
 	test_usb_notification();
 	test_set_requests();
 	test_ufcs_wire();
+	test_ufcs_pdo_transaction();
+	test_ufcs_pdo_failures();
+	test_ufcs_session_results();
 	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;
 }
