@@ -43,13 +43,24 @@ static unsigned wakeups, sent, query, probes, ufcs_notices;
 static struct ace6_ufcs_session_id mock_ufcs_session = { 1, 1 };
 static struct ace6_ufcs_pdo mock_pdo;
 static uint64_t mock_ufcs_word;
+static struct ace6_ufcs_btb_sample mock_btb;
 static bool mock_pump_active;
-static int mock_pump_error;
+static int mock_pump_error, mock_pump_stop_error;
+static unsigned mock_pump_stop_attempts;
 
 int ace6_sc8517_read_enabled(bool *enabled)
 {
     if (mock_pump_error) return mock_pump_error;
     *enabled = mock_pump_active;
+    return 0;
+}
+int ace6_sc8517_shutdown_owned(bool *owned)
+{
+    assert(*owned);
+    ++mock_pump_stop_attempts;
+    if (mock_pump_stop_error) return mock_pump_stop_error;
+    mock_pump_active = false;
+    *owned = false;
     return 0;
 }
 static unsigned usbtemp_requests, usbtemp_invalidations;
@@ -109,7 +120,7 @@ void ace6_usbtemp_invalidate(void)
     usbtemp_invalidations++;
 }
 struct ace6_usbtemp_status ace6_usbtemp_snapshot(void) { return connector; }
-struct ace6_ufcs_btb_sample ace6_usbtemp_btb_snapshot(void) { return (struct ace6_ufcs_btb_sample){ 0 }; }
+struct ace6_ufcs_btb_sample ace6_usbtemp_btb_snapshot(void) { return mock_btb; }
 static struct ace6_charge_gauge mock_gauge;
 bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
 {

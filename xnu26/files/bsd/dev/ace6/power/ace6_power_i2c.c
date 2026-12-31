@@ -65,8 +65,9 @@ power_i2c_wait_us(unsigned us)
 	return true;
 }
 
-int
-ace6_sc8517_read_enabled(bool *enabled)
+/* Exactly one operation per hub claim. Shutdown is selected only by its owner. */
+static int
+power_i2c_sc8517(bool *enabled, bool *owned)
 {
 	const vm_offset_t sda = 0xf1ce000u, scl = 0xf1cf000u;
 	const vm_offset_t pin_page = trunc_page(sda);
@@ -87,18 +88,34 @@ ace6_sc8517_read_enabled(bool *enabled)
 	bool active;
 	if (pins && geni.gcc.base && geni.i2c.se.base) {
 		const char *error = ace6_hub_i2c_begin(&geni);
-		if (!error) error = ace6_sc8517_read_work_status(&geni.i2c, &active);
+		if (!error) {
+			error = owned ? ace6_sc8517_stop_work(&geni.i2c, owned) :
+			    ace6_sc8517_read_work_status(&geni.i2c, &active);
+		}
 		if (geni.i2c.se.saved && !ace6_hub_i2c_wait_complete(&geni) && !error)
 			error = "GENI idle timeout";
 		restored = ace6_hub_i2c_end(&geni);
 		result = (error || !restored) ? EIO : 0;
-		if (result) hakios_tl("ace6-battery: SC8517 readback error=%s restored=%u\n",
-		    error ? error : "resource restoration", (unsigned)restored);
+		if (result) hakios_tl("ace6-battery: SC8517 %s error=%s restored=%u\n",
+		    owned ? "shutdown" : "readback", error ? error : "resource restoration", (unsigned)restored);
 	}
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
 	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, gcc_bytes);
 	if (pins) ml_io_unmap(pins, pin_bytes);
 	ace6_power_i2c_release(restored);
-	if (!result) *enabled = active;
+	if (!result && enabled) *enabled = active;
 	return result;
+}
+
+int
+ace6_sc8517_read_enabled(bool *enabled)
+{
+	return power_i2c_sc8517(enabled, NULL);
+}
+
+int
+ace6_sc8517_shutdown_owned(bool *owned)
+{
+	if (!*owned) return EPERM;
+	return power_i2c_sc8517(NULL, owned);
 }

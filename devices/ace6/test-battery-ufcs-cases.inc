@@ -13,6 +13,9 @@ ufcs_reset(void)
     mock_ufcs_session = (struct ace6_ufcs_session_id){ 1, 1 };
     mock_pump_active = false;
     mock_pump_error = 0;
+    mock_pump_stop_error = 0;
+    mock_pump_stop_attempts = 0;
+    mock_btb = (struct ace6_ufcs_btb_sample){ 0 };
     wired_round(ACE6_USB_TYPE_BRICK_ID, 0, 1, 500000, 5000000);
     assert(battery.ufcs.phase == BATT_UFCS_CHECK_IDLE && !battery.setting);
 }
@@ -220,7 +223,7 @@ test_ufcs_pump_interlocks(void)
     mock_pump_error = 0;
     mock_pump_active = true;
     ufcs_reply_preflight(0);
-    assert(battery.ufcs.foreign_session && !set_pending);
+    assert(battery.ufcs.foreign_session && !set_pending && !mock_pump_stop_attempts);
     now = battery.ufcs.due_ms;
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     mock_pump_active = false;
@@ -309,6 +312,84 @@ test_ufcs_exit_interlocks(void)
 }
 
 static void
+test_ufcs_owned_shutdown(void)
+{
+    ufcs_reset();
+    ufcs_start_request();
+    /* Stand in for ownership acquired by the future authenticated BYPASS entry. */
+    battery.ufcs.owns_pump = mock_pump_active = true;
+    mock_btb = (struct ace6_ufcs_btb_sample){ .started_ms = now, .sampled_ms = now, .valid = true };
+    assert(battery_poll() && set_pending && !mock_pump_stop_attempts);
+
+    mock_btb.valid = false;
+    mock_pump_stop_error = EIO;
+    assert(battery_poll() && set_pending && mock_pump_stop_attempts == 1);
+    assert(battery.ufcs.owns_pump && !ace6_adsp_battery_client.release());
+
+    mock_btb.valid = true;
+    ufcs_reply(0); /* A recovered sample cannot undo the latched shutdown. */
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_STOP_PUMP && !pending && !set_pending);
+    now = battery.ufcs.pump_retry_ms - 1;
+    assert(battery_poll() && mock_pump_stop_attempts == 1 && !pending);
+    mock_pump_stop_error = 0;
+    ++now;
+    assert(battery_poll() && mock_pump_stop_attempts == 2 && !battery.ufcs.owns_pump);
+    assert(!mock_pump_active && !ace6_adsp_battery_client.release());
+    ufcs_complete_exit(true);
+    assert(ace6_adsp_battery_client.release());
+
+    ufcs_reset();
+    battery.ufcs.owns_pump = mock_pump_active = true;
+    mock_pump_stop_error = EIO;
+    battery.ufcs.pump_retry_ms = now + ACE6_UFCS_MONITOR_MS;
+    ace6_adsp_battery_client.stop();
+    assert(mock_pump_stop_attempts == 1 && battery.ufcs.owns_pump);
+    assert(!ace6_adsp_battery_client.release());
+    mock_pump_stop_error = 0;
+    ace6_adsp_battery_client.stop();
+    assert(mock_pump_stop_attempts == 2 && !mock_pump_active);
+    assert(ace6_adsp_battery_client.release());
+    puts("UFCS owned pump: stop before draining PMIC, retry verification and retain handoff interlocks passed");
+}
+
+static void
+test_ufcs_runtime_btb(void)
+{
+    now += ACE6_UFCS_BTB_STOP_SAMPLES * ACE6_UFCS_BTB_CHECK_MS;
+    ufcs_reset();
+    ufcs_start_request();
+    battery.ufcs.owns_pump = mock_pump_active = true;
+    for (unsigned remaining = ACE6_UFCS_BTB_STOP_SAMPLES - 1; remaining; --remaining) {
+        uint64_t sampled = now - remaining * ACE6_UFCS_BTB_CHECK_MS;
+        struct ace6_ufcs_btb_sample btb = {
+            .started_ms = sampled, .sampled_ms = sampled, .usb_mc = ACE6_UFCS_BTB_LIMIT_MC, .valid = true,
+        };
+        assert(ace6_ufcs_btb_observe(&battery.ufcs.btb, &btb, sampled));
+        mock_btb = btb;
+    }
+    now = mock_btb.sampled_ms;
+    assert(battery_poll() && set_pending && !mock_pump_stop_attempts);
+    now += ACE6_UFCS_BTB_CHECK_MS;
+    mock_btb.started_ms = mock_btb.sampled_ms = now;
+    assert(battery_poll() && set_pending && mock_pump_stop_attempts == 1);
+    assert(!battery.ufcs.owns_pump && battery.ufcs.btb.tripped);
+    ufcs_reply(0);
+    now = battery.ufcs.due_ms;
+    ufcs_complete_exit(true);
+    wired_round(ACE6_USB_TYPE_BRICK_ID, 0, 1, 500000, 5000000);
+    assert(battery.last_sdp.icl_ua == ACE6_UFCS_BTB_FALLBACK_ICL_UA && battery.ufcs.btb.tripped);
+    assert(battery.setting && battery.set_limits.icl_ua == 500000);
+    complete_sdp_sets();
+    wired_round(ACE6_USB_TYPE_BRICK_ID, 0, 1, 500000, 5000000);
+    assert(battery.aicl.target_ua == ACE6_UFCS_BTB_FALLBACK_ICL_UA);
+    complete_aicl(0, false);
+    assert(battery.aicl_result_ua == 900000);
+    battery_qualify_sdp(now, 0);
+    assert(!battery.ufcs.btb.tripped && !battery.ufcs.attempted);
+    puts("UFCS worker BTB: stock disable threshold, 1 A buck vote and unplug clear passed");
+}
+
+static void
 test_ufcs_dpdm_before_start(void)
 {
     for (unsigned i = 0; i < 3; i++) {
@@ -375,6 +456,17 @@ test_ufcs_channel_replacement(void)
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
     ufcs_reply(0);
+    assert(ace6_adsp_battery_client.release());
+
+    ufcs_reset();
+    ufcs_start_request();
+    battery.ufcs.owns_pump = mock_pump_active = true;
+    mock_btb = (struct ace6_ufcs_btb_sample){ .started_ms = now, .sampled_ms = now, .valid = true };
+    ufcs_replace_channel();
+    assert(mock_pump_stop_attempts == 1 && !battery.ufcs.owns_pump);
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !ace6_adsp_battery_client.release());
+    now = battery.ufcs.due_ms;
+    ufcs_complete_exit(false);
     assert(ace6_adsp_battery_client.release());
     puts("UFCS channel replacement: stale capability and foreign stop rejected, verified handoff passed");
 }
@@ -790,23 +882,28 @@ test_ufcs_monitor_btb(void)
     assert(!ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1501, &sample.btb));
     assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
 
-    uint64_t ms = 1500;
-    for (unsigned i = 0; i < 18; i++, ms += 500) {
+    uint64_t ms = 2000;
+    for (unsigned i = 0; i < 9 + ACE6_UFCS_BTB_STOP_SAMPLES - 1; i++, ms += ACE6_UFCS_BTB_CHECK_MS) {
         sample = monitor_sample(ms);
         sample.btb.battery_mc = i < 8 ? 80000 : 79999;
         sample.btb.usb_mc = i > 8 ? 80000 : 79999;
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
         const unsigned expected = i < 8 ? i + 1 : i - 8;
-        assert(monitor.btb_hot_samples == expected);
+        assert(monitor.btb.hot_samples == expected);
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms + 1, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
-        assert(monitor.btb_hot_samples == expected);
+        assert(monitor.btb.hot_samples == expected);
+        sample = monitor_sample(ms + ACE6_UFCS_MONITOR_MS);
+        sample.btb.mos_mc = 80000;
+        assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, sample.sampled_ms, &ceiling) ==
+            ACE6_UFCS_MONITOR_LIMIT);
+        assert(monitor.btb.hot_samples == expected);
     }
     sample = monitor_sample(ms);
     sample.btb.mos_mc = 80000;
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) == ACE6_UFCS_MONITOR_STOP);
     assert(monitor.stopping && !ceiling);
     assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
-    assert(monitor.btb_hot_samples == 0);
+    assert(monitor.btb.hot_samples == 0);
 
     sample = monitor_sample(ms);
     assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, ms, &sample.btb));
@@ -822,6 +919,8 @@ main(void)
     test_ufcs_probe();
     test_ufcs_pump_interlocks();
     test_ufcs_exit_interlocks();
+    test_ufcs_owned_shutdown();
+    test_ufcs_runtime_btb();
     test_ufcs_dpdm_before_start();
     test_ufcs_channel_replacement();
     test_ufcs_attachment_replacement();

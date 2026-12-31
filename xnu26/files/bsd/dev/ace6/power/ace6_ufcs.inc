@@ -42,12 +42,13 @@ battery_ufcs_end(uint64_t now, int error)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	if (error) hakios_tl("ace6-battery: UFCS phase=%u error=%d\n", ufcs->phase, error);
-	if (ufcs->owns_dpdm) {
-		bool retry = ufcs->phase >= BATT_UFCS_EXIT_CHECK;
+	if (ufcs->owns_dpdm || ufcs->owns_pump) {
+		bool retry = ufcs->phase >= BATT_UFCS_EXIT_STOP_PUMP;
+		enum battery_ufcs_phase phase = ufcs->owns_pump ? BATT_UFCS_EXIT_STOP_PUMP : BATT_UFCS_EXIT_CHECK;
 		ufcs->exit_polls = 0;
 		ufcs->exit_sent = false;
 		ufcs->idle_session = (struct ace6_ufcs_session_id){ 0 };
-		battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, retry ? now + BATT_PERIOD_MS : now);
+		battery_ufcs_advance(phase, retry ? now + BATT_PERIOD_MS : now);
 		return UFCS_EXIT_POLL_MS;
 	}
 	if (ufcs->foreign_session) {
@@ -84,6 +85,22 @@ battery_ufcs_read_exit_input(uint64_t now)
 	battery_ufcs_advance(BATT_UFCS_EXIT_INPUT, now);
 }
 
+static void
+battery_ufcs_stop_owned(uint64_t now, bool final_attempt)
+{
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	if (!ufcs->owns_pump || (!final_attempt && now < ufcs->pump_retry_ms)) return;
+	/* SC8517 is AP-owned hardware on SE8. Stop it even if GLINK is
+	 * unavailable or still holds an unrelated in-flight reply. */
+	ufcs->pump_stop_requested = true;
+	int error = ace6_sc8517_shutdown_owned(&ufcs->owns_pump);
+	if (error) {
+		ufcs->pump_retry_ms = battery_now_ms() + ACE6_UFCS_MONITOR_MS;
+		hakios_tl("ace6-battery: UFCS pump shutdown error=%d still_owned=%u\n",
+		    error, (unsigned)ufcs->owns_pump);
+	} else hakios_tl("ace6-battery: UFCS SC8517 MOS off and watchdog disabled\n");
+}
+
 static unsigned
 battery_poll_ufcs(uint64_t now, bool stopping)
 {
@@ -91,10 +108,19 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	bool connected = battery_check_notice();
 	struct ace6_ufcs_session_id live;
 	ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
-	bool exiting = ufcs->phase >= BATT_UFCS_EXIT_CHECK;
-	bool abort_probe = !exiting && !ufcs->foreign_session &&
-	    (stopping || !connected || !ace6_ufcs_same_session(ufcs->session, live) ||
-	    !battery_ufcs_safe(now) || (ufcs->notices & ACE6_UFCS_SESSION_ABORT));
+	bool exiting = ufcs->phase >= BATT_UFCS_EXIT_STOP_PUMP;
+	bool abort_probe = false;
+	if (!exiting && !ufcs->foreign_session) {
+		const struct ace6_ufcs_btb_sample btb = ace6_usbtemp_btb_snapshot();
+		bool was_tripped = ufcs->btb.tripped;
+		bool fresh_btb = ace6_ufcs_btb_observe(&ufcs->btb, &btb, battery_now_ms());
+		if (!was_tripped && ufcs->btb.tripped) hakios_tl("ace6-battery: UFCS BTB protection tripped\n");
+		abort_probe = ufcs->pump_stop_requested || stopping || !connected ||
+		    !ace6_ufcs_same_session(ufcs->session, live) || !battery_ufcs_safe(now) ||
+		    (ufcs->notices & ACE6_UFCS_SESSION_ABORT) || ufcs->btb.tripped ||
+		    (ufcs->owns_pump && !fresh_btb);
+	}
+	if (exiting || abort_probe) battery_ufcs_stop_owned(now, false);
 	bool set = ufcs->phase == BATT_UFCS_DPDM || ufcs->phase == BATT_UFCS_START ||
 	    ufcs->phase == BATT_UFCS_EXIT || ufcs->phase == BATT_UFCS_RELEASE_DPDM;
 	if (ufcs->waiting) {
@@ -306,6 +332,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		uint64_t due = ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE ? ufcs->deadline_ms : now;
 		return battery_ufcs_end(due, ECANCELED);
 	}
+	if (ufcs->phase == BATT_UFCS_EXIT_STOP_PUMP) {
+		if (ufcs->owns_pump) return UFCS_EXIT_POLL_MS;
+		if (!ufcs->owns_dpdm) return battery_ufcs_end(now, 0);
+		battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, now);
+	}
 	if (ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE) {
 		if (!(ufcs->notices & ACE6_UFCS_HANDSHAKE))
 			return now < ufcs->deadline_ms ? 10 : battery_ufcs_end(now, ETIMEDOUT);
@@ -422,8 +453,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 static unsigned
 battery_quiesce(void)
 {
-	if (battery.ufcs.phase != BATT_UFCS_IDLE && battery.protection.active)
-		return battery_poll_usb_protection(battery_now_ms());
+	if (battery.ufcs.phase != BATT_UFCS_IDLE && battery.protection.active) {
+		uint64_t now = battery_now_ms();
+		battery_ufcs_stop_owned(now, false);
+		return battery_poll_usb_protection(now);
+	}
 	if (battery.ufcs.phase != BATT_UFCS_IDLE) return battery_poll_ufcs(battery_now_ms(), true);
 	return battery_qc2_quiesce();
 }

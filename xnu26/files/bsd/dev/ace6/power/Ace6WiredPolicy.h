@@ -76,6 +76,7 @@ struct ace6_wired_input {
 	int32_t usb_subtype;
 	bool dcp_allowed, fixed_qc, qc2_high_verified, display_asleep;
 	int32_t vbus_uv, port_limit_ua;
+	uint32_t protection_icl_ua; /* Zero means no independent input-current vote. */
 	int32_t temperature_centi, cell_max_mv, soc;
 	int32_t power_role, charger_status;
 	unsigned temp_region;
@@ -255,6 +256,8 @@ ace6_wired_limits(const struct ace6_wired_input *input)
 		else if (dcp) out.icl_ua = DCP_ICL_UA;
 		else out.icl_ua = (uint32_t)input->port_limit_ua < SDP_ICL_UA ?
 		    (uint32_t)input->port_limit_ua : SDP_ICL_UA;
+		if (input->protection_icl_ua && out.icl_ua > input->protection_icl_ua)
+			out.icl_ua = input->protection_icl_ua;
 	}
 	if (!input->connector_safe) out.blocked |= ACE6_WIRED_CONNECTOR;
 	if (!input->discharge_safe) out.blocked |= ACE6_WIRED_DISCHARGE;

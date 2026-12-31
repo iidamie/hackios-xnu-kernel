@@ -92,7 +92,7 @@ enum battery_ufcs_phase {
 	BATT_UFCS_WAIT_HANDSHAKE, BATT_UFCS_DEVICE_LOW, BATT_UFCS_DEVICE_HIGH,
 	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_WAIT_EMARK, BATT_UFCS_READ_EMARK,
 	BATT_UFCS_WAIT_POWER, BATT_UFCS_READ_POWER, BATT_UFCS_SOURCE_LOW, BATT_UFCS_SOURCE_HIGH,
-	BATT_UFCS_READ_ADSP_MOS,
+	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_EXIT_STOP_PUMP,
 	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP,
 	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS, BATT_UFCS_RELEASE_DPDM,
 };
@@ -100,11 +100,13 @@ enum battery_ufcs_phase {
 struct battery_ufcs {
 	enum battery_ufcs_phase phase;
 	struct ace6_ufcs_caps caps;
+	struct ace6_ufcs_btb_window btb;
 	struct ace6_ufcs_session_id session, request_session, idle_session;
 	unsigned notices, exit_polls;
 	uint32_t info_low;
-	uint64_t due_ms, deadline_ms;
+	uint64_t due_ms, deadline_ms, pump_retry_ms;
 	bool attempted, waiting, owns_dpdm, owns_session, exit_sent, foreign_session, exit_input_present;
+	bool owns_pump, pump_stop_requested;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
@@ -612,6 +614,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		 * Forget our previous actuation only on a confirmed removal. */
 		if (present == 0) {
 			battery.ufcs.attempted = false;
+			battery.ufcs.btb = (struct ace6_ufcs_btb_window){ 0 };
 			battery.policy_stopped = false;
 			battery.policy_stop_failed = false;
 			battery.policy_enabled_once = false;
@@ -651,6 +654,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		.display_asleep = !__atomic_load_n(&display_on, __ATOMIC_ACQUIRE),
 		.vbus_uv = battery.value[ACE6_USB_VOLTAGE],
 		.port_limit_ua = battery.value[ACE6_USB_PORT_LIMIT],
+		.protection_icl_ua = battery.ufcs.btb.tripped ? ACE6_UFCS_BTB_FALLBACK_ICL_UA : 0,
 		.temperature_centi = gauge.temperature_centi,
 		.cell_max_mv = gauge.cell_max_mv,
 		.soc = gauge.soc,
@@ -883,7 +887,10 @@ static unsigned
 battery_poll(void)
 {
 	uint64_t now = battery_now_ms();
-	if (battery.protection.active) return battery_poll_usb_protection(now);
+	if (battery.protection.active) {
+		battery_ufcs_stop_owned(now, false);
+		return battery_poll_usb_protection(now);
+	}
 	if (battery.ufcs.phase != BATT_UFCS_IDLE) {
 		unsigned interval = battery_poll_ufcs(now, false);
 		return interval ? interval : 10;
@@ -1034,6 +1041,8 @@ battery_poll(void)
 static void
 battery_stop(void)
 {
+	/* A lost GLINK transport can end the worker without calling quiesce. */
+	battery_ufcs_stop_owned(battery_now_ms(), true);
 	ace6_adsp_pmic_stop();
 	if (battery.sdp_qualify) ace6_usbdischg_stop();
 	if (battery.sdp_qualify) ace6_usbtemp_stop();
@@ -1053,7 +1062,7 @@ static bool
 battery_release(void)
 {
 	/* ADSP requests a hardware reset when the client cannot hand off. */
-	return !battery.ufcs.owns_dpdm && !battery.ufcs.foreign_session;
+	return !battery.ufcs.owns_pump && !battery.ufcs.owns_dpdm && !battery.ufcs.foreign_session;
 }
 
 const struct ace6_adsp_client ace6_adsp_battery_client = {

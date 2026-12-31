@@ -26,9 +26,9 @@ struct ace6_ufcs_monitor {
 	struct ace6_ufcs_session_id session;
 	struct ace6_ufcs_impedance impedance;
 	struct ace6_ufcs_temperature temperature;
-	uint64_t armed_ms, source_ms, btb_ms;
+	struct ace6_ufcs_btb_window btb;
+	uint64_t armed_ms, source_ms;
 	uint32_t impedance_ma, temperature_ma;
-	unsigned btb_hot_samples;
 	bool active, sampled, stopping;
 };
 
@@ -47,7 +47,8 @@ ace6_ufcs_monitor_begin(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_sess
 		return false;
 	*monitor = (struct ace6_ufcs_monitor){
 		.session = live, .active = true, .armed_ms = armed_ms,
-		.impedance_ma = ACE6_UFCS_BOARD_MAX_MA, .btb_ms = btb->started_ms,
+		.impedance_ma = ACE6_UFCS_BOARD_MAX_MA,
+		.btb = { .started_ms = btb->started_ms, .checked_slot = armed_ms / ACE6_UFCS_BTB_CHECK_MS, .seen = true },
 	};
 	return true;
 }
@@ -70,18 +71,13 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 	if (monitor->stopping || !ace6_ufcs_same_session(monitor->session, sample->session) ||
 	    !sample->pack_verified || !sample->gauge_safe || !sample->connector_safe ||
 	    !sample->temperature_valid || !sample->adsp_mos_off || !sample->physical_mos_on ||
-	    !ace6_ufcs_btb_fresh(&sample->btb, now) || sample->btb.started_ms < monitor->btb_ms ||
+	    !ace6_ufcs_btb_observe(&monitor->btb, &sample->btb, now) || monitor->btb.tripped ||
 	    sample->sampled_ms < monitor->armed_ms || sample->sampled_ms < monitor->source_ms || now < sample->sampled_ms ||
 	    now - sample->sampled_ms > ACE6_UFCS_MONITOR_MS || !sample->source.mv || !sample->source.ma ||
 	    sample->cell_min_mv <= 0 || sample->cell_min_mv > ACE6_UFCS_TARGET_MV / 2)
 		return ace6_ufcs_monitor_stop(monitor);
 
 	if (!monitor->sampled || sample->sampled_ms - monitor->source_ms >= ACE6_UFCS_MONITOR_MS) {
-		if (sample->btb.started_ms > monitor->btb_ms) {
-			monitor->btb_ms = sample->btb.started_ms;
-			monitor->btb_hot_samples = ace6_ufcs_btb_hot(&sample->btb) ? monitor->btb_hot_samples + 1 : 0;
-			if (monitor->btb_hot_samples == ACE6_UFCS_BTB_HOT_SAMPLES) return ace6_ufcs_monitor_stop(monitor);
-		}
 		if (!ace6_ufcs_mos_vote(&monitor->impedance, &sample->source, sample->cell_min_mv,
 		    &monitor->impedance_ma)) return ace6_ufcs_monitor_stop(monitor);
 		monitor->temperature_ma = ace6_ufcs_temperature_vote(&monitor->temperature, sample->shell_temp_decic);

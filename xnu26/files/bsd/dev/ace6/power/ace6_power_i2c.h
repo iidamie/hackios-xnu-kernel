@@ -8,5 +8,7 @@
 bool ace6_power_i2c_claim(void);
 void ace6_power_i2c_release(bool restored);
 int ace6_sc8517_read_enabled(bool *enabled);
+/* Caller owns the physical pump; cleared only after MOS and watchdog readback. */
+int ace6_sc8517_shutdown_owned(bool *owned);
 
 #endif
