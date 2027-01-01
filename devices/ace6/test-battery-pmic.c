@@ -641,10 +641,10 @@ test_ufcs_wire(void)
 	assert(available && !pmic.pending);
 	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) ==
 	    (ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED));
-	pmic.ufcs_notices = ACE6_UFCS_FIRMWARE_EXIT;
+	pmic.ufcs_notices = ACE6_UFCS_FIRMWARE_RESET;
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == ECANCELED);
 	assert(available && !pmic.pending);
-	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_FIRMWARE_EXIT);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_FIRMWARE_RESET);
 
 	/* A new START drops old ready events but preserves a new handshake. */
 	pmic.ufcs_notices = ACE6_UFCS_SESSION_READY;

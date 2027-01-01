@@ -112,7 +112,7 @@ static void
 test_ufcs_pdo_failures(void)
 {
 	enum { WAIT_READY, WAIT_VOLTAGE_ACK, WAIT_CURRENT_ACK };
-	enum { TIMEOUT, REJECT, UNPLUG, REPLACE, DERATE, REVOKE };
+	enum { TIMEOUT, REJECT, UNPLUG, STOP_PUMP, REPLACE, DERATE, REVOKE };
 	for (unsigned stage = WAIT_READY; stage <= WAIT_CURRENT_ACK; ++stage) {
 		for (unsigned scenario = TIMEOUT; scenario <= REVOKE; ++scenario) {
 			if (stage == WAIT_READY && scenario == REJECT) continue;
@@ -139,8 +139,8 @@ test_ufcs_pdo_failures(void)
 			} else if (scenario == REJECT) {
 				ufcs_pdo_reply(property, 1);
 				expected = EPROTO;
-			} else if (scenario == UNPLUG) {
-				ufcs_pdo_notice(0x50);
+			} else if (scenario == UNPLUG || scenario == STOP_PUMP) {
+				ufcs_pdo_notice(scenario == STOP_PUMP ? 0x73 : 0x50);
 				if (stage != WAIT_READY) {
 					assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending);
 					ufcs_pdo_reply(property, 0);
@@ -184,7 +184,7 @@ test_ufcs_pdo_failures(void)
 	ufcs_pdo_check_write(0x3d, 1);
 	ufcs_pdo_reply(0x3d, 0);
 	assert(!ace6_adsp_pmic_result_in_session(NULL, &pdo.session));
-	puts("UFCS PDO: rejection, timeouts, protection revocation, unplug and transport replacement passed");
+	puts("UFCS PDO: rejection, timeouts, protection revocation, pump stop, unplug and transport replacement passed");
 }
 
 static void
@@ -198,13 +198,16 @@ test_ufcs_session_results(void)
 	struct ace6_ufcs_session_id live;
 	assert(!ace6_adsp_pmic_take_ufcs_notices(&live));
 	assert(ace6_ufcs_same_session(session, live) && pmic.pending);
+	ufcs_pdo_notice(0x73);
+	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_STOP_PUMP);
+	assert(ace6_ufcs_same_session(session, live) && pmic.pending);
 	make_reply(ACE6_BATT_UFCS_RUNNING, 0, 0, incoming + 16);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
 	struct ace6_pmic_sample sample = { .value = -1 };
 	assert(!ace6_adsp_pmic_result_in_session(&sample, &session) && sample.value == 0);
 
 	const struct { uint32_t code; unsigned flag; } aborts[] = {
-		{ 0x73, ACE6_UFCS_FIRMWARE_EXIT }, { 0x7e, ACE6_UFCS_FIRMWARE_RESET },
+		{ 0x50, ACE6_UFCS_ATTACHMENT_CHANGED }, { 0x7e, ACE6_UFCS_FIRMWARE_RESET },
 	};
 	for (unsigned i = 0; i < sizeof(aborts) / sizeof(aborts[0]); i++) {
 		ufcs_pdo_test_open();
@@ -227,5 +230,5 @@ test_ufcs_session_results(void)
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
 	assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED && pmic.pending);
 	assert(!ace6_adsp_pmic_result_in_session(&sample, &replacement) && sample.value == 0);
-	puts("UFCS PMIC: test-mode events preserve the session, exit/reset drain stale replies, replacement reply preserved");
+	puts("UFCS PMIC: test mode and pump stop preserve the session, unplug/reset drain stale replies, replacement reply preserved");
 }

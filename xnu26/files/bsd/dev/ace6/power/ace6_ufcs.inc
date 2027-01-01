@@ -143,6 +143,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		if (!was_tripped && ufcs->btb.tripped) hakios_tl("ace6-battery: UFCS BTB protection tripped\n");
 		const char *abort_reason = NULL;
 		if (ufcs->pump_stop_requested || stopping) abort_reason = "shutdown";
+		else if (ufcs->owns_pump && (ufcs->notices & ACE6_UFCS_STOP_PUMP)) abort_reason = "firmware pump stop";
 		else if (!connected) abort_reason = "PMIC channel offline";
 		else if (!ace6_ufcs_same_session(ufcs->session, live)) abort_reason = "session changed";
 		else if (!battery_ufcs_safe(now)) abort_reason = "charging protection";
@@ -174,6 +175,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 		}
 		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
+		if (!exiting && ufcs->owns_pump && (ufcs->notices & ACE6_UFCS_STOP_PUMP)) {
+			battery_ufcs_stop_owned(now, false);
+			abort_probe = true;
+		}
 		if (!ace6_ufcs_same_session(ufcs->request_session, live)) {
 			if (ufcs->phase == BATT_UFCS_CHECK_IDLE || ufcs->phase == BATT_UFCS_CHECK_MOS)
 				ufcs->foreign_session = true;

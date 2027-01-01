@@ -50,7 +50,7 @@ ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_
 
 	if (!ace6_ufcs_same_session(pdo->session, pmic_ufcs_session) ||
 	    !ace6_ufcs_same_session(pdo->session, verified) || verdict != ACE6_UFCS_VERIFIED ||
-	    pdo->request.ma > protection_ma || (pmic.ufcs_notices & ACE6_UFCS_SESSION_ABORT))
+	    pdo->request.ma > protection_ma || (pmic.ufcs_notices & (ACE6_UFCS_SESSION_ABORT | ACE6_UFCS_STOP_PUMP)))
 		pdo->cancelled = true;
 
 	if (pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK || pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK) {

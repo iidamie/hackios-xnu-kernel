@@ -84,6 +84,12 @@ test_ufcs_auth_bridge(void)
 
     ufcs_auth_preflight(false);
     assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+    ufcs_notices = ACE6_UFCS_STOP_PUMP | ACE6_UFCS_FIRMWARE_RESET;
+    assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
+    assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
+
+    ufcs_auth_preflight(false);
+    assert(ace6_ufcs_provider_issue(&mock_provider, &command));
     now = battery.ufcs.deadline_ms;
     assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
     assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
@@ -91,6 +97,9 @@ test_ufcs_auth_bridge(void)
     for (unsigned verified = 0; verified < 2; verified++) {
         ufcs_auth_preflight(false);
         assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+        ufcs_notices = ACE6_UFCS_STOP_PUMP;
+        assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_PROVIDER);
+        assert(ace6_ufcs_same_session(battery.ufcs.session, mock_ufcs_session));
         assert(ace6_ufcs_provider_submit(&mock_provider, &provider));
         assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
         ace6_ufcs_provider_close(&mock_provider);
@@ -113,7 +122,7 @@ test_ufcs_auth_bridge(void)
         if (verified) assert(pending && query == ACE6_UFCS_PDOS);
         else assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
     }
-    puts("UFCS provider: wire layout, one response, close, timeout, stale attachment, separate ADSP verdict and watchdog interlock passed");
+    puts("UFCS provider: pump stop while idle, reset, unplug, timeout, separate ADSP verdict and watchdog interlock passed");
 }
 
 static void
@@ -425,6 +434,19 @@ test_ufcs_owned_shutdown(void)
     assert(ace6_adsp_battery_client.release());
 
     ufcs_reset();
+    ufcs_start_request();
+    battery.ufcs.owns_pump = mock_pump_active = true;
+    mock_btb = (struct ace6_ufcs_btb_sample){ .started_ms = now, .sampled_ms = now, .valid = true };
+    ufcs_notices = ACE6_UFCS_STOP_PUMP;
+    assert(battery_poll() && set_pending && mock_pump_stop_attempts == 1);
+    assert(!battery.ufcs.owns_pump && !mock_pump_active);
+    ufcs_reply(0);
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !ace6_adsp_battery_client.release());
+    now = battery.ufcs.due_ms;
+    ufcs_complete_exit(true);
+    assert(ace6_adsp_battery_client.release());
+
+    ufcs_reset();
     battery.ufcs.owns_pump = mock_pump_active = true;
     mock_pump_stop_error = EIO;
     battery.ufcs.pump_retry_ms = now + ACE6_UFCS_MONITOR_MS;
@@ -435,7 +457,7 @@ test_ufcs_owned_shutdown(void)
     ace6_adsp_battery_client.stop();
     assert(mock_pump_stop_attempts == 2 && !mock_pump_active);
     assert(ace6_adsp_battery_client.release());
-    puts("UFCS owned pump: stop before draining PMIC, retry verification and retain handoff interlocks passed");
+    puts("UFCS owned pump: firmware stop, stop before draining PMIC, retry verification and retain handoff interlocks passed");
 }
 
 static void
