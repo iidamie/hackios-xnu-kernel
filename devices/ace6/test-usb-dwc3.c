@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <string.h>
+#include "../../xnu26/files/bsd/sys/ace6_battery.h"
 #include "input/TouchDiagnostics.h"
 #include "usb/UefiShim.h"
 #include "uefi/files/ace6UsbPkg/Include/UsbWrapper.h"
@@ -97,6 +98,7 @@ static void ace6_ipa_receive_aborted(void){aborted++;}
 static uint32_t xu_core_read(uint32_t reg){return xu_mmio_read(ACE6_USB_CORE + reg);}
 static void xu_core_write(uint32_t reg, uint32_t v){xu_mmio_write(ACE6_USB_CORE + reg, v);}
 static bool xu_controller_quiet(void){return (model[DWC3_DSTS/4]&DWC3_DSTS_DEVCTRLHLT)&&!(model[DWC3_DCTL/4]&DWC3_DCTL_RUN_STOP)&&!model[DWC3_DALEPENA/4]&&!model[DWC3_GEVNTADRLO(0)/4];}
+static bool xu_dpdm_busy;
 #include "../../xnu26/files/Ace6UsbSession.inc"
 int main(void){unsigned cases=0;VOID *buffer=NULL;UINTN n;EFI_STATUS s;
 #define CHECK(c) do{assert(c);cases++;}while(0)
@@ -129,7 +131,13 @@ int main(void){unsigned cases=0;VOID *buffer=NULL;UINTN n;EFI_STATUS s;
  CHECK(Usb->AllocateTransferBuffer(Usb,CHUNK,(VOID **)&Blob)==EFI_SUCCESS);
  /* Reproduce a missed detach event with an addressed, configured device.
   * Exercise the production worker's session transition with real DWC3 code. */
- CHECK(xu_session_sync(1));
+ const struct ace6_battery_usb absent = { .online = 0, .type = -1 };
+ const struct ace6_battery_usb awaiting_type = { .online = 1, .type = -1 };
+ const struct ace6_battery_usb unavailable = { .online = -1, .type = -1 };
+ const struct ace6_battery_usb host = { .online = 1, .type = ACE6_USB_TYPE_SDP };
+ const struct ace6_battery_usb charger = { .online = 1, .type = ACE6_USB_TYPE_BRICK_ID };
+ CHECK(xu_session_sync(host));
+ CHECK(xu_dpdm_busy);
  CHECK(UsbfnPlatformIsVbusPresent()&&d->Started&&d->Endpoints[0].TransferStarted);
  Configured=RxPending=TxPending=BlobValid=RuntimeStopReplyPending=TRUE;
  Phase=Download;Total=1024;Received=512;BlobBytes=512;
@@ -137,22 +145,44 @@ int main(void){unsigned cases=0;VOID *buffer=NULL;UINTN n;EFI_STATUS s;
  size_t live_before=xu_dma_pool.live;
  unsigned abort_before=aborted;
  UINTN writes_before=writes;
- CHECK(xu_session_sync(-1)&&Configured&&writes==writes_before);
+ CHECK(xu_session_sync(unavailable)&&Configured&&writes==writes_before);
  n = 64;
  CHECK(Usb->Transfer(Usb, 1, EfiUsbEndpointDirectionDeviceRx, &n, Rx) == EFI_SUCCESS);
  strict_halt = active_bulk = true;
- CHECK(xu_session_sync(0)&&!d->Started&&!UsbfnPlatformIsVbusPresent());
+ CHECK(xu_session_sync(absent)&&!d->Started&&!UsbfnPlatformIsVbusPresent()&&!xu_dpdm_busy);
  CHECK(!Configured&&!RxPending&&!TxPending&&!BlobValid&&!RuntimeStopReplyPending);
  CHECK(Phase==Command&&!Received&&!Total&&!BlobBytes&&aborted==abort_before+1);
  CHECK(xu_controller_quiet()&&xu_dma_pool.live==live_before);
  CHECK(bulk_end_seen&&event_ack_seen&&!model[DWC3_GEVNTCOUNT(0)/4]);
  strict_halt = false;
  writes_before=writes;
- CHECK(xu_session_sync(0)&&xu_session_sync(-1)&&writes==writes_before);
- CHECK(xu_session_sync(1)&&d->Started&&UsbfnPlatformIsVbusPresent());
+ CHECK(xu_session_sync(absent)&&xu_session_sync(unavailable)&&writes==writes_before);
+ CHECK(xu_session_sync(awaiting_type)&&xu_session_sync(charger)&&writes==writes_before);
+ const int32_t charge_only_types[] = {
+   ACE6_USB_TYPE_DCP, ACE6_USB_TYPE_BRICK_ID, ACE6_USB_TYPE_HVDCP,
+   ACE6_USB_TYPE_HVDCP_3, ACE6_USB_TYPE_HVDCP_3P5
+ };
+ for (unsigned i = 0; i < sizeof(charge_only_types) / sizeof(charge_only_types[0]); ++i) {
+   struct ace6_battery_usb sample = { .online = 1, .type = charge_only_types[i] };
+   CHECK(xu_session_sync(host)&&d->Started&&xu_dpdm_busy);
+   /* A confirmed charger must park the gadget even if the detachment was missed. */
+   CHECK(xu_session_sync(sample)&&!d->Started&&!xu_dpdm_busy&&xu_controller_quiet());
+   CHECK(!UsbfnPlatformIsVbusPresent()&&
+       (model[DWC3_GUSB2PHYCFG(0)/4]&DWC3_GUSB2PHYCFG_SUSPHY));
+   writes_before = writes;
+   CHECK(xu_session_sync(sample)&&xu_session_sync(awaiting_type)&&writes==writes_before);
+ }
+ const struct ace6_battery_usb cdp = { .online = 1, .type = ACE6_USB_TYPE_CDP };
+ CHECK(xu_session_sync(cdp)&&d->Started&&UsbfnPlatformIsVbusPresent()&&xu_dpdm_busy);
  CHECK(!(model[DWC3_DCFG/4]&DWC3_DCFG_DEVADDR_MASK)&&d->Endpoints[0].TransferStarted);
  CHECK(xu_dma_pool.live==live_before&&!Configured);
  CHECK(xu_session_stop());
+ /* A failed PHY suspend readback cannot release DP/DM to charging firmware. */
+ xu_dpdm_busy = true;
+ model[DWC3_GUSB2PHYCFG(0)/4] = UINT32_MAX;
+ CHECK(!xu_session_park()&&xu_dpdm_busy);
+ model[DWC3_GUSB2PHYCFG(0)/4] = 0;
+ CHECK(xu_session_park()&&!xu_dpdm_busy);
  Usb->Transfer=host_transfer;Configured=TRUE;ace6_usb_crc_table(CrcTable);
  host_command("getvar:product");CHECK(host_prefix("OKAYace6-xnu-usb"));
  host_command("getvar:kernel-state");CHECK(host_prefix("OKAYrunning"));

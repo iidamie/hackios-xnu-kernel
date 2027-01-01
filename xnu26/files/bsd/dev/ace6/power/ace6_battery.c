@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/ace6_adsp.h>
 #include <sys/ace6_battery.h>
+#include <sys/ace6_usb.h>
 #include <sys/board/input.h>
 #include "../adsp/ace6_adsp_pmic.h"
 #include "Ace6WiredPolicy.h"

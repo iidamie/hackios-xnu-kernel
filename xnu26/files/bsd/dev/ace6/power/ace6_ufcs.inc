@@ -541,6 +541,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		error = ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &live);
 		break;
 	case BATT_UFCS_START:
+		/* Pure charging attachments release the AP gadget before ADSP
+		 * negotiates on DP/DM. Wait for the USB worker's hardware readback. */
+		if (!hakios_ace6_usb_dpdm_idle())
+			return now < ufcs->deadline_ms ? 10 : battery_ufcs_end(now, EBUSY);
 		/* PLQ110 uses a discrete VOOC PHY (DT type 2). The stock switch
 		 * sends USB_VOOCPHY_ENABLE only for an ADSP PHY (type 1). */
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_START, 1, &live);

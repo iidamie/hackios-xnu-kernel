@@ -156,6 +156,31 @@ ufcs_start_request(void)
 }
 
 static void
+test_ufcs_usb_handoff(void)
+{
+    for (unsigned released = 0; released < 2; ++released) {
+        ufcs_reset();
+        mock_usb_dpdm_busy = true;
+        assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+        ufcs_reply_preflight(0);
+        assert(battery.ufcs.phase == BATT_UFCS_START && !pending && !set_pending);
+        assert(!battery.ufcs.owns_session);
+        if (released) {
+            mock_usb_dpdm_busy = false;
+            assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_START);
+            assert(battery.ufcs.owns_session);
+        } else {
+            now = battery.ufcs.deadline_ms;
+            battery_poll();
+            assert(!set_pending && !battery.ufcs.owns_session && battery.ufcs.phase == BATT_UFCS_IDLE);
+            assert(battery.ufcs.attempted);
+        }
+        mock_usb_dpdm_busy = false;
+    }
+    puts("UFCS START waits for the USB gadget to release DP/DM and aborts safely on timeout");
+}
+
+static void
 test_ufcs_attachment_refresh(void)
 {
     ufcs_reset();
@@ -1042,6 +1067,7 @@ int
 main(void)
 {
     test_ufcs_auth_bridge();
+    test_ufcs_usb_handoff();
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();
     test_ufcs_probe();

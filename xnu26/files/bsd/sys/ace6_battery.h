@@ -34,6 +34,14 @@ ace6_battery_has_wired_policy(unsigned mode)
 	    mode == ACE6_BATTERY_SN28_UFCS_PROBE || mode == ACE6_BATTERY_SN28_UFCS_AUTH;
 }
 
+/* PLQ110 PMIC USB_ADAP_TYPE values. */
+enum {
+	ACE6_USB_TYPE_SDP = 1, ACE6_USB_TYPE_DCP = 2, ACE6_USB_TYPE_CDP = 3,
+	ACE6_USB_TYPE_ACA = 4, ACE6_USB_TYPE_C = 5, ACE6_USB_TYPE_PD = 6,
+	ACE6_USB_TYPE_PD_DRP = 7, ACE6_USB_TYPE_PD_PPS = 8, ACE6_USB_TYPE_BRICK_ID = 9,
+	ACE6_USB_TYPE_HVDCP = 0x80, ACE6_USB_TYPE_HVDCP_3 = 0x81, ACE6_USB_TYPE_HVDCP_3P5 = 0x82,
+};
+
 struct ace6_battery_usb {
 	int32_t online;
 	int32_t voltage_uv, current_ua, type; /* -1 when the PMIC has no valid reading. */

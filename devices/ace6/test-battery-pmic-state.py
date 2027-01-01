@@ -48,9 +48,12 @@ static struct ace6_ufcs_pdo mock_pdo;
 static uint64_t mock_ufcs_word;
 static struct ace6_ufcs_btb_sample mock_btb;
 static bool mock_pump_active, mock_watchdog_armed;
+static bool mock_usb_dpdm_busy;
 static int mock_pump_error, mock_pump_stop_error;
 static unsigned mock_pump_stop_attempts;
 static struct ace6_ufcs_provider mock_provider;
+
+bool hakios_ace6_usb_dpdm_idle(void) { return !mock_usb_dpdm_busy; }
 
 int ace6_sc8517_read_enabled(bool *enabled)
 {

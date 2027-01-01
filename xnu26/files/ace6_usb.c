@@ -10,6 +10,7 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <sys/ace6_battery.h>
+#include <sys/ace6_usb.h>
 
 #include "ace6/probe_mmio.h"
 #include "ace6/GpuStage26.h"
@@ -32,6 +33,7 @@ static bool xu_writes_enabled;
 static bool xu_touched;
 static bool xu_started;
 static bool xu_cleaned;
+static bool xu_dpdm_busy;
 static unsigned xu_polls, xu_events, xu_errors;
 static struct ace6_usb_gate xu_gate;
 static struct ace6_usb_context xu_context;
@@ -263,6 +265,12 @@ xu_force_halt(void)
 
 #include "Ace6UsbSession.inc"
 
+bool
+hakios_ace6_usb_dpdm_idle(void)
+{
+	return !__atomic_load_n(&xu_dpdm_busy, __ATOMIC_ACQUIRE);
+}
+
 static void
 xu_cleanup(void)
 {
@@ -367,7 +375,10 @@ xu_setup(void)
 		return false;
 	}
 	ace6_usb_crc_table(CrcTable);
-	if (!xu_session_start()) return false;
+	const struct ace6_battery_usb sample = ace6_battery_usb_snapshot();
+	if (xu_port_role(sample) == XU_PORT_NO_DATA) {
+		if (!xu_session_park()) return false;
+	} else if (!xu_session_start()) return false;
 	xu_started = true;
 	hakios_say("ACE6 XNU USB SERVICE READY; serial=ACE6XNU01 dma=c2000000 bytes=400000 max=10000\n");
 	return true;
@@ -445,7 +456,7 @@ xu_thread(__unused void *parameter, __unused wait_result_t result)
 		uint64_t now = xu_uptime_ms();
 		if (now >= next_supply_check) {
 			next_supply_check = now + 25;
-			if (!xu_session_sync(ace6_battery_usb_snapshot().online)) {
+			if (!xu_session_sync(ace6_battery_usb_snapshot())) {
 				hakios_say("ace6-usb: device session transition failed\n");
 				xu_errors++;
 				xu_stop_requested = true;
@@ -488,9 +499,11 @@ hakios_ace6_usb_init(void)
 		return;
 	}
 	os_atomic_store(&ipa_enabled, enabled == 2, release);
+	__atomic_store_n(&xu_dpdm_busy, true, __ATOMIC_RELEASE);
 	if (kernel_thread_start(xu_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {
+		__atomic_store_n(&xu_dpdm_busy, false, __ATOMIC_RELEASE);
 		hakios_say("ace6-usb: could not start worker\n");
 	}
 }
@@ -498,4 +511,5 @@ hakios_ace6_usb_init(void)
 void hakios_ace6_usb_init(void) {}
 void hakios_ace6_usb_stop(void) {}
 bool hakios_ace6_usb_quiesce(void) { return true; }
+bool hakios_ace6_usb_dpdm_idle(void) { return true; }
 #endif

@@ -2,6 +2,7 @@
 #ifndef ACE6_WIRED_POLICY_H
 #define ACE6_WIRED_POLICY_H
 
+#include <sys/ace6_battery.h>
 #include "../adsp/Ace6PmicControl.h"
 
 enum ace6_wired_block {
@@ -20,8 +21,6 @@ enum ace6_wired_block {
 };
 
 enum {
-	ACE6_USB_TYPE_SDP = 1, ACE6_USB_TYPE_DCP = 2, ACE6_USB_TYPE_BRICK_ID = 9,
-	ACE6_USB_TYPE_HVDCP = 0x80, ACE6_USB_TYPE_HVDCP_3 = 0x81, ACE6_USB_TYPE_HVDCP_3P5 = 0x82,
 	ACE6_USB_SUBTYPE_QC = 4,
 	ACE6_QC2_TRANSITION_UA = 500000, ACE6_QC2_ICL_UA = 2000000,
 	ACE6_QC2_LOW_MV = 5000, ACE6_QC2_HIGH_MV = 9000,
