@@ -33,7 +33,7 @@ ufcs_reply(int32_t value)
 }
 
 static void
-ufcs_auth_preflight(bool armed_watchdog)
+ufcs_auth_prepare(bool armed_watchdog)
 {
     reset_dcp();
     mode = ACE6_BATTERY_SN28_UFCS_AUTH;
@@ -52,7 +52,38 @@ ufcs_auth_preflight(bool armed_watchdog)
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(0);
     assert(pending && query == ACE6_UFCS_ADSP_MOS);
+}
+
+static void
+ufcs_auth_preflight(bool armed_watchdog)
+{
+    ufcs_auth_prepare(armed_watchdog);
     ufcs_reply(0);
+}
+
+static void
+test_ufcs_btb_admission(void)
+{
+    for (unsigned scenario = 0; scenario < 4; scenario++) {
+        ufcs_auth_prepare(false);
+        mock_btb = (struct ace6_ufcs_btb_sample){ 0 };
+        ufcs_reply(0);
+        assert(battery.ufcs.phase == BATT_UFCS_WAIT_BTB && !pending && !set_pending);
+        assert(mock_provider.phase == UFCS_PROVIDER_IDLE);
+        now += 20;
+        assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_WAIT_BTB);
+        if (scenario == 1) now = battery.ufcs.deadline_ms;
+        if (scenario != 1) mock_btb = (struct ace6_ufcs_btb_sample){
+            .valid = true, .started_ms = now - 1, .sampled_ms = now,
+            .battery_mc = 26000, .usb_mc = 26000,
+            .mos_mc = scenario == 2 ? ACE6_UFCS_BTB_LIMIT_MC : 26000,
+        };
+        if (scenario == 3) ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
+        assert(battery_poll() && !pending && !set_pending && !battery.ufcs.owns_session);
+        assert(battery.ufcs.phase == (scenario == 0 ? BATT_UFCS_PROVIDER : BATT_UFCS_IDLE));
+        assert((mock_provider.phase != UFCS_PROVIDER_IDLE) == (scenario == 0));
+    }
+    puts("UFCS admission: wait for the post-attach BTB group, reject timeout, overheat and attachment replacement");
 }
 
 static void
@@ -1210,6 +1241,7 @@ main(void)
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();
     test_ufcs_probe();
+    test_ufcs_btb_admission();
     test_ufcs_pump_interlocks();
     test_ufcs_exit_interlocks();
     test_ufcs_owned_shutdown();

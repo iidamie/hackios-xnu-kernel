@@ -78,15 +78,20 @@ battery_ufcs_safe(uint64_t now)
 	    ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified;
 }
 
-static bool
-battery_ufcs_verify_safe(uint64_t now)
+static int
+battery_ufcs_verify_inputs(void)
 {
 	struct ace6_charge_gauge gauge;
 	const struct ace6_ufcs_btb_sample btb = ace6_usbtemp_btb_snapshot();
+	/* The ADC worker can publish between the start of this poll and
+	 * the snapshot. Evaluate freshness after copying the sample. */
+	uint64_t now = battery_now_ms();
 	/* This stage only covers original Oplus adapters. Use the stock SOC
 	 * admission ceiling and a fresh, cool three-channel BTB sample. */
-	return ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified &&
-	    gauge.soc >= 0 && gauge.soc <= 90 && ace6_ufcs_btb_fresh(&btb, now) && !ace6_ufcs_btb_hot(&btb);
+	if (!ace6_sn28_charge_snapshot(&gauge, now) || !gauge.pack_verified ||
+	    gauge.soc < 0 || gauge.soc > 90) return EPERM;
+	if (!ace6_ufcs_btb_fresh(&btb, now)) return EAGAIN;
+	return ace6_ufcs_btb_hot(&btb) ? EPERM : 0;
 }
 
 static int
@@ -309,11 +314,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			if (abort_probe || !battery_ufcs_attachment_ok(now))
 				return battery_ufcs_end(now, ECANCELED);
 			if (battery.ufcs_auth) {
-				if (!battery_ufcs_verify_safe(now)) return battery_ufcs_end(now, EPERM);
-				if (!battery_ufcs_provider_request(live)) return battery_ufcs_end(now, ENOTCONN);
-				ufcs->phase = BATT_UFCS_PROVIDER;
-				ufcs->deadline_ms = now + UFCS_PROVIDER_MS;
-				hakios_tl("ace6-battery: UFCS provider requested for current attachment\n");
+				ufcs->phase = BATT_UFCS_WAIT_BTB;
+				ufcs->deadline_ms = now + ACE6_UFCS_MONITOR_MS;
 			} else battery_ufcs_advance(BATT_UFCS_START, now);
 			break;
 		}
@@ -343,7 +345,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			break;
 		}
 		case BATT_UFCS_VERIFY:
-			if (!battery_ufcs_verify_safe(now)) return battery_ufcs_end(now, EPERM);
+			if (battery_ufcs_verify_inputs()) return battery_ufcs_end(now, EPERM);
 			hakios_tl("ace6-battery: UFCS ADSP authentication verdict=%u\n", (unsigned)verdict);
 			if (verdict != ACE6_UFCS_VERIFIED) return battery_ufcs_end(now, EACCES);
 			/* Match the stock Oplus flow: finish the cable and vendor
@@ -473,8 +475,21 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		uint64_t due = ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE ? ufcs->deadline_ms : now;
 		return battery_ufcs_end(due, ECANCELED);
 	}
+	if (ufcs->phase == BATT_UFCS_WAIT_BTB) {
+		/* Connector validity is published before the separate BTB
+		 * conversions. Missing data at admission is pending, not hot. */
+		if (now >= ufcs->deadline_ms) return battery_ufcs_end(now, ETIMEDOUT);
+		int error = battery_ufcs_verify_inputs();
+		if (error == EAGAIN) return 10;
+		if (error) return battery_ufcs_end(now, error);
+		if (!battery_ufcs_provider_request(live)) return battery_ufcs_end(now, ENOTCONN);
+		ufcs->phase = BATT_UFCS_PROVIDER;
+		ufcs->deadline_ms = now + UFCS_PROVIDER_MS;
+		hakios_tl("ace6-battery: UFCS provider requested for current attachment\n");
+		return UFCS_PROVIDER_POLL_MS;
+	}
 	if (ufcs->phase == BATT_UFCS_PROVIDER) {
-		if (now >= ufcs->deadline_ms || !battery_ufcs_verify_safe(now))
+		if (now >= ufcs->deadline_ms || battery_ufcs_verify_inputs())
 			return battery_ufcs_end(now, now >= ufcs->deadline_ms ? ETIMEDOUT : EPERM);
 		int error = battery_ufcs_provider_result(ufcs->session, &ufcs->provider);
 		if (error == EAGAIN) return UFCS_PROVIDER_POLL_MS;
@@ -582,7 +597,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		break;
 	case BATT_UFCS_PROVISION:
 	case BATT_UFCS_VERIFY:
-		if (!battery_ufcs_verify_safe(now)) return battery_ufcs_end(now, EPERM);
+		if (battery_ufcs_verify_inputs()) return battery_ufcs_end(now, EPERM);
 		error = ace6_adsp_pmic_ufcs_auth_send(&ufcs->provider, ufcs->phase == BATT_UFCS_PROVISION, &live);
 		if (!error && ufcs->phase == BATT_UFCS_VERIFY) ace6_ufcs_clear(&ufcs->provider, sizeof(ufcs->provider));
 		break;
