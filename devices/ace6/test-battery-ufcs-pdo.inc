@@ -78,11 +78,14 @@ test_ufcs_pdo_transaction(void)
 	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
 	ufcs_pdo_notice(0x74);
 	ufcs_pdo_notice(0x75);
+	assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
 
 	/* The shared slot is busy. Readiness stays valid while the GET drains. */
 	assert(!ace6_adsp_pmic_send(ACE6_BATT_UFCS_RUNNING));
 	ufcs_pdo_notice(0x70);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == (ACE6_UFCS_PDO_READY | ACE6_UFCS_VERIFY_READY));
+	assert(!ace6_adsp_pmic_take_ufcs_notices(NULL) && ace6_adsp_pmic_ufcs_power_ready(&session));
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending_id == ACE6_BATT_UFCS_RUNNING);
 	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, incoming + 16);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
@@ -101,7 +104,7 @@ test_ufcs_pdo_transaction(void)
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_CURRENT_ACK);
 	ufcs_pdo_reply(0x38, 0);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == 0 && !pmic.pending);
-	assert(!(pmic.ufcs_notices & ACE6_UFCS_POWER_READY));
+	assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
 
 	pdo = (struct ufcs_pdo_transaction){ 0 };
 	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
@@ -188,6 +191,7 @@ test_ufcs_pdo_failures(void)
 	assert(ufcs_pdo_test_poll(&pdo, 800) == ETIMEDOUT && !pmic.closing && !pmic.pending);
 	available = true;
 	assert(!ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &pdo.session));
+	assert(!ace6_adsp_pmic_ufcs_power_ready(&pdo.session));
 	ufcs_pdo_check_write(0x3d, 1);
 	ufcs_pdo_reply(0x3d, 0);
 	assert(!ace6_adsp_pmic_result_in_session(NULL, &pdo.session));

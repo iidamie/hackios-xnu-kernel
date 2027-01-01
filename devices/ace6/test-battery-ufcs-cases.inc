@@ -306,8 +306,9 @@ static void
 test_ufcs_verified_capabilities(void)
 {
     const unsigned all_ready = ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY | ACE6_UFCS_PDO_READY;
-    for (unsigned early = 0; early < 2; early++) {
-        ufcs_auth_start(early ? all_ready : 0, 0x22d90000);
+    for (unsigned scenario = 0; scenario < 5; scenario++) {
+        bool early = scenario == 0;
+        ufcs_auth_start(early ? all_ready | ACE6_UFCS_POWER_READY : 0, 0x22d90000);
         ufcs_auth_verify();
         uint64_t verify_ready_at = now;
         ufcs_reply(ACE6_UFCS_VERIFIED);
@@ -349,9 +350,38 @@ test_ufcs_verified_capabilities(void)
             ufcs_reply(1);
         }
         ufcs_read_probe_vbus();
+        unsigned power_reports = mock_ufcs_power_reports;
         ufcs_reply(0);
+        if (!early) {
+            assert(battery.ufcs.phase == BATT_UFCS_WAIT_PDO_POWER && !pending && !set_pending);
+            switch (scenario) {
+            case 1: /* Stock trace: 0x70 follows 0x74 by about 193 ms. */
+                now = verify_ready_at + 331;
+                ufcs_refresh = ACE6_UFCS_REFRESH_ROLE;
+                ufcs_notices = ACE6_UFCS_POWER_READY;
+                assert(battery_poll() && pending && query == ACE6_USB_POWER_ROLE);
+                assert(mock_ufcs_power_reports == power_reports);
+                ufcs_reply(ACE6_USB_NOT_REVERSE);
+                break;
+            case 2:
+                now = battery.ufcs.deadline_ms - 1;
+                assert(battery_poll() == 1 && mock_ufcs_power_reports == power_reports);
+                now++;
+                assert(battery_poll());
+                break;
+            case 3:
+                ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_POWER_READY;
+                assert(battery_poll());
+                break;
+            case 4:
+                ufcs_replace_channel();
+                break;
+            }
+        }
+        assert(mock_ufcs_power_reports == power_reports + (scenario < 3));
+        if (scenario < 3) assert(mock_ufcs_power_report_ready == (scenario < 2));
         assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !battery.ufcs.owns_pump);
-        ufcs_complete_exit(true);
+        ufcs_complete_exit(scenario < 3);
     }
 
     for (unsigned step = 0; step < 3; step++) {
@@ -381,7 +411,7 @@ test_ufcs_verified_capabilities(void)
         else assert(battery_poll());
         assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
     }
-    puts("Verified UFCS order: stock timing, early notices, missing readiness or reply, and session replacement passed");
+    puts("Verified UFCS order: early and late PDO power readiness, bounded timeout, role refresh and session replacement passed");
 }
 
 static void

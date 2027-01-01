@@ -12,7 +12,7 @@ enum ufcs_pdo_phase {
 	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_CONFIRM_CURRENT, UFCS_PDO_FINISHED,
 };
 
-enum { UFCS_PDO_READY_TIMEOUT_US = 37 * 20000 };
+enum { UFCS_PDO_READY_TIMEOUT_US = ACE6_UFCS_POWER_READY_MS * 1000 };
 
 struct ufcs_pdo_transaction {
 	struct ace6_ufcs_session_id session;

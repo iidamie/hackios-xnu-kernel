@@ -25,6 +25,8 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample);
 int ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session);
 bool ace6_adsp_pmic_take_usb_notice(bool *connected);
 unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session);
+/* Read the current session's 0x70 latch without consuming it. */
+bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */
 int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query);
 void ace6_adsp_pmic_reconnect(void);

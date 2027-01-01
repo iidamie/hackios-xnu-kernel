@@ -306,6 +306,10 @@ firmware verdict. Provisioning replies and user-space responses cannot
 authorize an adapter. The verdict is bound to the original attachment and
 GLINK transport. This profile stays at 5 V and checks the SC8517 work state
 and watchdog register before the probe and before returning DP/DM to DCP.
+After a verified adapter's capability, VBUS and MOS reads, mode 12 observes
+the current session's PDO power-ready indication for up to the stock HAL's
+740 ms wait budget. Reading other notices does not clear that latch.
+The probe records the result, then verifies exit and hands off to DCP.
 
 On PLQ110 the physical SC8517 is the main pump and the ADSP MOS child
 exports MOS temperature. The device tree omits ADSP work-start and

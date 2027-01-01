@@ -42,6 +42,8 @@ struct hakios_battery_state {
 static uint64_t now = 100;
 static unsigned wakeups, sent, query, probes, ufcs_notices;
 static unsigned ufcs_refresh;
+static unsigned mock_ufcs_power_reports, mock_ufcs_power_report_ready;
+static bool mock_ufcs_power_ready;
 static bool mock_ufcs_detached, mock_ufcs_reverse;
 static struct ace6_ufcs_session_id mock_ufcs_session = { 1, 1 };
 static struct ace6_ufcs_pdo mock_pdo;
@@ -185,6 +187,14 @@ static void PE_parse_boot_argn(const char *arg, uint32_t *target, unsigned size)
 }
 void hakios_tl(const char *fmt, ...)
 {
+    if (strstr(fmt, "UFCS PDO power_ready=")) {
+        va_list args;
+        va_start(args, fmt);
+        mock_ufcs_power_report_ready = va_arg(args, unsigned);
+        va_end(args);
+        mock_ufcs_power_reports++;
+        return;
+    }
     if (!strstr(fmt, "charge probe")) return;
     va_list args;
     va_start(args, fmt);
@@ -197,7 +207,7 @@ void ace6_sn28_usb_changed(void) { wakeups++; }
 static void hakios_battery_report(const struct hakios_battery_state *state) { (void)state; assert(false); }
 bool ace6_adsp_pmic_start(bool subscribed) { return subscribed; }
 void ace6_adsp_pmic_stop(void) {}
-void ace6_adsp_pmic_reconnect(void) { pending = false; set_pending = false; }
+void ace6_adsp_pmic_reconnect(void) { pending = false; set_pending = false; mock_ufcs_power_ready = false; }
 bool ace6_adsp_pmic_take_usb_notice(bool *connected)
 {
     bool result = notice;
@@ -207,11 +217,20 @@ bool ace6_adsp_pmic_take_usb_notice(bool *connected)
 }
 unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
 {
-    unsigned result = ufcs_notices;
+    unsigned result = ufcs_notices & ~ACE6_UFCS_POWER_READY;
+    if (ufcs_notices & ACE6_UFCS_POWER_READY) mock_ufcs_power_ready = true;
     ufcs_notices = 0;
-    if (result & ACE6_UFCS_SESSION_ABORT) mock_ufcs_session.attachment++;
+    if (result & ACE6_UFCS_SESSION_ABORT) {
+        mock_ufcs_session.attachment++;
+        mock_ufcs_power_ready = false;
+    }
     if (session) *session = disconnected || peer_closed ? (struct ace6_ufcs_session_id){ 0 } : mock_ufcs_session;
     return result;
+}
+bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session)
+{
+    return !disconnected && !peer_closed && ace6_ufcs_same_session(*session, mock_ufcs_session) &&
+        mock_ufcs_power_ready;
 }
 int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *requested)
 {
@@ -250,7 +269,10 @@ int ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value
     const struct ace6_ufcs_session_id *session)
 {
     if (!session || !ace6_ufcs_same_session(*session, mock_ufcs_session)) return ECANCELED;
-    return ace6_adsp_pmic_set(control, value);
+    int error = ace6_adsp_pmic_set(control, value);
+    if (!error && (control == ACE6_PMIC_UFCS_START || control == ACE6_PMIC_UFCS_EXIT))
+        mock_ufcs_power_ready = false;
+    return error;
 }
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
 {

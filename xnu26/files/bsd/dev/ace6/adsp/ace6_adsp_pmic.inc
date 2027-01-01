@@ -291,14 +291,27 @@ unsigned
 ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
 {
 	lck_mtx_lock(&glink_rx_lock);
-	unsigned notices = pmic.ufcs_notices;
-	pmic.ufcs_notices = 0;
+	/* Power readiness is cleared by a PDO transaction or session
+	 * invalidation, independently of delivery of the other notices. */
+	unsigned notices = pmic.ufcs_notices & ~ACE6_UFCS_POWER_READY;
+	pmic.ufcs_notices &= ACE6_UFCS_POWER_READY;
 	if (session != NULL) {
 		bool live = adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing;
 		*session = live ? pmic_ufcs_session : (struct ace6_ufcs_session_id){ 0 };
 	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return notices;
+}
+
+bool
+ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	bool ready = adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing &&
+	    ace6_ufcs_same_session(*session, pmic_ufcs_session) &&
+	    (pmic.ufcs_notices & ACE6_UFCS_POWER_READY);
+	lck_mtx_unlock(&glink_rx_lock);
+	return ready;
 }
 
 /* Caller holds glink_rx_lock and has qualified the live channel and slot. */
@@ -319,6 +332,7 @@ pmic_queue_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 		pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
 		pmic.reply = ACE6_BATT_UNMATCHED;
 		if (set && id == ACE6_PMIC_UFCS_START) pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
+		if (set && id == ACE6_PMIC_UFCS_EXIT) pmic.ufcs_notices &= ~ACE6_UFCS_POWER_READY;
 		return 0;
 	}
 	uint64_t now = now_us();

@@ -399,9 +399,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_READ_ADSP_MOS, now);
 			break;
 		case BATT_UFCS_READ_ADSP_MOS: {
-			hakios_tl("ace6-battery: UFCS ADSP MOS=%d verify_ready=%u power_ready=%u\n",
-			    sample.value, (unsigned)((ufcs->notices & ACE6_UFCS_VERIFY_READY) != 0),
-			    (unsigned)((ufcs->notices & ACE6_UFCS_POWER_READY) != 0));
+			hakios_tl("ace6-battery: UFCS ADSP MOS=%d verify_ready=%u\n",
+			    sample.value, (unsigned)((ufcs->notices & ACE6_UFCS_VERIFY_READY) != 0));
 			if (battery.ufcs_auth && sample.value != 0) return battery_ufcs_end(now, EBUSY);
 			const struct ace6_ufcs_btb_sample btb = ace6_usbtemp_btb_snapshot();
 			if (btb.valid)
@@ -421,7 +420,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				hakios_tl("ace6-battery: UFCS bypass threshold_mV=%u source ceiling_mV=%u ceiling_mA=%u\n",
 				    start_mv, ACE6_UFCS_TARGET_MV, ceiling_ma);
 			}
-			return battery_ufcs_end(now, 0);
+			if (!ufcs->verified_adapter) return battery_ufcs_end(now, 0);
+			battery_ufcs_wait_notice(BATT_UFCS_WAIT_PDO_POWER, now, ACE6_UFCS_POWER_READY_MS);
+			break;
 		}
 		case BATT_UFCS_EXIT_CHECK:
 			ufcs->idle_session = live;
@@ -523,6 +524,19 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, ETIMEDOUT);
 		else
 			battery_ufcs_advance(BATT_UFCS_PROBE_VBUS, now);
+	}
+	if (ufcs->phase == BATT_UFCS_WAIT_PDO_POWER) {
+		/* Observe the stock first-PDO readiness window at 5 V. Mode 12
+		 * has no PDO SET owner and still exits through verified handoff. */
+		bool ready = ace6_adsp_pmic_ufcs_power_ready(&ufcs->session);
+		if (!ready && now < ufcs->deadline_ms) {
+			uint64_t remaining = ufcs->deadline_ms - now;
+			return remaining < ACE6_UFCS_POWER_READY_POLL_MS ?
+			    (unsigned)remaining : ACE6_UFCS_POWER_READY_POLL_MS;
+		}
+		hakios_tl("ace6-battery: UFCS PDO power_ready=%u observed_after_ms=%llu\n",
+		    (unsigned)ready, (unsigned long long)(now - (ufcs->deadline_ms - ACE6_UFCS_POWER_READY_MS)));
+		return battery_ufcs_end(now, 0);
 	}
 	if (now < ufcs->due_ms) return 10;
 	/* Each handoff step uses the same channel and attachment as the idle
