@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum { ACE6_ADC5_GEN3_FULL_SCALE = 0x4000, ACE6_ADC5_GEN4_FULL_SCALE = 0xffff };
+
 /* Resistance calibration points in ohms, indexed from -40 to 127 °C.
  * Source: Qualcomm adcmap7_100k, verified against the PLQ110 VADC module. */
 static const uint32_t ace6_adc5_100k_ohms[] = {
@@ -32,13 +34,13 @@ static const uint32_t ace6_adc5_100k_ohms[] = {
 };
 
 static inline bool
-ace6_adc5_therm_mc(uint16_t code, int32_t *mc)
+ace6_adc5_therm_processed(uint16_t code, uint16_t full_scale, int32_t *processed)
 {
 	/* Reject values outside the curve, including an open sensor that stock
 	 * IIO clamps to the cold endpoint. Keep the stock processed scale,
 	 * which represents each degree in the curve with 1024 units. */
-	if (code == UINT16_MAX) return false;
-	const uint64_t ohms = (uint64_t)code * 100000 / (UINT16_MAX - code);
+	if (code >= full_scale) return false;
+	const uint64_t ohms = (uint64_t)code * 100000 / (full_scale - code);
 	unsigned cold = 0, hot = sizeof(ace6_adc5_100k_ohms) / sizeof(ace6_adc5_100k_ohms[0]) - 1;
 	if (ohms > ace6_adc5_100k_ohms[cold] || ohms < ace6_adc5_100k_ohms[hot]) return false;
 	while (hot - cold > 1) {
@@ -47,7 +49,7 @@ ace6_adc5_therm_mc(uint16_t code, int32_t *mc)
 		else cold = mid;
 	}
 	const uint32_t r0 = ace6_adc5_100k_ohms[cold], r1 = ace6_adc5_100k_ohms[hot];
-	*mc = ((int32_t)cold - 40) * 1024 + (int32_t)((r0 - ohms) * 1024 / (r0 - r1));
+	*processed = ((int32_t)cold - 40) * 1024 + (int32_t)((r0 - ohms) * 1024 / (r0 - r1));
 	return true;
 }
 

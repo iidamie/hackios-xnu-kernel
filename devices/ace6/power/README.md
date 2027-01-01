@@ -313,10 +313,14 @@ watchdog-reset operations for that child. Host coverage includes physical
 watchdog configuration readback and the stock shell-temperature current
 vote. The probe sends no pump controls.
 
-Mode 11 also reads the separate battery connector, USB connector, and MOS
+The UFCS probe profiles also read the separate battery connector, USB connector, and MOS
 thermistors through the existing SDAM0 worker. Connector overheat confirmation
 and recovery take precedence over these readings. Host checks cover the
 same-device ADC5 conversion and the 80 °C, ten-observation UFCS stop rule.
+Between those reads, the same worker collects a six-input PM8550 Gen3 group
+at the stock fitting thread's five-second interval. It keeps the original
+GPIO4 state and checks the stock IIO scale. These are inputs for the future
+shell-temperature provider.
 High-power runtime integration still needs verified shell temperature, full
 charging curves and physical watchdog evidence during sustained charging.
 

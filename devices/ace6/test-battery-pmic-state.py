@@ -157,6 +157,7 @@ void ace6_usbtemp_invalidate(void)
 }
 struct ace6_usbtemp_status ace6_usbtemp_snapshot(void) { return connector; }
 struct ace6_ufcs_btb_sample ace6_usbtemp_btb_snapshot(void) { return mock_btb; }
+struct ace6_board_thermals ace6_usbtemp_board_snapshot(void) { return (struct ace6_board_thermals){ 0 }; }
 static struct ace6_charge_gauge mock_gauge;
 bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
 {

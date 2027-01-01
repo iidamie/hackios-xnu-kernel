@@ -408,6 +408,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				hakios_tl("ace6-battery: UFCS BTB battery_mC=%d usb_mC=%d mos_mC=%d hot=%d\n",
 				    btb.battery_mc, btb.usb_mc, btb.mos_mc, ace6_ufcs_btb_hot(&btb));
 			else hakios_tl("ace6-battery: UFCS BTB sample unavailable\n");
+			const struct ace6_board_thermals board = ace6_usbtemp_board_snapshot();
+			if (board.valid)
+				hakios_tl("ace6-battery: UFCS PM8550 IIO skin=%d cam_flash=%d wlan=%d pa1=%d rear_tof=%d gpio04=%d\n",
+				    board.skin, board.cam_flash, board.wlan, board.pa1, board.rear_tof, board.gpio04);
+			else hakios_tl("ace6-battery: UFCS PM8550 IIO sample unavailable\n");
 			struct ace6_charge_gauge gauge;
 			if (ace6_sn28_charge_snapshot(&gauge, now)) {
 				uint32_t start_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);

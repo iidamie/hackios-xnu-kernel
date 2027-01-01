@@ -3,8 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempAdc.h"
-#include "../../xnu26/files/bsd/dev/ace6/power/Ace6Adc5Therm.h"
+#include "../../xnu26/files/bsd/dev/ace6/power/Ace6BoardThermals.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempNtc.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempPolicy.h"
 
@@ -16,6 +15,17 @@ struct fake_sdam {
 	bool fault, ignore_ack, slot_eoc_only, drop_config_tail, ignore_disable, late_eoc;
 	bool drop_conversion;
 	int fail_read, fail_write;
+	uint16_t invalid_input;
+};
+
+/* Same-read SPMI codes and processed values from stock PLQ110 IIO. */
+static const struct {
+	uint16_t input, raw;
+	int32_t processed;
+} stock_board[] = {
+	{ 0x144, 0x1aef, 32662 }, { 0x145, 0x1d33, 29451 },
+	{ 0x146, 0x1ac5, 32900 }, { 0x147, 0x1b0e, 32490 },
+	{ 0x148, 0x1b3e, 32222 }, { 0x14b, 0x1a97, 33164 },
 };
 
 static uint64_t elapsed;
@@ -88,8 +98,14 @@ read_sdam(void *ctx, uint8_t reg, uint8_t *bytes, unsigned count)
 		    sdam->slot_eoc_only ? 0 : ACE6_ADC_DONE;
 		sdam->reg[ACE6_ADC_EOC] |= sdam->fault ? 0 : 1;
 		sdam->reg[ACE6_ADC_ERRORS] |= sdam->fault ? 1 : 0;
-		sdam->reg[ACE6_ADC_DATA] = sdam->reg[ACE6_ADC_SID + 5];
-		sdam->reg[ACE6_ADC_DATA + 1] = 0x35;
+		const uint16_t input = (uint16_t)sdam->reg[ACE6_ADC_SID] << 8 | sdam->reg[ACE6_ADC_SID + 5];
+		uint16_t code = 0x3500 | (input & 0xff);
+		for (unsigned i = 0; i < sizeof(stock_board) / sizeof(stock_board[0]); i++) {
+			if (stock_board[i].input == input) code = stock_board[i].raw;
+		}
+		if (sdam->invalid_input == input) code = 0x8000;
+		sdam->reg[ACE6_ADC_DATA] = code & 0xff;
+		sdam->reg[ACE6_ADC_DATA + 1] = code >> 8;
 	}
 	memcpy(bytes, sdam->reg + reg, count);
 	if (interrupt_during_poll && reg == ACE6_ADC_ERRORS && sdam->conversion_at) {
@@ -120,11 +136,13 @@ write_sdam(void *ctx, uint8_t reg, const uint8_t *bytes, unsigned count)
 			if (!sdam->ignore_disable) sdam->disable_at = elapsed + sdam->disable_us;
 			return true;
 		}
-		assert(sdam->reg[ACE6_ADC_SID] == 7);
 		assert(sdam->reg[ACE6_ADC_SID + 2] == 1);
-		const uint8_t channel = sdam->reg[ACE6_ADC_SID + 5];
-		assert(sdam->reg[ACE6_ADC_SID + 3] ==
-		    ((channel == ACE6_ADC_LEFT || channel == ACE6_ADC_RIGHT) ? 0xe7 : 0xd7));
+		const uint8_t sid = sdam->reg[ACE6_ADC_SID];
+		const uint16_t input = (uint16_t)sid << 8 | sdam->reg[ACE6_ADC_SID + 5];
+		assert(sid == 1 || sid == 7);
+		const uint8_t expected = sid == 1 ? 0xdb :
+		    (input == ACE6_ADC_LEFT || input == ACE6_ADC_RIGHT) ? 0xe7 : 0xd7;
+		assert(sdam->reg[ACE6_ADC_SID + 3] == expected);
 		assert(sdam->reg[ACE6_ADC_SID + 4] == 0xf8);
 		assert(sdam->reg[ACE6_ADC_SID + 6] == 0xf2);
 		assert(!(sdam->reg[ACE6_ADC_EOC] & 1));
@@ -178,7 +196,7 @@ test_adc(void)
 	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &code) == ACE6_ADC_OK && code == 0x354a);
 	assert(sdam.starts == 1 && sdam.acknowledgments == 2 && sdam.reg[ACE6_ADC_EOC] == 4);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &code) == ACE6_ADC_OK && code == 0x355e);
-	assert(ace6_adc_read_code(&io, 0x4c, &code) == ACE6_ADC_INVALID && sdam.starts == 2);
+	assert(ace6_adc_read_code(&io, 0x74c, &code) == ACE6_ADC_INVALID && sdam.starts == 2);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_BATT_BTB, &code) == ACE6_ADC_OK && code == 0x3544);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_USB_BTB, &code) == ACE6_ADC_OK && code == 0x3547);
 	assert(ace6_adc_read_code(&io, ACE6_ADC_MOS_BTB, &code) == ACE6_ADC_OK && code == 0x354b);
@@ -272,12 +290,13 @@ test_adc(void)
 	assert(ace6_ntc_celsius(0) == 125);
 	/* Same-device IIO output and raw SDAM0 results from the same reads. */
 	int32_t mc;
-	assert(ace6_adc5_therm_mc(0x6316, &mc) && mc == 35850);
-	assert(ace6_adc5_therm_mc(0x62e5, &mc) && mc == 35924);
-	assert(ace6_adc5_therm_mc(0x644e, &mc) && mc == 35398);
-	assert(ace6_adc5_therm_mc(0x7fff, &mc) && mc == 25600);
-	assert(!ace6_adc5_therm_mc(0, &mc) && !ace6_adc5_therm_mc(0xfffe, &mc) &&
-	    !ace6_adc5_therm_mc(UINT16_MAX, &mc));
+	const uint16_t gen4 = ACE6_ADC5_GEN4_FULL_SCALE;
+	assert(ace6_adc5_therm_processed(0x6316, gen4, &mc) && mc == 35850);
+	assert(ace6_adc5_therm_processed(0x62e5, gen4, &mc) && mc == 35924);
+	assert(ace6_adc5_therm_processed(0x644e, gen4, &mc) && mc == 35398);
+	assert(ace6_adc5_therm_processed(0x7fff, gen4, &mc) && mc == 25600);
+	assert(!ace6_adc5_therm_processed(0, gen4, &mc) && !ace6_adc5_therm_processed(0xfffe, gen4, &mc) &&
+	    !ace6_adc5_therm_processed(UINT16_MAX, gen4, &mc));
 	assert(ace6_usbtemp_pair_safe(true, 26, 27));
 	assert(!ace6_usbtemp_pair_safe(false, 26, 27) && !ace6_usbtemp_pair_safe(true, 26, 100) &&
 	    !ace6_usbtemp_pair_safe(true, 26, 125) && !ace6_usbtemp_pair_safe(true, -21, 27));
@@ -562,10 +581,54 @@ test_rise(void)
 	puts("USB connector rapid rise: cool and warm windows, baseline rollover, gauge loss, stalled sampler and invalidation passed");
 }
 
+static void
+test_board_thermals(void)
+{
+	const uint8_t id[] = { 0x10, 0x12 };
+	uint8_t gpio[] = { 0, 0, 4, 0, 0, 1, 0 };
+	assert(ace6_board_thermals_gpio04_ready(id, gpio));
+	gpio[0] = ACE6_PMIC_GPIO_INPUT_OUTPUT;
+	assert(!ace6_board_thermals_gpio04_ready(id, gpio));
+	gpio[0] = 0;
+	gpio[6] = ACE6_PMIC_GPIO_ENABLED;
+	assert(!ace6_board_thermals_gpio04_ready(id, gpio));
+
+	struct fake_sdam sdam;
+	struct ace6_adc_io io = adc_io(&sdam);
+	uint16_t raw;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_RIGHT, &raw) == ACE6_ADC_OK && raw == 0x355e);
+	struct ace6_board_thermals sample = ace6_board_thermals_read(&io, 50000);
+	assert(sample.valid && sdam.starts == 7 && !io.deadline_us);
+	const int32_t values[] = { sample.skin, sample.cam_flash, sample.wlan, sample.pa1, sample.rear_tof, sample.gpio04 };
+	for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++)
+		assert(values[i] == stock_board[i].processed);
+	assert(!ace6_board_thermals_fresh(&sample, sample.sampled_us - 1));
+	assert(ace6_board_thermals_fresh(&sample, sample.sampled_us + 9999999));
+	assert(!ace6_board_thermals_fresh(&sample, sample.sampled_us + 10000000));
+	assert(ace6_adc_read_code(&io, ACE6_ADC_MOS_BTB, &raw) == ACE6_ADC_OK && raw == 0x354b);
+
+	io = adc_io(&sdam);
+	sdam.invalid_input = ACE6_ADC_WLAN;
+	sample = ace6_board_thermals_read(&io, 50000);
+	assert(!sample.valid && !sample.skin && !sample.sampled_us && sdam.starts == 3);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && !io.deadline_us);
+
+	io = adc_io(&sdam);
+	sdam.conversion_us = 7000;
+	sample = ace6_board_thermals_read(&io, 19000);
+	assert(!sample.valid && !sample.skin && elapsed == 19000 && sdam.starts == 3);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED && !io.deadline_us);
+	sdam.conversion_us = 500;
+	assert(ace6_adc_read_code(&io, ACE6_ADC_LEFT, &raw) == ACE6_ADC_OK && raw == 0x354a);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE && sdam.disables == 1);
+	puts("PLQ110 board thermals: Gen3 IIO parity, GPIO4 guard, stale and invalid groups, bounded timeout and Gen4 recovery passed");
+}
+
 int
 main(void)
 {
 	test_adc();
+	test_board_thermals();
 	test_adc_deadline();
 	test_adc_mailbox_polling();
 	test_adc_late_ack_recovery();

@@ -5,8 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* PMK8550 ADC5 SDAM0 immediate slot, as used by the PLQ110 Android
- * qcom-spmi-adc5-gen3 driver. All board thermistors select Gen4 on SID 7. */
+/* PLQ110 uses PMK8550 ADC5 SDAM0 slot 0 for immediate conversions.
+ * Input IDs use the device-tree encoding (SID << 8 | channel). */
 enum {
 	ACE6_ADC_HS = 0x45, ACE6_ADC_STATUS = 0x46,
 	ACE6_ADC_EOC = 0x4a, ACE6_ADC_EOC_CLR = 0x4b,
@@ -15,8 +15,10 @@ enum {
 	ACE6_ADC_ERRORS = 0x6e, ACE6_ADC_REQUEST = 0xe5,
 	ACE6_ADC_READY = 1, ACE6_ADC_DONE = 1, ACE6_ADC_FAULT = 0x80,
 	ACE6_ADC_START = 1, ACE6_ADC_SAMPLE = 0x80,
-	ACE6_ADC_LEFT = 0x4a, ACE6_ADC_RIGHT = 0x5e,
-	ACE6_ADC_BATT_BTB = 0x44, ACE6_ADC_USB_BTB = 0x47, ACE6_ADC_MOS_BTB = 0x4b,
+	ACE6_ADC_LEFT = 0x74a, ACE6_ADC_RIGHT = 0x75e,
+	ACE6_ADC_BATT_BTB = 0x744, ACE6_ADC_USB_BTB = 0x747, ACE6_ADC_MOS_BTB = 0x74b,
+	ACE6_ADC_SKIN = 0x144, ACE6_ADC_CAM_FLASH = 0x145, ACE6_ADC_WLAN = 0x146,
+	ACE6_ADC_PA1 = 0x147, ACE6_ADC_REAR_TOF = 0x148, ACE6_ADC_GPIO04 = 0x14b,
 };
 
 enum ace6_adc_result {
@@ -150,23 +152,41 @@ ace6_adc_prepare_slot(struct ace6_adc_io *io)
 }
 
 static inline enum ace6_adc_result
-ace6_adc_read_code(struct ace6_adc_io *io, uint8_t channel, uint16_t *code)
+ace6_adc_read_code(struct ace6_adc_io *io, uint16_t input, uint16_t *code)
 {
-	const bool btb = channel == ACE6_ADC_BATT_BTB || channel == ACE6_ADC_USB_BTB ||
-	    channel == ACE6_ADC_MOS_BTB;
-	if (!btb && channel != ACE6_ADC_LEFT && channel != ACE6_ADC_RIGHT) return ACE6_ADC_INVALID;
+	uint8_t digital;
+	switch (input) {
+	case ACE6_ADC_LEFT:
+	case ACE6_ADC_RIGHT:
+		digital = 0x24; /* Gen4 absolute calibration, decimation 340. */
+		break;
+	case ACE6_ADC_BATT_BTB:
+	case ACE6_ADC_USB_BTB:
+	case ACE6_ADC_MOS_BTB:
+		digital = 0x14; /* Gen4 ratiometric calibration, decimation 340. */
+		break;
+	case ACE6_ADC_SKIN:
+	case ACE6_ADC_CAM_FLASH:
+	case ACE6_ADC_WLAN:
+	case ACE6_ADC_PA1:
+	case ACE6_ADC_REAR_TOF:
+	case ACE6_ADC_GPIO04:
+		digital = 0x18; /* Gen3 ratiometric calibration, decimation 1360. */
+		break;
+	default:
+		return ACE6_ADC_INVALID;
+	}
 	enum ace6_adc_result result = ace6_adc_prepare_slot(io);
 	if (result != ACE6_ADC_OK) return result;
 
 	uint8_t config[7];
 	if (!io->read(io->ctx, ACE6_ADC_SID, config, sizeof(config))) return ACE6_ADC_IO;
-	config[0] = 7;
+	config[0] = input >> 8;
 	config[1] = ACE6_ADC_SAMPLE;
 	config[2] = 1; /* Immediate timer. */
-	/* Gen4 decimation 340. BTB inputs are ratiometric, USB protection inputs absolute. */
-	config[3] = (config[3] & ~0x3c) | (btb ? 0x14 : 0x24);
+	config[3] = (config[3] & ~0x3c) | digital;
 	config[4] = (config[4] & ~0x07) | 0x80; /* Fast average with one sample. */
-	config[5] = channel;
+	config[5] = input & 0xff;
 	config[6] = (config[6] & ~0x0f) | 0x02; /* 200 µs hardware settling. */
 	if (!io->write(io->ctx, ACE6_ADC_SID, config, sizeof(config))) return ACE6_ADC_IO;
 	/* Check both SPMI data words before starting a conversion. A successful

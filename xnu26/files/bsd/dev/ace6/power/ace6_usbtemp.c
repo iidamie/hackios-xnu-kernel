@@ -12,10 +12,8 @@
 #include "board.h"
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
-#include "Ace6PmicGpio.h"
 #include "Ace6PowerSpmi.h"
-#include "Ace6Adc5Therm.h"
-#include "Ace6UsbTempAdc.h"
+#include "Ace6BoardThermals.h"
 #include "ace6_usbtemp.h"
 
 extern void hakios_spmi_lock(void);
@@ -31,6 +29,7 @@ enum {
 	SDAM0_PPID = 0x090,
 	PMIH010X_USB_TEMP_LEFT_PPID = 0x78d, PMIH010X_USB_TEMP_RIGHT_PPID = 0x799,
 	PMIH010X_MOS_BTB_PPID = 0x796, /* GPIO15 on SID 7 at 0x9600. */
+	PM8550_GPIO04_PPID = 0x18b, /* GPIO4 on SID 1 at 0x8b00. */
 };
 
 /* PLQ110 FDT: bus 0 periph_irq is PDC pin 1, level high. The first
@@ -69,6 +68,9 @@ static struct ace6_ntc sample[2];
 static struct ace6_usbtemp_policy policy;
 static bool btb_enabled;
 static struct ace6_ufcs_btb_sample btb_sample;
+static bool board_thermals_enabled;
+static uint64_t board_thermals_due;
+static struct ace6_board_thermals board_thermals;
 static LCK_GRP_DECLARE(usbtemp_group, "ace6-usbtemp");
 static LCK_MTX_DECLARE(usbtemp_lock, &usbtemp_group);
 
@@ -281,6 +283,22 @@ usbtemp_prepare_pin(uint16_t ppid, uint8_t subtype)
 	return ready;
 }
 
+static bool
+usbtemp_check_gpio04(void)
+{
+	struct usbtemp_spmi pin = { 0 };
+	uint8_t id[2] = { 0 }, config[7] = { 0 };
+	const bool ready = usbtemp_spmi_map(&pin, PM8550_GPIO04_PPID) &&
+	    usbtemp_spmi_read(&pin, ACE6_PMIC_GPIO_TYPE, id, sizeof(id)) &&
+	    usbtemp_spmi_read(&pin, ACE6_PMIC_GPIO_MODE_CTL, config, sizeof(config)) &&
+	    ace6_board_thermals_gpio04_ready(id, config);
+	usbtemp_spmi_unmap(&pin);
+	if (!ready)
+		hakios_tl("ace6-usbtemp: PM8550 GPIO4 ADC state unavailable id=%#x/%#x mode=%#x pull=%#x in=%#x source=%#x enable=%#x\n",
+		    id[0], id[1], config[0], config[2], config[3], config[4], config[6]);
+	return ready;
+}
+
 static void
 usbtemp_log_adc_failure(enum ace6_adc_result result, unsigned irq, unsigned irq_delta)
 {
@@ -330,7 +348,7 @@ usbtemp_schedule(unsigned delay_ms)
 static struct ace6_ufcs_btb_sample
 usbtemp_read_btb(uint64_t started_at)
 {
-	static const uint8_t channels[] = { ACE6_ADC_BATT_BTB, ACE6_ADC_USB_BTB, ACE6_ADC_MOS_BTB };
+	static const uint16_t channels[] = { ACE6_ADC_BATT_BTB, ACE6_ADC_USB_BTB, ACE6_ADC_MOS_BTB };
 	struct ace6_ufcs_btb_sample next = { .started_ms = started_at / 1000 };
 	int32_t *const readings[] = { &next.battery_mc, &next.usb_mc, &next.mos_mc };
 	adc.deadline_us = started_at + ACE6_USBTEMP_MONITOR_MS * 1000;
@@ -338,7 +356,7 @@ usbtemp_read_btb(uint64_t started_at)
 	for (unsigned i = 0; i < sizeof(channels); i++) {
 		uint16_t raw;
 		if (ace6_adc_read_code(&adc, channels[i], &raw) != ACE6_ADC_OK ||
-		    !ace6_adc5_therm_mc(raw, readings[i])) {
+		    !ace6_adc5_therm_processed(raw, ACE6_ADC5_GEN4_FULL_SCALE, readings[i])) {
 			complete = false;
 			break;
 		}
@@ -361,13 +379,13 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 	struct ace6_ntc pair[2] = { 0 };
 	uint16_t left = 0, right = 0;
 	const uint64_t started_at = usbtemp_now_us();
-	uint8_t channel = ACE6_ADC_LEFT;
+	uint16_t input = ACE6_ADC_LEFT;
 	unsigned irq_at_start = usbtemp_irq_sequence();
-	enum ace6_adc_result result = ace6_adc_read_code(&adc, channel, &left);
+	enum ace6_adc_result result = ace6_adc_read_code(&adc, input, &left);
 	if (result == ACE6_ADC_OK) {
-		channel = ACE6_ADC_RIGHT;
+		input = ACE6_ADC_RIGHT;
 		irq_at_start = usbtemp_irq_sequence();
-		result = ace6_adc_read_code(&adc, channel, &right);
+		result = ace6_adc_read_code(&adc, input, &right);
 	}
 	const unsigned irq_at_end = usbtemp_irq_sequence();
 	if (result == ACE6_ADC_OK &&
@@ -377,12 +395,13 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 	struct ace6_charge_gauge gauge = { 0 };
 	bool gauge_valid = ace6_sn28_charge_snapshot(&gauge, now / 1000);
 
-	bool read_btb = false;
+	bool read_btb = false, read_board = false;
+	const uint64_t board_deadline = started_at + ACE6_USBTEMP_MONITOR_MS * 1000;
 	lck_mtx_lock(&usbtemp_lock);
 	if (active && (uintptr_t)tag == generation) {
 		if (result != previous_result && result != ACE6_ADC_OK) {
-			hakios_tl("ace6-usbtemp: ADC5 channel=%#x result=%d slot_state=%d raw=%#x/%#x\n",
-			    channel, result, adc.slot_state, left, right);
+			hakios_tl("ace6-usbtemp: ADC5 input=%#x result=%d slot_state=%d raw=%#x/%#x\n",
+			    input, result, adc.slot_state, left, right);
 			if (result == ACE6_ADC_TIMEOUT || result == ACE6_ADC_CONFIG_MISMATCH)
 				usbtemp_log_adc_failure(result, irq_at_end, irq_at_end - irq_at_start);
 		}
@@ -401,24 +420,33 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 		/* Connector confirmation and recovery always get the immediate slot. */
 		if (!ace6_usbtemp_pair_safe(valid, ntc[0], ntc[1]) || policy.trip || policy.checking) {
 			btb_sample.valid = false;
-		} else if (btb_enabled && battery_present && delay == ACE6_USBTEMP_MONITOR_MS) {
+			board_thermals.valid = false;
+		} else if (battery_present && delay == ACE6_USBTEMP_MONITOR_MS) {
 			/* Start one connector interval early so a 500 ms consumer
 			 * can see fresh data even when the two workers are out of phase. */
-			read_btb = !btb_sample.started_ms || now / 1000 - btb_sample.started_ms >=
-			    ACE6_UFCS_MONITOR_MS - ACE6_USBTEMP_MONITOR_MS;
+			read_btb = btb_enabled && (!btb_sample.started_ms || now / 1000 - btb_sample.started_ms >=
+			    ACE6_UFCS_MONITOR_MS - ACE6_USBTEMP_MONITOR_MS);
+			read_board = board_thermals_enabled && !read_btb && now >= board_thermals_due && now < board_deadline;
+			if (read_board) board_thermals_due = now + ACE6_BOARD_THERMALS_INTERVAL_US;
 		}
-		if (delay && !read_btb) usbtemp_schedule(delay);
+		if (delay && !read_btb && !read_board) usbtemp_schedule(delay);
 	}
 	lck_mtx_unlock(&usbtemp_lock);
-	if (!read_btb) return;
+	if (!read_btb && !read_board) return;
 
-	/* Both groups use the same owner and SDAM0 immediate slot. */
-	const struct ace6_ufcs_btb_sample next = usbtemp_read_btb(now);
-	const uint64_t elapsed_ms = (usbtemp_now_us() - now) / 1000;
+	/* The optional board read uses the remaining connector interval and
+	 * never shares a round with a scheduled BTB read. */
+	struct ace6_ufcs_btb_sample btb = { 0 };
+	struct ace6_board_thermals board = { 0 };
+	if (read_btb) btb = usbtemp_read_btb(now);
+	else board = ace6_board_thermals_read(&adc, board_deadline);
+	const uint64_t next_us = read_btb ? now + ACE6_USBTEMP_MONITOR_MS * 1000 : board_deadline;
+	const uint64_t finished = usbtemp_now_us();
 	lck_mtx_lock(&usbtemp_lock);
 	if (active && (uintptr_t)tag == generation) {
-		btb_sample = next;
-		usbtemp_schedule(elapsed_ms < ACE6_USBTEMP_MONITOR_MS ? ACE6_USBTEMP_MONITOR_MS - elapsed_ms : 0);
+		if (read_btb) btb_sample = btb;
+		else board_thermals = board;
+		usbtemp_schedule(finished < next_us ? (unsigned)((next_us - finished + 999) / 1000) : 0);
 	}
 	lck_mtx_unlock(&usbtemp_lock);
 }
@@ -441,6 +469,7 @@ ace6_usbtemp_start(bool ufcs)
 		return false;
 	}
 	btb_enabled = ufcs && usbtemp_prepare_pin(PMIH010X_MOS_BTB_PPID, ACE6_PMIC_GPIO_SUBTYPE_LV_VIN2);
+	board_thermals_enabled = ufcs && usbtemp_check_gpio04();
 	const bool interrupt = usbtemp_irq_start();
 	if (!interrupt) usbtemp_irq_stop();
 	hakios_tl("ace6-usbtemp: PMK8550 SDAM0 APID=%u completion=%s\n", sdam.apid,
@@ -468,6 +497,8 @@ usbtemp_invalidate_locked(void)
 	generation++;
 	valid = false;
 	btb_sample = (struct ace6_ufcs_btb_sample){ 0 };
+	board_thermals = (struct ace6_board_thermals){ 0 };
+	board_thermals_due = 0;
 	active = false;
 	battery_present = false;
 	previous_result = ACE6_ADC_OK;
@@ -511,6 +542,17 @@ ace6_usbtemp_btb_snapshot(void)
 	lck_mtx_lock(&usbtemp_lock);
 	struct ace6_ufcs_btb_sample snapshot = btb_sample;
 	snapshot.valid = ace6_ufcs_btb_fresh(&snapshot, usbtemp_now_us() / 1000);
+	lck_mtx_unlock(&usbtemp_lock);
+	return snapshot;
+}
+
+struct ace6_board_thermals
+ace6_usbtemp_board_snapshot(void)
+{
+	lck_mtx_lock(&usbtemp_lock);
+	struct ace6_board_thermals snapshot = board_thermals;
+	if (!battery_present || !ace6_board_thermals_fresh(&snapshot, usbtemp_now_us()))
+		snapshot = (struct ace6_board_thermals){ 0 };
 	lck_mtx_unlock(&usbtemp_lock);
 	return snapshot;
 }
