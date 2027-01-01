@@ -19,6 +19,8 @@ static uint8_t incoming[64], outgoing[64];
 static unsigned sent_count;
 static uint64_t clock_us;
 
+#define say(...) printf(__VA_ARGS__)
+
 static uint64_t now_us(void) { return clock_us; }
 static void lck_mtx_lock(int *lock) { assert(!(*lock)++); }
 static void lck_mtx_unlock(int *lock) { assert(--(*lock) == 0); }

@@ -104,6 +104,8 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 		if (pmic.subscribe_usb && !pmic.closing) {
 			unsigned notice = ace6_ufcs_notice(frame->data, total);
 			if (notice & ACE6_UFCS_SESSION_ABORT) pmic_ufcs_session.attachment++;
+			if (notice & ACE6_UFCS_FIRMWARE_ABORT)
+				say("UFCS session invalidated by firmware notification %#x\n", ace6_battery_word(frame->data + 12));
 			pmic.ufcs_notices |= notice;
 		}
 		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {

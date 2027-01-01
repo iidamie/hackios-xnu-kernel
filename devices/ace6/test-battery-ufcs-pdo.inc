@@ -193,12 +193,32 @@ test_ufcs_session_results(void)
 	ufcs_pdo_test_open();
 	struct ace6_ufcs_session_id session = pmic_ufcs_session;
 	assert(!ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &session));
-	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, incoming + 16);
+	ufcs_pdo_notice(0x68);
+	ufcs_pdo_notice(0x69);
+	struct ace6_ufcs_session_id live;
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&live));
+	assert(ace6_ufcs_same_session(session, live) && pmic.pending);
+	make_reply(ACE6_BATT_UFCS_RUNNING, 0, 0, incoming + 16);
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
-	ufcs_pdo_notice(0x73);
 	struct ace6_pmic_sample sample = { .value = -1 };
-	assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED);
-	assert(sample.value == -1 && !pmic.pending);
+	assert(!ace6_adsp_pmic_result_in_session(&sample, &session) && sample.value == 0);
+
+	const struct { uint32_t code; unsigned flag; } aborts[] = {
+		{ 0x73, ACE6_UFCS_FIRMWARE_EXIT }, { 0x7e, ACE6_UFCS_FIRMWARE_RESET },
+	};
+	for (unsigned i = 0; i < sizeof(aborts) / sizeof(aborts[0]); i++) {
+		ufcs_pdo_test_open();
+		session = pmic_ufcs_session;
+		assert(!ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &session));
+		make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, incoming + 16);
+		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+		ufcs_pdo_notice(aborts[i].code);
+		assert(ace6_adsp_pmic_take_ufcs_notices(&live) == aborts[i].flag);
+		assert(live.attachment == session.attachment + 1 && ace6_ufcs_same_transport(session, live));
+		sample.value = -1;
+		assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED);
+		assert(sample.value == -1 && !pmic.pending);
+	}
 
 	ufcs_pdo_test_open();
 	struct ace6_ufcs_session_id replacement = pmic_ufcs_session;
@@ -207,5 +227,5 @@ test_ufcs_session_results(void)
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
 	assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED && pmic.pending);
 	assert(!ace6_adsp_pmic_result_in_session(&sample, &replacement) && sample.value == 0);
-	puts("UFCS PMIC: stale attachment reply drained and replacement channel reply preserved");
+	puts("UFCS PMIC: test-mode events preserve the session, exit/reset drain stale replies, replacement reply preserved");
 }

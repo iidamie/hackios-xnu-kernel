@@ -17,10 +17,12 @@ enum {
 	ACE6_UFCS_FIRMWARE_EXIT = 1u << 2, ACE6_UFCS_ATTACHMENT_CHANGED = 1u << 3,
 	ACE6_UFCS_VERIFY_READY = 1u << 4, ACE6_UFCS_EMARK_READY = 1u << 5,
 	ACE6_UFCS_VENDOR_POWER_READY = 1u << 6, ACE6_UFCS_POWER_READY = 1u << 7,
+	ACE6_UFCS_FIRMWARE_RESET = 1u << 8,
 	ACE6_UFCS_SESSION_READY = ACE6_UFCS_HANDSHAKE | ACE6_UFCS_PDO_READY |
 	    ACE6_UFCS_VERIFY_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY |
 	    ACE6_UFCS_POWER_READY,
-	ACE6_UFCS_SESSION_ABORT = ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_FIRMWARE_EXIT,
+	ACE6_UFCS_FIRMWARE_ABORT = ACE6_UFCS_FIRMWARE_EXIT | ACE6_UFCS_FIRMWARE_RESET,
+	ACE6_UFCS_SESSION_ABORT = ACE6_UFCS_ATTACHMENT_CHANGED | ACE6_UFCS_FIRMWARE_ABORT,
 };
 
 enum ace6_ufcs_verdict {
@@ -153,13 +155,16 @@ ace6_ufcs_notice(const uint8_t *data, size_t size)
 	    ace6_battery_word(data + 4) != ACE6_PMIC_NOTIFY ||
 	    ace6_battery_word(data + 8) != ACE6_PMIC_NOTIFY_IND) return 0;
 	switch (ace6_battery_word(data + 12)) {
+	/* The stock ADSP HAL only updates its factory-test flag for these. */
+	case 0x68: case 0x69: return 0;
 	case 0x70: return ACE6_UFCS_POWER_READY;
 	case 0x71: return ACE6_UFCS_HANDSHAKE;
+	case 0x73: return ACE6_UFCS_FIRMWARE_EXIT;
 	case 0x74: return ACE6_UFCS_PDO_READY;
 	case 0x75: return ACE6_UFCS_VERIFY_READY;
 	case 0x76: return ACE6_UFCS_EMARK_READY;
 	case 0x77: return ACE6_UFCS_VENDOR_POWER_READY;
-	case 0x68: case 0x73: case 0x7e: return ACE6_UFCS_FIRMWARE_EXIT;
+	case 0x7e: return ACE6_UFCS_FIRMWARE_RESET;
 	case 0x50: case 0x53: case 0x54: case 0x55: case 0x57: case 0x7d:
 		return ACE6_UFCS_ATTACHMENT_CHANGED;
 	default: return 0;
