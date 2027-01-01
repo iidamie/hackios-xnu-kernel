@@ -115,6 +115,7 @@ struct battery_ufcs {
 	uint64_t due_ms, deadline_ms, pump_retry_ms, input_deadline_ms;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested, input_waiting, response_ready;
+	bool verified_adapter;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */

@@ -56,6 +56,40 @@ ufcs_auth_preflight(bool armed_watchdog)
 }
 
 static void
+ufcs_auth_start(unsigned ready, uint32_t vendor)
+{
+    const struct ace6_ufcs_provider_reply provider = { .bytes = { [0] = 0x5a, [15] = 0xa5 } };
+    struct ace6_ufcs_provider_command command;
+    ufcs_auth_preflight(false);
+    assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+    ufcs_notices = ACE6_UFCS_STOP_PUMP;
+    assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_PROVIDER);
+    assert(ace6_ufcs_same_session(battery.ufcs.session, mock_ufcs_session));
+    assert(ace6_ufcs_provider_submit(&mock_provider, &provider));
+    assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
+    ace6_ufcs_provider_close(&mock_provider);
+    assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_PROVISION);
+    ufcs_reply(0);
+    assert(set_pending && set_control == ACE6_PMIC_UFCS_START);
+    ufcs_notices = ACE6_UFCS_HANDSHAKE | ready;
+    ufcs_reply(0);
+    assert(pending && query == ACE6_UFCS_DEVICE_LOW);
+    ufcs_reply(0x47822206);
+    ufcs_reply(vendor);
+}
+
+static void
+ufcs_auth_verify(void)
+{
+    const struct ace6_ufcs_provider_reply zero = { 0 };
+    assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
+    assert(battery_poll() && !pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
+    ufcs_notices = ACE6_UFCS_VERIFY_READY;
+    assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_VERIFY);
+    assert(!memcmp(&battery.ufcs.provider, &zero, sizeof(zero)));
+}
+
+static void
 test_ufcs_auth_bridge(void)
 {
     const struct ace6_ufcs_provider_reply provider = { .bytes = { [0] = 0x5a, [15] = 0xa5 } };
@@ -106,33 +140,14 @@ test_ufcs_auth_bridge(void)
     reply_error = EPROTO;
     assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
 
-    for (unsigned verified = 0; verified < 2; verified++) {
-        ufcs_auth_preflight(false);
-        assert(ace6_ufcs_provider_issue(&mock_provider, &command));
-        ufcs_notices = ACE6_UFCS_STOP_PUMP;
-        assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_PROVIDER);
-        assert(ace6_ufcs_same_session(battery.ufcs.session, mock_ufcs_session));
-        assert(ace6_ufcs_provider_submit(&mock_provider, &provider));
-        assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
-        ace6_ufcs_provider_close(&mock_provider);
-        assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_PROVISION);
-        ufcs_reply(0); /* Provisioning acknowledgement. */
-        assert(set_pending && set_control == ACE6_PMIC_UFCS_START);
-        ufcs_notices = ACE6_UFCS_HANDSHAKE | ACE6_UFCS_PDO_READY;
-        ufcs_reply(0);
-        assert(pending && query == ACE6_UFCS_DEVICE_LOW);
-        ufcs_reply(0x47822206);
-        ufcs_reply(0x22d90000);
-        assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
-        assert(battery_poll() && !pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
-        ufcs_notices = ACE6_UFCS_VERIFY_READY;
-        assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_VERIFY);
-        assert(!memcmp(&battery.ufcs.provider, &zero, sizeof(zero)));
-        ufcs_reply(verified ? ACE6_UFCS_VERIFIED : ACE6_UFCS_DENIED);
-        assert(!battery.ufcs.owns_pump && !set_pending);
-        if (verified) assert(pending && query == ACE6_UFCS_PDOS);
-        else assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
-    }
+    ufcs_auth_start(ACE6_UFCS_PDO_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY, 0x22d90000);
+    ufcs_auth_verify();
+    ufcs_reply(ACE6_UFCS_DENIED);
+    assert(!pending && !set_pending && !battery.ufcs.verified_adapter && !battery.ufcs.owns_pump);
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+
+    ufcs_auth_start(ACE6_UFCS_PDO_READY, 0x12340000);
+    assert(pending && query == ACE6_UFCS_PDOS && !battery.ufcs.verified_adapter);
     puts("UFCS provider: pump stop while idle, reset, unplug, timeout, separate ADSP verdict and watchdog interlock passed");
 }
 
@@ -277,6 +292,91 @@ ufcs_read_source(void)
     assert(pending && query == ACE6_UFCS_SOURCE_HIGH);
     ufcs_reply((80 << 8) | 76);
     assert(pending && query == ACE6_UFCS_ADSP_MOS);
+}
+
+static void
+ufcs_replace_channel(void)
+{
+    ++mock_ufcs_session.transport;
+    ace6_adsp_pmic_reconnect(); /* Closing clears the old channel's slot. */
+    reply_error = EAGAIN;
+    ++now;
+    assert(battery_poll());
+}
+
+static void
+test_ufcs_verified_capabilities(void)
+{
+    const unsigned all_ready = ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY | ACE6_UFCS_PDO_READY;
+    for (unsigned early = 0; early < 2; early++) {
+        ufcs_auth_start(early ? all_ready : 0, 0x22d90000);
+        ufcs_auth_verify();
+        uint64_t verify_ready_at = now;
+        ufcs_reply(ACE6_UFCS_VERIFIED);
+        assert(battery.ufcs.verified_adapter && !battery.ufcs.owns_pump && !set_pending);
+        if (!early) {
+            assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_EMARK);
+            now = verify_ready_at + 54;
+            ufcs_notices = ACE6_UFCS_EMARK_READY;
+            assert(battery_poll());
+        }
+        assert(pending && query == ACE6_UFCS_EMARK);
+        mock_ufcs_word = (UINT64_C(2) << 40) | (UINT64_C(7) << 32) | (UINT64_C(1100) << 16) | 1200;
+        ufcs_reply(1);
+        if (!early) {
+            assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_POWER);
+            now = verify_ready_at + 95;
+            ufcs_notices = ACE6_UFCS_VENDOR_POWER_READY;
+            assert(battery_poll());
+        }
+        assert(pending && query == ACE6_UFCS_POWER_INFO);
+        mock_ufcs_word = (UINT64_C(1) << 35) | (UINT64_C(1100) << 16) | 1095;
+        ufcs_reply(1);
+        if (!early) {
+            assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_PDO);
+            /* Same-device stock trace: 0x74 follows 0x75 by 138 ms. */
+            now = verify_ready_at + 138;
+            assert(battery_poll() && !pending);
+            ufcs_notices = ACE6_UFCS_PDO_READY;
+            assert(battery_poll());
+        }
+        assert(pending && query == ACE6_UFCS_PDOS);
+        mock_pdo = (struct ace6_ufcs_pdo){ 5000, 11000, 500, 10950, 20, 50, 2 };
+        ufcs_reply(1);
+        ufcs_read_source();
+        ufcs_reply(0);
+        assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !battery.ufcs.owns_pump);
+        ufcs_complete_exit(true);
+    }
+
+    for (unsigned step = 0; step < 3; step++) {
+        unsigned ready = step > 0 ? ACE6_UFCS_EMARK_READY : 0;
+        if (step > 1) ready |= ACE6_UFCS_VENDOR_POWER_READY;
+        ufcs_auth_start(ready, 0x22d90000);
+        ufcs_auth_verify();
+        ufcs_reply(ACE6_UFCS_VERIFIED);
+        for (unsigned i = 0; i < step; i++) ufcs_reply(1);
+        now = battery.ufcs.deadline_ms;
+        assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+        ufcs_complete_exit(true);
+    }
+
+    for (unsigned failure = 0; failure < 4; failure++) {
+        ufcs_auth_start(all_ready, 0x22d90000);
+        ufcs_auth_verify();
+        ufcs_reply(ACE6_UFCS_VERIFIED);
+        assert(pending && query == ACE6_UFCS_EMARK);
+        if (failure == 0) now = battery.ufcs.deadline_ms;
+        if (failure == 1) reply_error = EPROTO;
+        if (failure == 2) {
+            ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
+            reply_error = 0;
+        }
+        if (failure == 3) ufcs_replace_channel();
+        else assert(battery_poll());
+        assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+    }
+    puts("Verified UFCS order: stock timing, early notices, missing readiness or reply, and session replacement passed");
 }
 
 static void
@@ -580,16 +680,6 @@ test_ufcs_start_cleanup(void)
         assert(ace6_adsp_battery_client.release());
     }
     puts("PLQ110 UFCS: direct START, cleanup after cancellation, timeout and rejection passed");
-}
-
-static void
-ufcs_replace_channel(void)
-{
-    ++mock_ufcs_session.transport;
-    ace6_adsp_pmic_reconnect(); /* Closing clears the old channel's slot. */
-    reply_error = EAGAIN;
-    ++now;
-    assert(battery_poll());
 }
 
 static void
@@ -1071,6 +1161,7 @@ int
 main(void)
 {
     test_ufcs_auth_bridge();
+    test_ufcs_verified_capabilities();
     test_ufcs_usb_handoff();
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();

@@ -9,10 +9,10 @@ enum {
 };
 
 static void
-battery_ufcs_wait_power(uint64_t now)
+battery_ufcs_wait_notice(enum battery_ufcs_phase phase, uint64_t now, unsigned timeout_ms)
 {
-	battery.ufcs.phase = BATT_UFCS_WAIT_POWER;
-	battery.ufcs.deadline_ms = now + UFCS_POWER_EVENT_MS;
+	battery.ufcs.phase = phase;
+	battery.ufcs.deadline_ms = now + timeout_ms;
 }
 
 static void
@@ -330,21 +330,21 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			hakios_tl("ace6-battery: UFCS device info=%#llx\n",
 			    (unsigned long long)((uint64_t)vendor << 32 | ufcs->info_low));
 			if (battery.ufcs_auth && vendor == 0x22d90000u) {
-				ufcs->phase = BATT_UFCS_WAIT_VERIFY;
-				ufcs->deadline_ms = now + UFCS_EVENT_MS;
+				battery_ufcs_wait_notice(BATT_UFCS_WAIT_VERIFY, now, UFCS_EVENT_MS);
 				break;
 			}
 			ace6_ufcs_clear(&ufcs->provider, sizeof(ufcs->provider));
-			ufcs->phase = BATT_UFCS_WAIT_PDO;
-			ufcs->deadline_ms = now + UFCS_EVENT_MS;
+			battery_ufcs_wait_notice(BATT_UFCS_WAIT_PDO, now, UFCS_EVENT_MS);
 			break;
 		}
 		case BATT_UFCS_VERIFY:
 			if (!battery_ufcs_verify_safe(now)) return battery_ufcs_end(now, EPERM);
 			hakios_tl("ace6-battery: UFCS ADSP authentication verdict=%u\n", (unsigned)verdict);
 			if (verdict != ACE6_UFCS_VERIFIED) return battery_ufcs_end(now, EACCES);
-			ufcs->phase = BATT_UFCS_WAIT_PDO;
-			ufcs->deadline_ms = now + UFCS_EVENT_MS;
+			/* Match the stock Oplus flow: finish the cable and vendor
+			 * queries before starting the PDO-ready timeout. */
+			ufcs->verified_adapter = true;
+			battery_ufcs_wait_notice(BATT_UFCS_WAIT_EMARK, now, UFCS_EMARK_EVENT_MS);
 			break;
 		case BATT_UFCS_READ_PDO:
 			if (sample.value < 1 || sample.value > ACE6_UFCS_PDO_MAX)
@@ -357,8 +357,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    (unsigned)pdo->index, pdo->min_mv, pdo->max_mv, (unsigned)pdo->step_mv,
 				    pdo->min_ma, pdo->max_ma, (unsigned)pdo->step_ma);
 			}
-			ufcs->phase = BATT_UFCS_WAIT_EMARK;
-			ufcs->deadline_ms = now + UFCS_EMARK_EVENT_MS;
+			if (ufcs->verified_adapter)
+				battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
+			else
+				battery_ufcs_wait_notice(BATT_UFCS_WAIT_EMARK, now, UFCS_EMARK_EVENT_MS);
 			break;
 		case BATT_UFCS_READ_EMARK: {
 			uint64_t mark = sample.ufcs_words[0];
@@ -366,7 +368,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			hakios_tl("ace6-battery: UFCS e-marker type=%u version=%u max_mV=%u max_mA=%u\n",
 			    (unsigned)((mark >> 40) & 3), (unsigned)((mark >> 32) & 0xff),
 			    (unsigned)((mark >> 16) & 0xffff) * 10, (unsigned)(mark & 0xffff) * 10);
-			battery_ufcs_wait_power(now);
+			battery_ufcs_wait_notice(BATT_UFCS_WAIT_POWER, now, UFCS_POWER_EVENT_MS);
 			break;
 		}
 		case BATT_UFCS_READ_POWER:
@@ -379,7 +381,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    (unsigned)((info >> 35) & 0x1f), (unsigned)((info >> 32) & 7),
 				    (unsigned)((info >> 16) & 0xffff) * 10, (unsigned)(info & 0xffff) * 10);
 			}
-			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
+			if (ufcs->verified_adapter)
+				battery_ufcs_wait_notice(BATT_UFCS_WAIT_PDO, now, UFCS_EVENT_MS);
+			else
+				battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
 			break;
 		case BATT_UFCS_SOURCE_LOW:
 			ufcs->info_low = (uint32_t)sample.value;
@@ -504,14 +509,18 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_READ_EMARK, now);
 		else if (now < ufcs->deadline_ms)
 			return 10;
+		else if (ufcs->verified_adapter)
+			return battery_ufcs_end(now, ETIMEDOUT);
 		else
-			battery_ufcs_wait_power(now);
+			battery_ufcs_wait_notice(BATT_UFCS_WAIT_POWER, now, UFCS_POWER_EVENT_MS);
 	}
 	if (ufcs->phase == BATT_UFCS_WAIT_POWER) {
 		if (ufcs->notices & ACE6_UFCS_VENDOR_POWER_READY)
 			battery_ufcs_advance(BATT_UFCS_READ_POWER, now);
 		else if (now < ufcs->deadline_ms)
 			return 10;
+		else if (ufcs->verified_adapter)
+			return battery_ufcs_end(now, ETIMEDOUT);
 		else
 			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
 	}
