@@ -632,12 +632,11 @@ test_ufcs_wire(void)
 	ace6_battery_put(frame + 144, 4);
 	assert(ace6_ufcs_decode_buffer(ACE6_UFCS_POWER_INFO, frame, sizeof(frame), &sample) == ACE6_BATT_REJECTED);
 
-	/* Cancellation under the transport lock sends neither START nor
-	 * DP/DM writes to an attachment that changed after preflight. */
+	/* Cancellation under the transport lock rejects START after an
+	 * attachment change that raced with preflight. */
 	pmic.ufcs_notices = ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED;
 	available = true;
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_START, 1) == ECANCELED);
-	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PREPARE_DPDM, 0) == ECANCELED);
 	assert(available && !pmic.pending);
 	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) ==
 	    (ACE6_UFCS_SESSION_READY | ACE6_UFCS_ATTACHMENT_CHANGED));
@@ -708,11 +707,8 @@ test_ufcs_wire(void)
 	assert(!ace6_adsp_pmic_result(&sample) && sample.value == 0);
 
 	uint8_t wire[ACE6_BATT_BYTES];
-	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 1, wire));
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 0, wire));
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_EXIT, 0, wire));
-	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_PREPARE_DPDM, 0, wire));
-	assert(ace6_battery_word(wire + 8) == 0x33 && ace6_battery_word(wire + 16) == 0x10);
 	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 1, wire) && ace6_battery_word(wire + 16) == 0x36);
 	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_EXIT, 1, wire) && ace6_battery_word(wire + 16) == 0x3d);
 	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, wire);

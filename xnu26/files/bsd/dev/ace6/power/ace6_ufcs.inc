@@ -47,7 +47,7 @@ battery_ufcs_end(uint64_t now, int error)
 		ace6_ufcs_clear(&ufcs->provider, sizeof(ufcs->provider));
 	}
 	if (error) hakios_tl("ace6-battery: UFCS phase=%u error=%d\n", ufcs->phase, error);
-	if (ufcs->owns_dpdm || ufcs->owns_pump) {
+	if (ufcs->owns_session || ufcs->owns_pump) {
 		bool retry = ufcs->phase >= BATT_UFCS_EXIT_STOP_PUMP;
 		enum battery_ufcs_phase phase = ufcs->owns_pump ? BATT_UFCS_EXIT_STOP_PUMP : BATT_UFCS_EXIT_CHECK;
 		ufcs->exit_polls = 0;
@@ -154,8 +154,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			hakios_tl("ace6-battery: UFCS provider cancelled by %s, notices=%#x\n", abort_reason, ufcs->notices);
 	}
 	if (exiting || abort_probe) battery_ufcs_stop_owned(now, false);
-	bool set = ufcs->phase == BATT_UFCS_DPDM || ufcs->phase == BATT_UFCS_START ||
-	    ufcs->phase == BATT_UFCS_EXIT || ufcs->phase == BATT_UFCS_RELEASE_DPDM;
+	bool set = ufcs->phase == BATT_UFCS_START || ufcs->phase == BATT_UFCS_EXIT;
 	if (ufcs->waiting) {
 		struct ace6_pmic_sample sample = { 0 };
 		enum ace6_ufcs_verdict verdict = ACE6_UFCS_NO_VERDICT;
@@ -234,16 +233,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				ufcs->phase = BATT_UFCS_PROVIDER;
 				ufcs->deadline_ms = now + UFCS_PROVIDER_MS;
 				hakios_tl("ace6-battery: UFCS provider requested for current attachment\n");
-			} else battery_ufcs_advance(BATT_UFCS_DPDM, now);
+			} else battery_ufcs_advance(BATT_UFCS_START, now);
 			break;
 		}
 		case BATT_UFCS_PROVISION:
 			/* Original HAL supplies the provider material before negotiation.
 			 * Its provisioning response cannot authorize an adapter. */
 			hakios_tl("ace6-battery: UFCS ADSP provider provisioning acknowledged\n");
-			battery_ufcs_advance(BATT_UFCS_DPDM, now);
-			break;
-		case BATT_UFCS_DPDM:
 			battery_ufcs_advance(BATT_UFCS_START, now);
 			break;
 		case BATT_UFCS_START:
@@ -384,16 +380,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    (unsigned)ufcs->exit_input_present, sample.value);
 				return battery_ufcs_end(now, EBUSY);
 			}
-			if (ufcs->foreign_session) {
-				ufcs->foreign_session = false;
-				return battery_ufcs_end(now, 0);
-			}
-			battery_ufcs_advance(BATT_UFCS_RELEASE_DPDM, now);
-			break;
-		case BATT_UFCS_RELEASE_DPDM:
-			ufcs->owns_dpdm = false;
+			if (ufcs->owns_session) hakios_tl("ace6-battery: UFCS exit confirmed by ADSP\n");
 			ufcs->owns_session = false;
-			hakios_tl("ace6-battery: UFCS exit confirmed by ADSP\n");
+			ufcs->foreign_session = false;
 			return battery_ufcs_end(now, 0);
 		default:
 			return battery_ufcs_end(now, EPROTO);
@@ -418,7 +407,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	}
 	if (ufcs->phase == BATT_UFCS_EXIT_STOP_PUMP) {
 		if (ufcs->owns_pump) return UFCS_EXIT_POLL_MS;
-		if (!ufcs->owns_dpdm) return battery_ufcs_end(now, 0);
+		if (!ufcs->owns_session) return battery_ufcs_end(now, 0);
 		battery_ufcs_advance(BATT_UFCS_EXIT_CHECK, now);
 	}
 	if (ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE) {
@@ -478,16 +467,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		 * operations require a qualified live session. */
 		error = ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &live);
 		break;
-	case BATT_UFCS_DPDM:
-	case BATT_UFCS_RELEASE_DPDM:
-		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_PREPARE_DPDM, 0, &live);
-		/* Once PREPARE is sent, an aborted or unacknowledged START
-		 * still needs the same verified handoff back to the buck path. */
-		if (!error && ufcs->phase == BATT_UFCS_DPDM) ufcs->owns_dpdm = true;
-		break;
 	case BATT_UFCS_START:
+		/* PLQ110 uses a discrete VOOC PHY (DT type 2). The stock switch
+		 * sends USB_VOOCPHY_ENABLE only for an ADSP PHY (type 1). */
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_START, 1, &live);
 		if (!error) {
+			/* Clean up even if the queued START has no valid reply. */
 			ufcs->owns_session = true;
 			ufcs->notices &= ~ACE6_UFCS_SESSION_READY;
 		}

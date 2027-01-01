@@ -265,11 +265,10 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 		pmic.open_sent = glink_send_open(PMIC_CID, PMIC_CHANNEL);
 	} else if (pmic.opened && pmic.remote && !pmic.pending) {
 		/* An attachment event can arrive after the worker checked the
-		 * notices. Check again before submitting START or switching DP/DM. */
+		 * notices. Check again before submitting START or an auth request. */
 		unsigned cancelled_by = 0;
 		if ((set && id == ACE6_PMIC_UFCS_START) || (!set && pmic_ufcs_auth_slot(id)))
 			cancelled_by = ACE6_UFCS_SESSION_ABORT;
-		if (set && id == ACE6_PMIC_UFCS_PREPARE_DPDM) cancelled_by = ACE6_UFCS_ATTACHMENT_CHANGED;
 		/* A read with no live snapshot can open the channel. Once
 		 * ready, wait for the caller to supply its new session ID. */
 		if (!set && session && !session->transport) {

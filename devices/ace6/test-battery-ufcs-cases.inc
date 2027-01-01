@@ -113,8 +113,6 @@ test_ufcs_auth_bridge(void)
         ace6_ufcs_provider_close(&mock_provider);
         assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_PROVISION);
         ufcs_reply(0); /* Provisioning acknowledgement. */
-        assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
-        ufcs_reply(0);
         assert(set_pending && set_control == ACE6_PMIC_UFCS_START);
         ufcs_notices = ACE6_UFCS_HANDSHAKE | ACE6_UFCS_PDO_READY;
         ufcs_reply(0);
@@ -147,10 +145,8 @@ static void
 ufcs_start_request(void)
 {
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
-    ufcs_reply_preflight(0);
-    assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM && set_value == 0);
     ufcs_notices = ACE6_UFCS_SESSION_READY; /* Before START. */
-    ufcs_reply(0);
+    ufcs_reply_preflight(0);
     assert(set_pending && set_control == ACE6_PMIC_UFCS_START && set_value == 1);
     assert(battery.ufcs.owns_session && battery.ufcs.notices == 0);
 }
@@ -186,8 +182,7 @@ ufcs_complete_exit(bool owns_attachment)
     assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
-    assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM && set_value == 0);
-    ufcs_reply(0);
+    assert(!set_pending);
     assert(!battery.ufcs.owns_session && battery.ufcs.phase == BATT_UFCS_IDLE && battery.ufcs.attempted);
 }
 
@@ -255,9 +250,7 @@ test_ufcs_capabilities(void)
     assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
-    assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
-    ufcs_reply(0);
-    assert(battery.ufcs.phase == BATT_UFCS_IDLE);
+    assert(!set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
 
     ufcs_read_pdo(ACE6_UFCS_EMARK_READY);
     assert(pending && query == ACE6_UFCS_EMARK);
@@ -355,9 +348,7 @@ test_ufcs_pump_interlocks(void)
         assert(pending == (i == 2));
     }
     ufcs_reply_exit_input(0, 0);
-    assert(set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
-    ufcs_reply(0);
-    assert(battery.ufcs.phase == BATT_UFCS_IDLE && !battery.ufcs.owns_session);
+    assert(!set_pending && battery.ufcs.phase == BATT_UFCS_IDLE && !battery.ufcs.owns_session);
     puts("UFCS pump: unknown/active preflight and independent ADSP and SC8517 shutdown checks passed");
 }
 
@@ -387,7 +378,7 @@ test_ufcs_exit_interlocks(void)
         assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
         assert(!ace6_adsp_battery_client.release());
     }
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 2; ++i) {
         now = battery.ufcs.due_ms;
         assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
         ufcs_reply(0);
@@ -402,16 +393,8 @@ test_ufcs_exit_interlocks(void)
             assert(battery_poll() && pending); /* Notice before GET reply. */
         }
         ufcs_reply(5000000);
-        if (i == 1) {
-            assert(set_pending && !ace6_adsp_battery_client.release());
-            ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
-            ufcs_reply(0); /* Attachment changed while the SET was in flight. */
-        }
-        assert(set_pending == (i == 2));
-        assert(!ace6_adsp_battery_client.release());
+        assert(!set_pending && ace6_adsp_battery_client.release() == (i == 1));
     }
-    ufcs_reply(0);
-    assert(ace6_adsp_battery_client.release());
     puts("UFCS exit: unknown preflight, invalid VBUS, attachment races and safe handoff passed");
 }
 
@@ -507,14 +490,11 @@ test_ufcs_runtime_btb(void)
 }
 
 static void
-test_ufcs_dpdm_before_start(void)
+test_ufcs_start_cleanup(void)
 {
     for (unsigned i = 0; i < 3; i++) {
         ufcs_reset();
-        assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
-        ufcs_reply_preflight(0);
-        assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
-        assert(battery.ufcs.owns_dpdm && !battery.ufcs.owns_session);
+        ufcs_start_request();
         assert(!ace6_adsp_battery_client.release());
         if (i == 0) {
             ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
@@ -528,21 +508,11 @@ test_ufcs_dpdm_before_start(void)
         }
         assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
         assert(!ace6_adsp_battery_client.release());
-        assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
-        ufcs_reply(1); /* We did not start this session. */
-        assert(!set_pending && !ace6_adsp_battery_client.release());
-        now = battery.ufcs.due_ms;
-        assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
-        ufcs_reply(0);
-        now = battery.ufcs.due_ms;
-        assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
-        ufcs_reply(0);
-        ufcs_reply_exit_input(1, 5000000);
-        assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
-        ufcs_reply(0);
+        if (now < battery.ufcs.due_ms) now = battery.ufcs.due_ms;
+        ufcs_complete_exit(i != 0);
         assert(ace6_adsp_battery_client.release());
     }
-    puts("UFCS DP/DM: cleanup after PREPARE cancellation, timeout and rejection passed");
+    puts("PLQ110 UFCS: direct START, cleanup after cancellation, timeout and rejection passed");
 }
 
 static void
@@ -561,7 +531,7 @@ test_ufcs_channel_replacement(void)
     ufcs_read_pdo(ACE6_UFCS_EMARK_READY);
     assert(pending && query == ACE6_UFCS_EMARK);
     ufcs_replace_channel();
-    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && battery.ufcs.owns_dpdm);
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && battery.ufcs.owns_session);
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(1);
     assert(!set_pending && !ace6_adsp_battery_client.release());
@@ -572,8 +542,7 @@ test_ufcs_channel_replacement(void)
     assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
-    ufcs_reply(0);
-    assert(ace6_adsp_battery_client.release());
+    assert(!set_pending && ace6_adsp_battery_client.release());
 
     ufcs_reset();
     ufcs_start_request();
@@ -599,7 +568,7 @@ test_ufcs_attachment_replacement(void)
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
     ufcs_reply(1);
-    assert(!pending && !set_pending && battery.ufcs.owns_dpdm);
+    assert(!pending && !set_pending && battery.ufcs.owns_session);
     now = battery.ufcs.due_ms;
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(1); /* Same transport, new attachment. */
@@ -633,9 +602,7 @@ test_ufcs_attachment_replacement(void)
     assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
-    assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
-    ufcs_reply(0);
-    assert(ace6_adsp_battery_client.release());
+    assert(!set_pending && ace6_adsp_battery_client.release());
     puts("UFCS handoff: old replies and foreign EXIT rejected across attachment and transport replacement");
 }
 
@@ -1039,7 +1006,7 @@ main(void)
     test_ufcs_exit_interlocks();
     test_ufcs_owned_shutdown();
     test_ufcs_runtime_btb();
-    test_ufcs_dpdm_before_start();
+    test_ufcs_start_cleanup();
     test_ufcs_channel_replacement();
     test_ufcs_attachment_replacement();
     test_ufcs_source_ceiling();

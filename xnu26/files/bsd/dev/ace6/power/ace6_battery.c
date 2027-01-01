@@ -91,14 +91,14 @@ struct battery_sdp_readback {
 
 enum battery_ufcs_phase {
 	BATT_UFCS_IDLE, BATT_UFCS_CHECK_IDLE, BATT_UFCS_CHECK_MOS, BATT_UFCS_PROVIDER,
-	BATT_UFCS_PROVISION, BATT_UFCS_DPDM, BATT_UFCS_START,
+	BATT_UFCS_PROVISION, BATT_UFCS_START,
 	BATT_UFCS_WAIT_HANDSHAKE, BATT_UFCS_DEVICE_LOW, BATT_UFCS_DEVICE_HIGH,
 	BATT_UFCS_WAIT_VERIFY, BATT_UFCS_VERIFY,
 	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_WAIT_EMARK, BATT_UFCS_READ_EMARK,
 	BATT_UFCS_WAIT_POWER, BATT_UFCS_READ_POWER, BATT_UFCS_SOURCE_LOW, BATT_UFCS_SOURCE_HIGH,
 	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_EXIT_STOP_PUMP,
 	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP,
-	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS, BATT_UFCS_RELEASE_DPDM,
+	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS,
 };
 
 struct battery_ufcs {
@@ -110,7 +110,7 @@ struct battery_ufcs {
 	unsigned notices, exit_polls;
 	uint32_t info_low;
 	uint64_t due_ms, deadline_ms, pump_retry_ms;
-	bool attempted, waiting, owns_dpdm, owns_session, exit_sent, foreign_session, exit_input_present;
+	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested;
 };
 
@@ -1075,7 +1075,7 @@ static bool
 battery_release(void)
 {
 	/* ADSP requests a hardware reset when the client cannot hand off. */
-	return !battery.ufcs.owns_pump && !battery.ufcs.owns_dpdm && !battery.ufcs.foreign_session;
+	return !battery.ufcs.owns_pump && !battery.ufcs.owns_session && !battery.ufcs.foreign_session;
 }
 
 const struct ace6_adsp_client ace6_adsp_battery_client = {
