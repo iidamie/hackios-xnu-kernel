@@ -780,7 +780,11 @@ test_ufcs_verdict(void)
     assert(ace6_ufcs_decode_verdict(old_transport, monitor_session, wire, sizeof(wire)) == ACE6_UFCS_NO_VERDICT);
     assert(ace6_ufcs_decode_verdict(no_request, monitor_session, wire, sizeof(wire)) == ACE6_UFCS_NO_VERDICT);
     assert(ace6_ufcs_decode_verdict(monitor_session, monitor_session, wire, sizeof(wire) - 1) == ACE6_UFCS_NO_VERDICT);
-    ace6_battery_put(wire + sizeof(wire) - 8, 7);
+    ace6_battery_put(wire + sizeof(wire) - 8, 1);
+    assert(ace6_ufcs_decode_verdict(monitor_session, monitor_session, wire, sizeof(wire)) == ACE6_UFCS_DENIED);
+    wire[ACE6_UFCS_BUFFER_OFFSET] = 1;
+    assert(ace6_ufcs_decode_verdict(monitor_session, monitor_session, wire, sizeof(wire)) == ACE6_UFCS_VERIFIED);
+    ace6_battery_put(wire + sizeof(wire) - 8, 0);
     assert(ace6_ufcs_decode_verdict(monitor_session, monitor_session, wire, sizeof(wire)) == ACE6_UFCS_INVALID_VERDICT);
     ace6_battery_put(wire + sizeof(wire) - 8, ACE6_UFCS_BUFFER_BYTES + 1);
     assert(ace6_ufcs_decode_verdict(monitor_session, monitor_session, wire, sizeof(wire)) == ACE6_UFCS_INVALID_VERDICT);

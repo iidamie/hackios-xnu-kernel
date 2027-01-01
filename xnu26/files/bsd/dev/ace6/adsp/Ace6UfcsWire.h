@@ -100,10 +100,16 @@ ace6_ufcs_decode_verdict(struct ace6_ufcs_session_id request, struct ace6_ufcs_s
 	uint32_t bytes;
 	if (!ace6_ufcs_same_session(request, live) || !ace6_ufcs_verify_reply(data, size, &bytes))
 		return ACE6_UFCS_NO_VERDICT;
-	if (bytes < sizeof(uint64_t) || bytes > ACE6_UFCS_BUFFER_BYTES) return ACE6_UFCS_INVALID_VERDICT;
+	if (!bytes || bytes > ACE6_UFCS_BUFFER_BYTES) return ACE6_UFCS_INVALID_VERDICT;
 
+	/* The stock callback tests the first result word as a boolean in a
+	 * fixed-size frame. PLQ110 can declare a one-byte result. Bytes outside
+	 * the declared result are padding and cannot authorize the adapter. */
+	if (bytes > sizeof(uint64_t)) bytes = sizeof(uint64_t);
 	const uint8_t *word = data + ACE6_UFCS_BUFFER_OFFSET;
-	return (ace6_battery_word(word) | ace6_battery_word(word + 4)) ? ACE6_UFCS_VERIFIED : ACE6_UFCS_DENIED;
+	uint8_t result = 0;
+	for (uint32_t i = 0; i < bytes; ++i) result |= word[i];
+	return result ? ACE6_UFCS_VERIFIED : ACE6_UFCS_DENIED;
 }
 
 static inline void

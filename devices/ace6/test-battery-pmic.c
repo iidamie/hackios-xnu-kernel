@@ -794,7 +794,20 @@ test_ufcs_auth_slot(void)
 		assert(!pmic.pending);
 		session = pmic_ufcs_session;
 	}
-	for (unsigned check = 0; check < 4; check++) {
+	const struct {
+		uint32_t bytes;
+		uint8_t result;
+		bool stale;
+		int error;
+		enum ace6_ufcs_verdict verdict;
+	} verification[] = {
+		{ 1, 1, false, 0, ACE6_UFCS_VERIFIED },
+		{ 0, 1, false, EPROTO, ACE6_UFCS_NO_VERDICT },
+		{ 1, 1, true, ECANCELED, ACE6_UFCS_NO_VERDICT },
+		{ 1, 0, false, 0, ACE6_UFCS_DENIED },
+		{ 8, 0, false, 0, ACE6_UFCS_VERIFIED },
+	};
+	for (unsigned check = 0; check < sizeof(verification) / sizeof(verification[0]); check++) {
 		available = true;
 		assert(!ace6_adsp_pmic_ufcs_auth_send(&material, false, &session));
 		assert(ace6_battery_word(outgoing + 8) == 44 && ace6_battery_word(outgoing + 32) == 3);
@@ -806,16 +819,14 @@ test_ufcs_auth_slot(void)
 		receive_ufcs_buffer(frame);
 		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == EAGAIN && verdict == ACE6_UFCS_NO_VERDICT);
 		ace6_battery_put(frame + 148, 3);
-		ace6_battery_put(frame + 144, check == 1 ? 4 : 8);
-		ace6_battery_put(frame + 16, check == 3 ? 0 : 1);
-		if (check == 2) pmic_ufcs_session.attachment++;
+		ace6_battery_put(frame + 144, verification[check].bytes);
+		ace6_battery_put(frame + 16, verification[check].result);
+		ace6_battery_put(frame + 20, 1); /* Padding for the one-byte case. */
+		if (verification[check].stale) pmic_ufcs_session.attachment++;
 		receive_ufcs_buffer(frame);
-		const int errors[] = { 0, EPROTO, ECANCELED, 0 };
-		const enum ace6_ufcs_verdict values[] = {
-			ACE6_UFCS_VERIFIED, ACE6_UFCS_NO_VERDICT, ACE6_UFCS_NO_VERDICT, ACE6_UFCS_DENIED,
-		};
 		assert(ace6_adsp_pmic_ufcs_auth_result(NULL, &session) == EINVAL);
-		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == errors[check] && verdict == values[check]);
+		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == verification[check].error &&
+		    verdict == verification[check].verdict);
 		assert(!pmic.pending);
 		session = pmic_ufcs_session;
 	}
