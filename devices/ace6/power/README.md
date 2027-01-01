@@ -295,9 +295,15 @@ exit, ADSP MOS off and SC8517 off before normal DCP AICL can resume. Existing
 connector protections and the initial ICL remain active. The reported source
 ceiling combines the board current limit, PDO, cable and vendor capabilities.
 
-This profile performs capability discovery at 5 V. Genuine adapter
-authentication, physical SC8517 control, and dynamic UFCS voltage/current
-requests require further integration and device acceptance.
+This profile performs capability discovery at 5 V. The separate
+`--battery-ufcs-auth` development profile selects mode 12 and requires a
+locally staged `ufcsd` provider job. It loads the unchanged stock provider
+only after the battery worker requests it. The worker provisions the ADSP,
+negotiates with the adapter, waits for verify-ready, then obtains a separate
+firmware verdict. Provisioning replies and user-space responses cannot
+authorize an adapter. The verdict is bound to the original attachment and
+GLINK transport. This profile stays at 5 V and checks the SC8517 work state
+and watchdog register before the probe and before returning DP/DM to DCP.
 
 On PLQ110 the physical SC8517 is the main pump and the ADSP MOS child
 exports MOS temperature. The device tree omits ADSP work-start and
@@ -309,7 +315,8 @@ Mode 11 also reads the separate battery connector, USB connector, and MOS
 thermistors through the existing SDAM0 worker. Connector overheat confirmation
 and recovery take precedence over these readings. Host checks cover the
 same-device ADC5 conversion and the 80 °C, ten-observation UFCS stop rule.
-The high-power monitor still requires runtime integration and acceptance.
+High-power runtime integration still needs verified shell temperature, full
+charging curves and physical watchdog evidence during sustained charging.
 
 The host control model replays the PLQ110 OnePlus BYPASS startup from
 measured wired VBUS, then the 200 ms current steps for the non-PLC path.

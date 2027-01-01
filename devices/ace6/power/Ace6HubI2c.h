@@ -15,6 +15,8 @@
 #define ACE6_HUB_SE_ACTIVE ((1u << 12) | 1u)
 #define ACE6_HUB_PIN_CFG_MASK 0x3ffu
 #define ACE6_HUB_PIN_I2C ((1u << 2) | 3u) /* mux 1, 2 mA, pull up, hardware owns OE */
+#define ACE6_HUB_PIN_EGPIO_PRESENT (1u << 11)
+#define ACE6_HUB_PIN_EGPIO_AP_OWNED (1u << 12)
 enum { ACE6_HUB_IDLE_WAIT_US = 5000, ACE6_HUB_IDLE_POLL_US = 10 };
 
 struct ace6_hub_port {
@@ -96,9 +98,14 @@ ace6_hub_i2c_begin(struct ace6_hub_i2c *geni)
 		geni->pin_cfg[pin] = rd(geni->pins[pin]);
 		uint32_t cfg = geni->pin_cfg[pin];
 		unsigned mux = (cfg >> 2) & 15;
-		if ((cfg & 0x1800u) || mux > 1 || (mux == 0 && (cfg & (1u << 9)))) {
-			return "I2C hub pins are already in use or inaccessible";
-		}
+		if (cfg == UINT32_MAX) return "I2C hub pin register inaccessible";
+		/* Sun TLMM marks eGPIO-capable pins separately from AP ownership.
+		 * Stock pinctrl sets the ownership bit for ordinary GPIO/GENI.
+		 * Preserve both bits and leave pins routed to eGPIO untouched. */
+		uint32_t ownership = cfg & (ACE6_HUB_PIN_EGPIO_PRESENT | ACE6_HUB_PIN_EGPIO_AP_OWNED);
+		if (ownership == ACE6_HUB_PIN_EGPIO_PRESENT || ownership == ACE6_HUB_PIN_EGPIO_AP_OWNED)
+			return "I2C hub pin is not AP-owned";
+		if (mux > 1 || (mux == 0 && (cfg & (1u << 9)))) return "I2C hub pin has a conflicting function";
 	}
 	const char *error = hakios_geni_i2c_setup(&geni->i2c, geni->port->frequency);
 	if (error) return error;

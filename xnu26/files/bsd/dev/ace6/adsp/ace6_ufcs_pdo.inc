@@ -57,7 +57,7 @@ ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_
 		unsigned expected = pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK ?
 		    ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA;
 		if (!pmic.pending || pmic.pending_id != expected) return ECANCELED;
-		int error = pmic_result_locked(NULL, &pdo->session);
+		int error = pmic_result_locked(NULL, &pdo->session, false);
 		if (error) return error;
 		if (pdo->cancelled) return ECANCELED;
 		if (pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK) {

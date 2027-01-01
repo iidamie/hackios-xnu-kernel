@@ -21,6 +21,8 @@
 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 
+#include "ace6_ufcs_provider.inc"
+
 enum {
 	BATT_RESPONSE_MS = 1000, BATT_PERIOD_MS = 2000, BATT_INITIAL_MS = 15000,
 	BATT_USB_FRESH_MS = 10000, BATT_USB_DETAIL_RETRY_MS = 10000,
@@ -88,8 +90,10 @@ struct battery_sdp_readback {
 };
 
 enum battery_ufcs_phase {
-	BATT_UFCS_IDLE, BATT_UFCS_CHECK_IDLE, BATT_UFCS_CHECK_MOS, BATT_UFCS_DPDM, BATT_UFCS_START,
+	BATT_UFCS_IDLE, BATT_UFCS_CHECK_IDLE, BATT_UFCS_CHECK_MOS, BATT_UFCS_PROVIDER,
+	BATT_UFCS_PROVISION, BATT_UFCS_DPDM, BATT_UFCS_START,
 	BATT_UFCS_WAIT_HANDSHAKE, BATT_UFCS_DEVICE_LOW, BATT_UFCS_DEVICE_HIGH,
+	BATT_UFCS_WAIT_VERIFY, BATT_UFCS_VERIFY,
 	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_WAIT_EMARK, BATT_UFCS_READ_EMARK,
 	BATT_UFCS_WAIT_POWER, BATT_UFCS_READ_POWER, BATT_UFCS_SOURCE_LOW, BATT_UFCS_SOURCE_HIGH,
 	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_EXIT_STOP_PUMP,
@@ -102,6 +106,7 @@ struct battery_ufcs {
 	struct ace6_ufcs_caps caps;
 	struct ace6_ufcs_btb_window btb;
 	struct ace6_ufcs_session_id session, request_session, idle_session;
+	struct ace6_ufcs_provider_reply provider;
 	unsigned notices, exit_polls;
 	uint32_t info_low;
 	uint64_t due_ms, deadline_ms, pump_retry_ms;
@@ -143,7 +148,7 @@ static struct {
 	int32_t active_type;
 	bool qc2_policy;
 	bool qc3_compat;
-	bool ufcs_probe;
+	bool ufcs_probe, ufcs_auth;
 	struct battery_ufcs ufcs;
 	struct {
 		enum battery_qc2_phase phase;
@@ -207,6 +212,7 @@ battery_start(void)
 	battery.qc3_compat = mode == ACE6_BATTERY_SN28_QC3_COMPAT_POLICY;
 	if (battery.qc3_compat) hakios_tl("ace6-battery: QC3 fixed-voltage qualification\n");
 	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY || battery.qc3_compat;
+	battery.ufcs_auth = false;
 	battery.ufcs_probe = mode == ACE6_BATTERY_SN28_UFCS_PROBE;
 	if (battery.ufcs_probe) hakios_tl("ace6-battery: UFCS capability qualification\n");
 	battery.ufcs = (struct battery_ufcs){ 0 };
@@ -237,6 +243,11 @@ battery_start(void)
 	battery.sdp_gear.valid = false;
 	battery.charge_policy = mode == ACE6_BATTERY_SN28_CHARGE_POLICY || battery.sdp_qualify;
 	if (!ace6_adsp_pmic_start(battery.usb_only)) return false;
+	if (mode == ACE6_BATTERY_SN28_UFCS_AUTH) {
+		battery.ufcs_probe = battery.ufcs_auth = battery_ufcs_provider_start();
+		battery.dcp_policy = true;
+		hakios_tl("ace6-battery: UFCS 5V authorization endpoint ready=%u\n", (unsigned)battery.ufcs_auth);
+	}
 	if (battery.sdp_qualify && !ace6_usbdischg_start(battery.native_policy))
 		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO not ready\n");
 	if (battery.sdp_qualify && !ace6_usbtemp_start(battery.ufcs_probe))
@@ -1041,6 +1052,8 @@ battery_poll(void)
 static void
 battery_stop(void)
 {
+	if (battery.ufcs_auth) battery_ufcs_provider_clear(true);
+	ace6_ufcs_clear(&battery.ufcs.provider, sizeof(battery.ufcs.provider));
 	/* A lost GLINK transport can end the worker without calling quiesce. */
 	battery_ufcs_stop_owned(battery_now_ms(), true);
 	ace6_adsp_pmic_stop();

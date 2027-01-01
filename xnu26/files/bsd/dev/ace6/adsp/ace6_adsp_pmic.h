@@ -16,6 +16,9 @@ int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value);
 int ace6_adsp_pmic_send_in_session(unsigned query, const struct ace6_ufcs_session_id *session);
 int ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
     const struct ace6_ufcs_session_id *session);
+int ace6_adsp_pmic_ufcs_verify(const struct ace6_ufcs_provider_reply *provider,
+    const struct ace6_ufcs_session_id *session);
+int ace6_adsp_pmic_ufcs_verdict(enum ace6_ufcs_verdict *verdict, const struct ace6_ufcs_session_id *session);
 /* Pass a result pointer for GET or NULL for a SET acknowledgement. */
 int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample);
 int ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session);

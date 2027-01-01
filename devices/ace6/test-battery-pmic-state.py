@@ -25,6 +25,7 @@ preamble = r'''
 #include "dev/ace6/power/Ace6ChargeCv.h"
 #include "dev/ace6/power/Ace6ChargeVotes.h"
 #include "dev/ace6/power/Ace6UfcsLimits.h"
+#include "dev/ace6/power/Ace6UfcsProvider.h"
 #include "dev/ace6/power/Ace6Sn28Auth.h"
 #include "Sm8750SocInfo.h"
 #include "dev/ace6/power/Ace6SdpActuation.h"
@@ -44,15 +45,24 @@ static struct ace6_ufcs_session_id mock_ufcs_session = { 1, 1 };
 static struct ace6_ufcs_pdo mock_pdo;
 static uint64_t mock_ufcs_word;
 static struct ace6_ufcs_btb_sample mock_btb;
-static bool mock_pump_active;
+static bool mock_pump_active, mock_watchdog_armed;
 static int mock_pump_error, mock_pump_stop_error;
 static unsigned mock_pump_stop_attempts;
+static struct ace6_ufcs_provider mock_provider;
 
 int ace6_sc8517_read_enabled(bool *enabled)
 {
     if (mock_pump_error) return mock_pump_error;
     *enabled = mock_pump_active;
     return 0;
+}
+int ace6_sc8517_read_idle(bool *idle)
+{
+    if (mock_watchdog_armed) return EIO;
+    bool enabled;
+    int error = ace6_sc8517_read_enabled(&enabled);
+    if (!error) *idle = !enabled;
+    return error;
 }
 int ace6_sc8517_shutdown_owned(bool *owned)
 {
@@ -62,6 +72,27 @@ int ace6_sc8517_shutdown_owned(bool *owned)
     mock_pump_active = false;
     *owned = false;
     return 0;
+}
+static bool battery_ufcs_provider_start(void)
+{
+    mock_provider = (struct ace6_ufcs_provider){ .open = true };
+    return true;
+}
+static void battery_ufcs_provider_clear(bool stop)
+{
+    ace6_ufcs_provider_clear(&mock_provider);
+    if (stop) ace6_ufcs_provider_close(&mock_provider);
+}
+static bool battery_ufcs_provider_request(struct ace6_ufcs_session_id session)
+{
+    return ace6_ufcs_provider_queue(&mock_provider, session);
+}
+static int battery_ufcs_provider_result(struct ace6_ufcs_session_id session, struct ace6_ufcs_provider_reply *reply)
+{
+    if (ace6_ufcs_provider_take(&mock_provider, session, reply)) return 0;
+    if (ace6_ufcs_same_session(mock_provider.session, session) &&
+        (mock_provider.phase == UFCS_PROVIDER_QUEUED || mock_provider.phase == UFCS_PROVIDER_ISSUED)) return EAGAIN;
+    return ECANCELED;
 }
 static unsigned usbtemp_requests, usbtemp_invalidations;
 static unsigned mode = ACE6_BATTERY_SN28_GENI;
@@ -226,6 +257,20 @@ int ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const stru
     bool stale = !ace6_ufcs_same_session(*session, mock_ufcs_session);
     int error = ace6_adsp_pmic_result(stale && sample ? &ignored : sample);
     return stale && error != EAGAIN ? ECANCELED : error;
+}
+int ace6_adsp_pmic_ufcs_verify(const struct ace6_ufcs_provider_reply *provider,
+    const struct ace6_ufcs_session_id *session)
+{
+    assert(provider->bytes[0] == 0x5a && provider->bytes[15] == 0xa5);
+    return ace6_adsp_pmic_send_in_session(ACE6_BATT_QUERY_COUNT, session);
+}
+int ace6_adsp_pmic_ufcs_verdict(enum ace6_ufcs_verdict *verdict, const struct ace6_ufcs_session_id *session)
+{
+    assert(query == ACE6_BATT_QUERY_COUNT);
+    struct ace6_pmic_sample sample;
+    int error = ace6_adsp_pmic_result_in_session(&sample, session);
+    *verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
+    return error;
 }
 '''
 

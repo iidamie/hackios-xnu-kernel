@@ -3,6 +3,7 @@
 #define ACE6_UFCS_WIRE_H
 
 #include "../power/Ace6BatteryRead.h"
+#include <sys/ace6_ufcs_provider.h>
 
 /* PLQ110 oplus_chg_v2.ko uses opcode 0x10005, message IDs 0/1/2 for
  * PDOs, vendor power information and vendor e-marker, respectively.
@@ -11,7 +12,7 @@ enum {
 	ACE6_UFCS_BUFFER = 0x10005, ACE6_UFCS_BUFFER_REQ_BYTES = 20,
 	ACE6_UFCS_BUFFER_OFFSET = 16, ACE6_UFCS_BUFFER_BYTES = 128,
 	ACE6_UFCS_BUFFER_REPLY_BYTES = ACE6_UFCS_BUFFER_OFFSET + ACE6_UFCS_BUFFER_BYTES + 8,
-	ACE6_UFCS_VERIFY_MESSAGE_ID = 3,
+	ACE6_UFCS_VERIFY_MESSAGE_ID = 3, ACE6_UFCS_VERIFY_REQ_BYTES = 44,
 	ACE6_UFCS_HANDSHAKE = 1u << 0, ACE6_UFCS_PDO_READY = 1u << 1,
 	ACE6_UFCS_FIRMWARE_EXIT = 1u << 2, ACE6_UFCS_ATTACHMENT_CHANGED = 1u << 3,
 	ACE6_UFCS_VERIFY_READY = 1u << 4, ACE6_UFCS_EMARK_READY = 1u << 5,
@@ -29,6 +30,29 @@ enum ace6_ufcs_verdict {
 struct ace6_ufcs_session_id {
 	uint64_t attachment, transport;
 };
+
+static inline void
+ace6_ufcs_clear(void *buffer, size_t size)
+{
+	volatile uint8_t *bytes = buffer;
+	for (size_t i = 0; i < size; i++) bytes[i] = 0;
+}
+
+/* Match the original HAL adapter_verify_req_msg, including its zero
+ * data_size and the alignment after the adapter key index. */
+static inline void
+ace6_ufcs_encode_verify(const struct ace6_ufcs_provider_reply *provider,
+    uint8_t out[ACE6_UFCS_VERIFY_REQ_BYTES])
+{
+	ace6_battery_put(out, ACE6_BATT_OWNER);
+	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);
+	ace6_battery_put(out + 8, ACE6_UFCS_BUFFER);
+	ace6_battery_put(out + 12, 0);
+	ace6_battery_put(out + 16, ACE6_UFCS_VERIFY_MESSAGE_ID);
+	ace6_battery_put(out + 20, 1);
+	ace6_battery_put(out + 24, sizeof(provider->bytes));
+	for (size_t i = 0; i < sizeof(provider->bytes); i++) out[28 + i] = provider->bytes[i];
+}
 
 static inline bool
 ace6_ufcs_same_session(struct ace6_ufcs_session_id a, struct ace6_ufcs_session_id b)

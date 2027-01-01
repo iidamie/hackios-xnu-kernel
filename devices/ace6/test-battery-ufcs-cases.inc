@@ -31,6 +31,92 @@ ufcs_reply(int32_t value)
 }
 
 static void
+ufcs_auth_preflight(bool armed_watchdog)
+{
+    reset_dcp();
+    mode = ACE6_BATTERY_SN28_UFCS_AUTH;
+    assert(battery_start() && battery.ufcs_auth && battery.cv_available);
+    mock_ufcs_session = (struct ace6_ufcs_session_id){ 100, 200 };
+    ufcs_notices = 0;
+    mock_watchdog_armed = armed_watchdog;
+    mock_pump_active = false;
+    mock_pump_error = 0;
+    battery.policy_enabled_once = true;
+    wired_round(ACE6_USB_TYPE_BRICK_ID, 0, 1, 500000, 5000000);
+    mock_btb = (struct ace6_ufcs_btb_sample){ .valid = true, .started_ms = now, .sampled_ms = now,
+        .battery_mc = 25000, .usb_mc = 25000, .mos_mc = 25000 };
+    assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+    ufcs_reply(0);
+    assert(pending && query == ACE6_UFCS_ADSP_MOS);
+    ufcs_reply(0);
+}
+
+static void
+test_ufcs_auth_bridge(void)
+{
+    const struct ace6_ufcs_provider_reply provider = { .bytes = { [0] = 0x5a, [15] = 0xa5 } };
+    const struct ace6_ufcs_provider_reply zero = { 0 };
+    struct ace6_ufcs_provider_command command;
+    uint8_t wire[ACE6_UFCS_VERIFY_REQ_BYTES];
+    ace6_ufcs_encode_verify(&provider, wire);
+    assert(sizeof(wire) == 44 && ace6_battery_word(wire + 8) == ACE6_UFCS_BUFFER &&
+        ace6_battery_word(wire + 12) == 0 && ace6_battery_word(wire + 16) == 3 &&
+        ace6_battery_word(wire + 20) == 1 && ace6_battery_word(wire + 24) == 16 &&
+        !memcmp(wire + 28, &provider, sizeof(provider)));
+
+    ufcs_auth_preflight(true);
+    assert(battery.ufcs.foreign_session && mock_provider.phase == UFCS_PROVIDER_IDLE && !set_pending);
+    ufcs_auth_preflight(false);
+    assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_PROVIDER);
+    assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
+    assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+    assert(command.bytes[0] == 1 && command.bytes[4] == 4 && command.bytes[8] == 0);
+    ace6_ufcs_provider_close(&mock_provider);
+    assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
+    assert(battery_poll() && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
+
+    ufcs_auth_preflight(false);
+    assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+    assert(ace6_ufcs_provider_submit(&mock_provider, &provider));
+    ufcs_notices = ACE6_UFCS_ATTACHMENT_CHANGED;
+    assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
+    assert(!memcmp(&mock_provider.reply, &zero, sizeof(zero)));
+
+    ufcs_auth_preflight(false);
+    assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+    now = battery.ufcs.deadline_ms;
+    assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
+    assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
+
+    for (unsigned verified = 0; verified < 2; verified++) {
+        ufcs_auth_preflight(false);
+        assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+        assert(ace6_ufcs_provider_submit(&mock_provider, &provider));
+        assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
+        ace6_ufcs_provider_close(&mock_provider);
+        assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_PROVISION);
+        ufcs_reply(ACE6_UFCS_DENIED); /* Provisioning is not an adapter verdict. */
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
+        ufcs_reply(0);
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_START);
+        ufcs_notices = ACE6_UFCS_HANDSHAKE | ACE6_UFCS_PDO_READY;
+        ufcs_reply(0);
+        assert(pending && query == ACE6_UFCS_DEVICE_LOW);
+        ufcs_reply(0x47822206);
+        ufcs_reply(0x22d90000);
+        assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
+        ufcs_notices = ACE6_UFCS_VERIFY_READY;
+        assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_VERIFY);
+        assert(!memcmp(&battery.ufcs.provider, &zero, sizeof(zero)));
+        ufcs_reply(verified ? ACE6_UFCS_VERIFIED : ACE6_UFCS_DENIED);
+        assert(!battery.ufcs.owns_pump && !set_pending);
+        if (verified) assert(pending && query == ACE6_UFCS_PDOS);
+        else assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+    }
+    puts("UFCS provider: wire layout, one response, close, timeout, stale attachment, separate ADSP verdict and watchdog interlock passed");
+}
+
+static void
 ufcs_reply_preflight(int32_t mos)
 {
     assert(pending && query == ACE6_BATT_UFCS_RUNNING);
@@ -915,6 +1001,7 @@ test_ufcs_monitor_btb(void)
 int
 main(void)
 {
+    test_ufcs_auth_bridge();
     test_ufcs_capabilities();
     test_ufcs_probe();
     test_ufcs_pump_interlocks();

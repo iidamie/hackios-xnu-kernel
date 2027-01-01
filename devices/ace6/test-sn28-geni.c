@@ -264,9 +264,35 @@ test_sc8517_work_transitions(void)
 	puts("SC8517 BYPASS and watchdog: stock write order, readback, failed start rollback and stuck-output ownership passed");
 }
 
+static void
+test_sc8517_egpio_ownership(void)
+{
+	const uint32_t ap = ACE6_HUB_PIN_EGPIO_PRESENT | ACE6_HUB_PIN_EGPIO_AP_OWNED;
+	const uint32_t conflict[] = { ACE6_HUB_PIN_EGPIO_PRESENT, ACE6_HUB_PIN_EGPIO_AP_OWNED,
+	    ap | (2u << 2), ap | (1u << 9), UINT32_MAX };
+	struct ace6_hub_i2c device = setup();
+	device.port = active_port = &sc8517_hub_port;
+	pin_cfg[0] |= ap;
+	pin_cfg[1] |= ap;
+	assert(!ace6_hub_i2c_begin(&device));
+	assert(pin_cfg[0] == (ap | ACE6_HUB_PIN_I2C) && pin_cfg[1] == (ap | ACE6_HUB_PIN_I2C));
+	assert(ace6_hub_i2c_end(&device));
+	assert(pin_cfg[0] == (ap | 0x44) && pin_cfg[1] == (ap | 0x01));
+	for (unsigned i = 0; i < sizeof(conflict) / sizeof(conflict[0]); i++) {
+		device = setup();
+		device.port = active_port = &sc8517_hub_port;
+		pin_cfg[1] = conflict[i];
+		assert(ace6_hub_i2c_begin(&device) && !geni.reads && !device.pins_owned);
+		assert(ace6_hub_i2c_end(&device));
+		assert(pin_cfg[0] == 0x44 && pin_cfg[1] == conflict[i]);
+	}
+	puts("SC8517 TLMM: stock AP eGPIO state accepted and restored, conflicting or inaccessible pins refused");
+}
+
 int
 main(void)
 {
+	test_sc8517_egpio_ownership();
 	struct ace6_hub_i2c device = setup();
 	assert(ace6_hub_i2c_begin(&device) == NULL);
 	assert(*geni_reg(GENI_I2C_SCL_COUNTERS) == ((10u << 20) | (11u << 10) | 26));

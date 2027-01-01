@@ -8,6 +8,7 @@
 #define PMIC_INITIAL_INTENTS 4u
 #define PMIC_MAX_INTENTS 8u
 #define PMIC_SET_TIMEOUT_US 2500000u /* OnePlus BC_WAIT_TIME_MS */
+#define PMIC_UFCS_VERIFY_SLOT ACE6_BATT_QUERY_COUNT
 
 struct pmic_fragment {
 	uint32_t used, total;
@@ -24,6 +25,7 @@ static struct {
 	bool subscribe_usb, subscribed, usb_notice;
 	enum ace6_battery_reply reply;
 	struct ace6_pmic_sample sample;
+	struct ace6_ufcs_session_id verify_session;
 } pmic;
 /* Kept outside pmic so a channel reset cannot reuse an old session ID. */
 static struct ace6_ufcs_session_id pmic_ufcs_session = { .attachment = 1, .transport = 1 };
@@ -107,7 +109,16 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {
 			pmic.usb_notice = true;
 		} else if (pmic.pending && pmic.reply == ACE6_BATT_UNMATCHED) {
-			if (!pmic.set_deadline) {
+			if (pmic.pending_id == PMIC_UFCS_VERIFY_SLOT && !pmic.set_deadline) {
+				/* Identify and drain this reply even if the attachment has
+				 * changed. Only the owner may consume a live verdict. */
+				enum ace6_ufcs_verdict verdict = ace6_ufcs_decode_verdict(pmic.verify_session,
+				    pmic.verify_session, frame->data, total);
+				if (verdict != ACE6_UFCS_NO_VERDICT) {
+					pmic.sample = (struct ace6_pmic_sample){ .value = verdict };
+					pmic.reply = verdict == ACE6_UFCS_INVALID_VERDICT ? ACE6_BATT_REJECTED : ACE6_BATT_VALUE;
+				}
+			} else if (!pmic.set_deadline) {
 				pmic.reply = ace6_battery_ufcs_buffer(pmic.pending_id) ?
 				    ace6_ufcs_decode_buffer(pmic.pending_id, frame->data, total, &pmic.sample) :
 				    ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.sample);
@@ -169,12 +180,15 @@ pmic_send_payload(const uint8_t *data, unsigned bytes)
 {
 	struct {
 		uint32_t header[4];
-		uint8_t data[ACE6_PMIC_SUBSCRIBE_BYTES];
+		uint8_t data[ACE6_UFCS_VERIFY_REQ_BYTES];
 	} frame = { .header = { GLINK_TX_DATA | (PMIC_CID << 16), 0, bytes, 0 } };
+	if (bytes > sizeof(frame.data)) return false;
 	if (!glink_try_take_their_intent(&pmic.intents, bytes, &frame.header[1])) return false;
 	memcpy(frame.data, data, bytes);
-	if (glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, &frame,
-	    sizeof(frame.header) + bytes)) return true;
+	bool queued = glink_q_write(glink_our_q, glink_our_q_size, &glink_tx_write_pos, &frame,
+	    sizeof(frame.header) + bytes);
+	if (bytes == ACE6_UFCS_VERIFY_REQ_BYTES) ace6_ufcs_clear(frame.data, sizeof(frame.data));
+	if (queued) return true;
 	glink_complete_their_intent(&pmic.intents, frame.header[1], true);
 	return false;
 }
@@ -206,6 +220,7 @@ pmic_queue_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 	if (pmic.advertised && pmic_send_payload(data, bytes)) {
 		pmic.pending = true;
 		pmic.pending_id = id;
+		if (id == PMIC_UFCS_VERIFY_SLOT && !set) pmic.verify_session = pmic_ufcs_session;
 		pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
 		pmic.reply = ACE6_BATT_UNMATCHED;
 		if (set && id == ACE6_PMIC_UFCS_START) pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
@@ -235,7 +250,8 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 		/* An attachment event can arrive after the worker checked the
 		 * notices. Check again before submitting START or switching DP/DM. */
 		unsigned cancelled_by = 0;
-		if (set && id == ACE6_PMIC_UFCS_START) cancelled_by = ACE6_UFCS_SESSION_ABORT;
+		if ((set && id == ACE6_PMIC_UFCS_START) || (!set && id == PMIC_UFCS_VERIFY_SLOT))
+			cancelled_by = ACE6_UFCS_SESSION_ABORT;
 		if (set && id == ACE6_PMIC_UFCS_PREPARE_DPDM) cancelled_by = ACE6_UFCS_ATTACHMENT_CHANGED;
 		/* A read with no live snapshot can open the channel. Once
 		 * ready, wait for the caller to supply its new session ID. */
@@ -273,6 +289,18 @@ ace6_adsp_pmic_send(unsigned query)
 }
 
 int
+ace6_adsp_pmic_ufcs_verify(const struct ace6_ufcs_provider_reply *provider,
+    const struct ace6_ufcs_session_id *session)
+{
+	if (!session || !session->transport) return ENOTCONN;
+	uint8_t data[ACE6_UFCS_VERIFY_REQ_BYTES];
+	ace6_ufcs_encode_verify(provider, data);
+	int error = pmic_send_request(PMIC_UFCS_VERIFY_SLOT, data, sizeof(data), false, session);
+	ace6_ufcs_clear(data, sizeof(data));
+	return error;
+}
+
+int
 ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
     const struct ace6_ufcs_session_id *session)
 {
@@ -292,11 +320,13 @@ ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 /* Drain a reply from this transport after an attachment change, without
  * returning the old result. A replacement transport owns its own slot. */
 static int
-pmic_result_locked(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session)
+pmic_result_locked(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session, bool verify)
 {
 	if (session && !ace6_ufcs_same_transport(*session, pmic_ufcs_session)) return ECANCELED;
 	if (!adsp_hw_up || !pmic.pending) return ENOTCONN;
 	if ((!sample) != (pmic.set_deadline != 0)) return EINVAL;
+	if (!pmic.set_deadline && verify != (pmic.pending_id == PMIC_UFCS_VERIFY_SLOT)) return EINVAL;
+	if (verify && (!session || !ace6_ufcs_same_session(*session, pmic.verify_session))) return ECANCELED;
 	if (pmic.reply != ACE6_BATT_UNMATCHED) {
 		int error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
 		if (session && !ace6_ufcs_same_session(*session, pmic_ufcs_session)) error = ECANCELED;
@@ -316,7 +346,19 @@ int
 ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session)
 {
 	lck_mtx_lock(&glink_rx_lock);
-	int error = pmic_result_locked(sample, session);
+	int error = pmic_result_locked(sample, session, false);
+	lck_mtx_unlock(&glink_rx_lock);
+	return error;
+}
+
+int
+ace6_adsp_pmic_ufcs_verdict(enum ace6_ufcs_verdict *verdict, const struct ace6_ufcs_session_id *session)
+{
+	struct ace6_pmic_sample sample;
+	*verdict = ACE6_UFCS_NO_VERDICT;
+	lck_mtx_lock(&glink_rx_lock);
+	int error = pmic_result_locked(&sample, session, true);
+	if (!error) *verdict = sample.value;
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;
 }
