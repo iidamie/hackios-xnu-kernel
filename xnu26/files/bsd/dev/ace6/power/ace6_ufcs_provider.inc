@@ -56,9 +56,8 @@ ufcs_provider_read(dev_t dev __unused, struct uio *uio, int flags)
 	lck_mtx_lock(&ufcs_provider_lock);
 	while (!error && ufcs_provider_online && ufcs_provider.open && ufcs_provider_pid == pid) {
 		if ((issued = ace6_ufcs_provider_issue(&ufcs_provider, &command))) break;
-		if (ufcs_provider.issued) {
-			if (ufcs_provider.phase == UFCS_PROVIDER_ISSUED) error = EBUSY;
-			else if (!ufcs_provider.exit_read) exit = ufcs_provider.exit_read = true;
+		if (ufcs_provider.issued && ufcs_provider.phase != UFCS_PROVIDER_ISSUED) {
+			if (!ufcs_provider.exit_read) exit = ufcs_provider.exit_read = true;
 			break;
 		}
 		if (flags & IO_NDELAY) { error = EAGAIN; break; }
@@ -80,6 +79,7 @@ ufcs_provider_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __un
 	int error = EBADF;
 	if (ufcs_provider_online && ufcs_provider_pid == proc_pid(p))
 		error = ace6_ufcs_provider_submit(&ufcs_provider, reply) ? 0 : ECANCELED;
+	if (!error) wakeup(&ufcs_provider);
 	ace6_ufcs_clear(reply, sizeof(*reply));
 	lck_mtx_unlock(&ufcs_provider_lock);
 	return error;

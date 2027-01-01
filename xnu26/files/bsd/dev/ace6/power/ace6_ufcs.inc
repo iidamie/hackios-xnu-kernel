@@ -141,10 +141,16 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		bool was_tripped = ufcs->btb.tripped;
 		bool fresh_btb = ace6_ufcs_btb_observe(&ufcs->btb, &btb, battery_now_ms());
 		if (!was_tripped && ufcs->btb.tripped) hakios_tl("ace6-battery: UFCS BTB protection tripped\n");
-		abort_probe = ufcs->pump_stop_requested || stopping || !connected ||
-		    !ace6_ufcs_same_session(ufcs->session, live) || !battery_ufcs_safe(now) ||
-		    (ufcs->notices & ACE6_UFCS_SESSION_ABORT) || ufcs->btb.tripped ||
-		    (ufcs->owns_pump && !fresh_btb);
+		const char *abort_reason = NULL;
+		if (ufcs->pump_stop_requested || stopping) abort_reason = "shutdown";
+		else if (!connected) abort_reason = "PMIC channel offline";
+		else if (!ace6_ufcs_same_session(ufcs->session, live)) abort_reason = "session changed";
+		else if (!battery_ufcs_safe(now)) abort_reason = "charging protection";
+		else if (ufcs->notices & ACE6_UFCS_SESSION_ABORT) abort_reason = "firmware notice";
+		else if (ufcs->btb.tripped || (ufcs->owns_pump && !fresh_btb)) abort_reason = "BTB protection";
+		abort_probe = abort_reason != NULL;
+		if (abort_probe && ufcs->phase == BATT_UFCS_PROVIDER)
+			hakios_tl("ace6-battery: UFCS provider cancelled by %s, notices=%#x\n", abort_reason, ufcs->notices);
 	}
 	if (exiting || abort_probe) battery_ufcs_stop_owned(now, false);
 	bool set = ufcs->phase == BATT_UFCS_DPDM || ufcs->phase == BATT_UFCS_START ||
@@ -396,7 +402,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, now >= ufcs->deadline_ms ? ETIMEDOUT : EPERM);
 		int error = battery_ufcs_provider_result(ufcs->session, &ufcs->provider);
 		if (error == EAGAIN) return UFCS_PROVIDER_POLL_MS;
-		if (error) return battery_ufcs_end(now, error);
+		if (error) {
+			hakios_tl("ace6-battery: UFCS provider ended before delivering a reply, error=%d\n", error);
+			return battery_ufcs_end(now, error);
+		}
 		battery_ufcs_advance(BATT_UFCS_PROVISION, now);
 	}
 	if (ufcs->phase == BATT_UFCS_EXIT_STOP_PUMP) {
