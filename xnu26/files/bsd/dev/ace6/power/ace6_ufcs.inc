@@ -249,7 +249,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	    (ufcs->phase == BATT_UFCS_CHECK_MOS && ufcs->response_ready && ufcs->response.value == 0));
 	if (check_sink || ufcs->phase == BATT_UFCS_EXIT) {
 		int error = battery_ufcs_check_input(now, &live, check_sink);
-		if (error == EAGAIN) return 10;
+		if (error == EAGAIN) {
+			/* A notice during the voltage read supersedes the sink
+			 * snapshot. Read VBUS again after requalification. */
+			if (ufcs->phase == BATT_UFCS_PROBE_VBUS) ufcs->response_ready = false;
+			return 10;
+		}
 		if (error) {
 			if (ufcs->phase == BATT_UFCS_CHECK_MOS) ufcs->foreign_session = true;
 			return battery_ufcs_end(now, error);
@@ -358,7 +363,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    pdo->min_ma, pdo->max_ma, (unsigned)pdo->step_ma);
 			}
 			if (ufcs->verified_adapter)
-				battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
+				battery_ufcs_advance(BATT_UFCS_PROBE_VBUS, now);
 			else
 				battery_ufcs_wait_notice(BATT_UFCS_WAIT_EMARK, now, UFCS_EMARK_EVENT_MS);
 			break;
@@ -384,25 +389,15 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			if (ufcs->verified_adapter)
 				battery_ufcs_wait_notice(BATT_UFCS_WAIT_PDO, now, UFCS_EVENT_MS);
 			else
-				battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
+				battery_ufcs_advance(BATT_UFCS_PROBE_VBUS, now);
 			break;
-		case BATT_UFCS_SOURCE_LOW:
-			ufcs->info_low = (uint32_t)sample.value;
-			battery_ufcs_advance(BATT_UFCS_SOURCE_HIGH, now);
-			break;
-		case BATT_UFCS_SOURCE_HIGH: {
-			/* UFCS SOURCE_INFO uses 10 mV and 10 mA units, with
-			 * temperatures offset by 50 C. A zero temperature field
-			 * denotes an unavailable reading. */
-			const struct ace6_ufcs_source_info source = ace6_ufcs_source_info(ufcs->info_low, sample.value);
-			hakios_tl("ace6-battery: UFCS source mV=%u mA=%u mW=%u usb_C=%d adapter_C=%d (-50 unavailable)\n",
-			    source.mv, source.ma, (unsigned)((uint64_t)source.mv * source.ma / 1000),
-			    source.connector_c, source.adapter_c);
-			if (battery.ufcs_auth && (source.mv < 4300 || source.mv > 5500))
-				return battery_ufcs_end(now, ERANGE);
+		case BATT_UFCS_PROBE_VBUS:
+			/* Stock startup uses wired VBUS for VIN. Adapter SOURCE_INFO
+			 * is read by the charging monitor after the initial PDO SET. */
+			hakios_tl("ace6-battery: UFCS probe VBUS_uV=%d\n", sample.value);
+			if (!ace6_wired_5v_rail(sample.value)) return battery_ufcs_end(now, ERANGE);
 			battery_ufcs_advance(BATT_UFCS_READ_ADSP_MOS, now);
 			break;
-		}
 		case BATT_UFCS_READ_ADSP_MOS: {
 			hakios_tl("ace6-battery: UFCS ADSP MOS=%d verify_ready=%u power_ready=%u\n",
 			    sample.value, (unsigned)((ufcs->notices & ACE6_UFCS_VERIFY_READY) != 0),
@@ -522,7 +517,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		else if (ufcs->verified_adapter)
 			return battery_ufcs_end(now, ETIMEDOUT);
 		else
-			battery_ufcs_advance(BATT_UFCS_SOURCE_LOW, now);
+			battery_ufcs_advance(BATT_UFCS_PROBE_VBUS, now);
 	}
 	if (now < ufcs->due_ms) return 10;
 	/* Each handoff step uses the same channel and attachment as the idle
@@ -586,18 +581,16 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	case BATT_UFCS_EXIT_INPUT:
 		error = ace6_adsp_pmic_send_in_session(ACE6_USB_IN_STATUS, &live);
 		break;
+	case BATT_UFCS_PROBE_VBUS:
 	case BATT_UFCS_EXIT_VBUS:
+		if (ufcs->phase == BATT_UFCS_PROBE_VBUS && now >= ufcs->deadline_ms)
+			return battery_ufcs_end(now, ETIMEDOUT);
 		error = ace6_adsp_pmic_send_in_session(ACE6_USB_VOLTAGE, &live);
 		break;
 	case BATT_UFCS_DEVICE_LOW:
 	case BATT_UFCS_DEVICE_HIGH:
 		error = ace6_adsp_pmic_send_in_session(ufcs->phase == BATT_UFCS_DEVICE_LOW ?
 		    ACE6_UFCS_DEVICE_LOW : ACE6_UFCS_DEVICE_HIGH, &live);
-		break;
-	case BATT_UFCS_SOURCE_LOW:
-	case BATT_UFCS_SOURCE_HIGH:
-		error = ace6_adsp_pmic_send_in_session(ufcs->phase == BATT_UFCS_SOURCE_LOW ?
-		    ACE6_UFCS_SOURCE_LOW : ACE6_UFCS_SOURCE_HIGH, &live);
 		break;
 	case BATT_UFCS_EXIT:
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &live);
@@ -612,7 +605,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	if (error) return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 	ufcs->request_session = live;
 	ufcs->waiting = true;
-	ufcs->deadline_ms = now + UFCS_REPLY_MS;
+	if (ufcs->phase != BATT_UFCS_PROBE_VBUS) ufcs->deadline_ms = now + UFCS_REPLY_MS;
 	return 10;
 }
 

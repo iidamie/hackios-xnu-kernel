@@ -54,10 +54,16 @@ ace6_wired_fixed_qc_type(int32_t type, int32_t subtype, bool qc3_compat)
 }
 
 static inline bool
+ace6_wired_5v_rail(int32_t uv)
+{
+	return uv >= 4300000 && uv <= 5500000;
+}
+
+static inline bool
 ace6_wired_qc2_rail(int32_t uv, unsigned mv)
 {
 	if (mv == ACE6_QC2_HIGH_MV) return uv >= ACE6_QC2_HIGH_MIN_UV && uv < ACE6_QC2_HIGH_MAX_UV;
-	return mv == ACE6_QC2_LOW_MV && uv >= 4300000 && uv <= 5500000;
+	return mv == ACE6_QC2_LOW_MV && ace6_wired_5v_rail(uv);
 }
 
 /* Same-device get_charger_type() maps BRICK_ID to DCP. Its non-PD
@@ -235,7 +241,7 @@ ace6_wired_limits(const struct ace6_wired_input *input)
 {
 	/* PLQ110 wired input budget and undervoltage threshold. Limit the
 	 * candidate to a non-PD 5 V connection (Type-C R2.0 Figure 4-38). */
-	enum { SDP_ICL_UA = 500000, DCP_ICL_UA = 2000000, MIN_UV = 4300000, MAX_UV = 5500000 };
+	enum { SDP_ICL_UA = 500000, DCP_ICL_UA = 2000000 };
 	struct ace6_wired_limits out = { 0 };
 	const bool qc2 = input->fixed_qc;
 	const bool qc2_high = qc2 && input->qc2_high_verified;
@@ -245,7 +251,7 @@ ace6_wired_limits(const struct ace6_wired_input *input)
 	    qc2_high ? ACE6_QC2_HIGH_MV : ACE6_QC2_LOW_MV) :
 	    ace6_wired_plain_type(input->usb_type, input->usb_subtype) &&
 	    (dcp || (input->usb_type == ACE6_USB_TYPE_SDP && input->port_limit_ua > 0)) &&
-	    input->vbus_uv >= MIN_UV && input->vbus_uv <= MAX_UV;
+	    ace6_wired_5v_rail(input->vbus_uv);
 	if (input->first_present != 1 || input->last_present != 1 || !source_valid) {
 		out.blocked |= ACE6_WIRED_INPUT;
 	} else {

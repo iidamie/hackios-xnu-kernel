@@ -287,8 +287,10 @@ control requires a confirmed PLQ110 firmware interface.
 
 `--battery-ufcs-probe` selects mode 11. On a qualified 5 V DCP attachment,
 the PMIC worker uses the stock ADSP to identify the adapter, reads device
-info, PDOs, vendor e-marker capability, vendor power data, and measured
-adapter output. The firmware's verify-ready indication and ADSP MOS readback
+info, PDOs, vendor e-marker capability, vendor power data, and PMIC wired
+VBUS. Both probe modes confirm the 5 V input with the sink qualified on the
+current attachment. Adapter `SOURCE_INFO` belongs to monitoring after the
+first PDO request. The firmware's verify-ready indication and ADSP MOS readback
 are separate observations. The worker checks the physical SC8517 over GENI
 SE8, serialized with the SN28 controller's hub accesses. It confirms firmware
 exit, ADSP MOS off and SC8517 off before normal DCP AICL can resume. Existing
