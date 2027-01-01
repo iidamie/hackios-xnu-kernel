@@ -537,6 +537,17 @@ receive_ufcs_buffer(const uint8_t frame[ACE6_UFCS_BUFFER_REPLY_BYTES])
 	}
 }
 
+static int
+ufcs_test_get(unsigned query, int32_t value)
+{
+	available = true;
+	assert(!ace6_adsp_pmic_send(query));
+	make_reply(query, value, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	struct ace6_pmic_sample sample;
+	return ace6_adsp_pmic_result(&sample);
+}
+
 static void
 test_ufcs_wire(void)
 {
@@ -660,11 +671,14 @@ test_ufcs_wire(void)
 	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_HANDSHAKE);
 	struct ace6_ufcs_session_id previous, live;
 	assert(!ace6_adsp_pmic_take_ufcs_notices(&previous));
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
 	ace6_battery_put(message, ACE6_BATT_OWNER);
 	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
 	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
 	ace6_battery_put(message + 12, 0x50);
 	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&live) && ace6_ufcs_same_session(previous, live));
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 0));
 	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_ATTACHMENT_CHANGED);
 	assert(!ace6_ufcs_same_session(previous, live) && ace6_ufcs_same_transport(previous, live));
 	previous = live;
@@ -689,14 +703,20 @@ test_ufcs_wire(void)
 	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &previous) == ECANCELED);
 	assert(available && !pmic.pending);
 	previous = live;
+	pmic.intents.head = &peer;
+	pmic.subscribed = true;
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
 	ace6_battery_put(message, ACE6_BATT_OWNER);
 	ace6_battery_put(message + 4, ACE6_PMIC_NOTIFY);
 	ace6_battery_put(message + 8, ACE6_PMIC_NOTIFY_IND);
 	ace6_battery_put(message + 12, 0x57);
 	pmic.advertised = 2;
 	assert(pmic_receive(GLINK_TX_DATA, 2, 0, 16, 0));
+	assert(!ace6_adsp_pmic_take_ufcs_notices(&live) && ace6_ufcs_same_session(previous, live));
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 0));
 	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_ATTACHMENT_CHANGED);
 	assert(ace6_ufcs_same_transport(previous, live));
+	available = true;
 	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &previous) == ECANCELED);
 	assert(available && !pmic.pending);
 	pmic.intents.head = &peer;
@@ -743,6 +763,8 @@ test_ufcs_auth_slot(void)
 	pmic.open_sent = pmic.opened = pmic.subscribed = true;
 	pmic.remote = 17;
 	pmic.intents.head = &peer;
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	assert(!ufcs_test_get(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE));
 	const struct ace6_ufcs_provider_reply material = { .bytes = { [15] = 0x7b } };
 	struct ace6_ufcs_session_id session = pmic_ufcs_session;
 	enum ace6_ufcs_verdict verdict;
@@ -812,6 +834,7 @@ main(void)
 	test_ufcs_pdo_transaction();
 	test_ufcs_pdo_failures();
 	test_ufcs_session_results();
+	test_ufcs_input_confirmation();
 	test_ufcs_auth_slot();
 	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;

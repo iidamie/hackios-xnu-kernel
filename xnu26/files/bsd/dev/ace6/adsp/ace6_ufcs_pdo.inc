@@ -9,7 +9,7 @@
 
 enum ufcs_pdo_phase {
 	UFCS_PDO_IDLE, UFCS_PDO_WAIT_READY, UFCS_PDO_WAIT_VOLTAGE_ACK,
-	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_FINISHED,
+	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_CONFIRM_CURRENT, UFCS_PDO_FINISHED,
 };
 
 enum { UFCS_PDO_READY_TIMEOUT_US = 37 * 20000 };
@@ -64,13 +64,16 @@ ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_
 			/* Stock clears readiness after the pair. Do not treat a
 			 * repeated level notification during the pair as new credit. */
 			pmic.ufcs_notices &= ~ACE6_UFCS_POWER_READY;
-			return 0;
-		}
-		pdo->phase = UFCS_PDO_SEND_CURRENT;
+			pdo->phase = UFCS_PDO_CONFIRM_CURRENT;
+		} else pdo->phase = UFCS_PDO_SEND_CURRENT;
 		pdo->send_deadline = now_us() + PMIC_SET_TIMEOUT_US;
 	}
 	if (pdo->cancelled) return ECANCELED;
 	if (now_us() >= pdo->send_deadline) return ETIMEDOUT;
+	/* The owner must resolve a raw port notice before a further write. */
+	int input = pmic_ufcs_input_locked(true, NULL);
+	if (input) return input == EAGAIN ? EAGAIN : ECANCELED;
+	if (pdo->phase == UFCS_PDO_CONFIRM_CURRENT) return 0;
 
 	bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
 	if (pmic.pending || (voltage && !(pmic.ufcs_notices & ACE6_UFCS_POWER_READY))) return EAGAIN;

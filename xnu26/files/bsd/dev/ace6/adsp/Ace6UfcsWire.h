@@ -18,6 +18,7 @@ enum {
 	ACE6_UFCS_VERIFY_READY = 1u << 4, ACE6_UFCS_EMARK_READY = 1u << 5,
 	ACE6_UFCS_VENDOR_POWER_READY = 1u << 6, ACE6_UFCS_POWER_READY = 1u << 7,
 	ACE6_UFCS_FIRMWARE_RESET = 1u << 8,
+	ACE6_UFCS_REFRESH_INPUT = 1u << 9, ACE6_UFCS_REFRESH_ROLE = 1u << 10,
 	ACE6_UFCS_SESSION_READY = ACE6_UFCS_HANDSHAKE | ACE6_UFCS_PDO_READY |
 	    ACE6_UFCS_VERIFY_READY | ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY |
 	    ACE6_UFCS_POWER_READY,
@@ -183,8 +184,11 @@ ace6_ufcs_notice(const uint8_t *data, size_t size)
 	case 0x76: return ACE6_UFCS_EMARK_READY;
 	case 0x77: return ACE6_UFCS_VENDOR_POWER_READY;
 	case 0x7e: return ACE6_UFCS_FIRMWARE_RESET;
-	case 0x50: case 0x53: case 0x54: case 0x55: case 0x57: case 0x7d:
-		return ACE6_UFCS_ATTACHMENT_CHANGED;
+	/* Plug IRQ schedules USB_IN_STATUS in the stock HAL. OTG, CC and
+	 * role events can also change whether the port is a wired sink. */
+	case 0x32: case 0x57: return ACE6_UFCS_REFRESH_INPUT;
+	case 0x50: case 0x51: case 0x53: case 0x55: case 0x7d:
+		return ACE6_UFCS_REFRESH_INPUT | ACE6_UFCS_REFRESH_ROLE;
 	default: return 0;
 	}
 }

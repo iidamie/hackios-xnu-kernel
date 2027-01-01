@@ -41,6 +41,8 @@ struct hakios_battery_state {
 };
 static uint64_t now = 100;
 static unsigned wakeups, sent, query, probes, ufcs_notices;
+static unsigned ufcs_refresh;
+static bool mock_ufcs_detached, mock_ufcs_reverse;
 static struct ace6_ufcs_session_id mock_ufcs_session = { 1, 1 };
 static struct ace6_ufcs_pdo mock_pdo;
 static uint64_t mock_ufcs_word;
@@ -207,6 +209,22 @@ unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session)
     if (session) *session = disconnected || peer_closed ? (struct ace6_ufcs_session_id){ 0 } : mock_ufcs_session;
     return result;
 }
+int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *requested)
+{
+    if (disconnected || peer_closed) return ENOTCONN;
+    if (!ace6_ufcs_same_session(*session, mock_ufcs_session)) return ECANCELED;
+    if (ufcs_refresh & ACE6_UFCS_REFRESH_INPUT) {
+        if (requested) *requested = ACE6_USB_IN_STATUS;
+        return EAGAIN;
+    }
+    if (!sink) return 0;
+    if (mock_ufcs_detached) return ENXIO;
+    if (ufcs_refresh & ACE6_UFCS_REFRESH_ROLE) {
+        if (requested) *requested = ACE6_USB_POWER_ROLE;
+        return EAGAIN;
+    }
+    return mock_ufcs_reverse ? EPERM : 0;
+}
 int ace6_adsp_pmic_send(unsigned requested) { if (disconnected) return ENXIO; assert(!pending); query = requested; sent++; pending = true; return 0; }
 int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 {
@@ -241,6 +259,18 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
         if (query == ACE6_UFCS_PDOS) sample->pdo[0] = mock_pdo;
         if (query == ACE6_UFCS_EMARK || query == ACE6_UFCS_POWER_INFO)
             sample->ufcs_words[0] = mock_ufcs_word;
+        if (query == ACE6_USB_IN_STATUS && (ufcs_refresh & ACE6_UFCS_REFRESH_INPUT)) {
+            ufcs_refresh &= ~ACE6_UFCS_REFRESH_INPUT;
+            if (mock_ufcs_detached != (reply_value == 0)) {
+                mock_ufcs_detached = reply_value == 0;
+                ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
+                ufcs_notices |= ACE6_UFCS_ATTACHMENT_CHANGED;
+            }
+        }
+        if (query == ACE6_USB_POWER_ROLE && (ufcs_refresh & ACE6_UFCS_REFRESH_ROLE)) {
+            ufcs_refresh &= ~ACE6_UFCS_REFRESH_ROLE;
+            mock_ufcs_reverse = reply_value == ACE6_USB_REVERSE;
+        }
     }
     reply_typec = ACE6_TYPEC_UNKNOWN;
     reply_port = (struct ace6_pmic_typec){ 0 };

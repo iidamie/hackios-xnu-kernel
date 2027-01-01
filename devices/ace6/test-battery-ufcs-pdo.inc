@@ -11,6 +11,9 @@ ufcs_pdo_test_open(void)
 	pmic.advertised = PMIC_INITIAL_INTENTS;
 	pmic.remote = 17;
 	pmic.intents.head = &peer;
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	assert(!ufcs_test_get(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE));
+	available = true;
 }
 
 static void
@@ -140,10 +143,14 @@ test_ufcs_pdo_failures(void)
 				ufcs_pdo_reply(property, 1);
 				expected = EPROTO;
 			} else if (scenario == UNPLUG || scenario == STOP_PUMP) {
-				ufcs_pdo_notice(scenario == STOP_PUMP ? 0x73 : 0x50);
+				ufcs_pdo_notice(scenario == STOP_PUMP ? 0x73 : 0x57);
 				if (stage != WAIT_READY) {
 					assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending);
 					ufcs_pdo_reply(property, 0);
+				}
+				if (scenario == UNPLUG) {
+					assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
+					assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 0));
 				}
 			} else if (scenario == REPLACE) {
 				ufcs_pdo_test_open();
@@ -206,17 +213,14 @@ test_ufcs_session_results(void)
 	struct ace6_pmic_sample sample = { .value = -1 };
 	assert(!ace6_adsp_pmic_result_in_session(&sample, &session) && sample.value == 0);
 
-	const struct { uint32_t code; unsigned flag; } aborts[] = {
-		{ 0x50, ACE6_UFCS_ATTACHMENT_CHANGED }, { 0x7e, ACE6_UFCS_FIRMWARE_RESET },
-	};
-	for (unsigned i = 0; i < sizeof(aborts) / sizeof(aborts[0]); i++) {
+	{
 		ufcs_pdo_test_open();
 		session = pmic_ufcs_session;
 		assert(!ace6_adsp_pmic_send_in_session(ACE6_BATT_UFCS_RUNNING, &session));
 		make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, incoming + 16);
 		assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
-		ufcs_pdo_notice(aborts[i].code);
-		assert(ace6_adsp_pmic_take_ufcs_notices(&live) == aborts[i].flag);
+		ufcs_pdo_notice(0x7e);
+		assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_FIRMWARE_RESET);
 		assert(live.attachment == session.attachment + 1 && ace6_ufcs_same_transport(session, live));
 		sample.value = -1;
 		assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED);
@@ -230,5 +234,49 @@ test_ufcs_session_results(void)
 	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
 	assert(ace6_adsp_pmic_result_in_session(&sample, &session) == ECANCELED && pmic.pending);
 	assert(!ace6_adsp_pmic_result_in_session(&sample, &replacement) && sample.value == 0);
-	puts("UFCS PMIC: test mode and pump stop preserve the session, unplug/reset drain stale replies, replacement reply preserved");
+	puts("UFCS PMIC: test mode and pump stop preserve the session, reset drains stale replies, replacement reply preserved");
+}
+
+static void
+test_ufcs_input_confirmation(void)
+{
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id session = pmic_ufcs_session, live;
+	struct ace6_pmic_sample sample;
+	unsigned query;
+	ufcs_pdo_notice(0x54); /* Classification does not invalidate the sink. */
+	assert(!ace6_adsp_pmic_ufcs_input(&session, true, &query));
+	ufcs_pdo_notice(0x71);
+	ufcs_pdo_notice(0x57);
+	assert(ace6_adsp_pmic_ufcs_input(&session, true, &query) == EAGAIN && query == ACE6_USB_IN_STATUS);
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_START, 1, &session) == EAGAIN && !pmic.pending);
+	assert(!ace6_adsp_pmic_send_in_session(query, &session));
+	make_reply(query, 0, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	ufcs_pdo_notice(0x57); /* The reply predates a newer indication. */
+	assert(!ace6_adsp_pmic_result_in_session(&sample, &session));
+	assert(ace6_adsp_pmic_ufcs_input(&session, true, &query) == EAGAIN);
+	assert(ufcs_test_get(ACE6_USB_IN_STATUS, -1) == EPROTO);
+	assert(ace6_adsp_pmic_ufcs_input(&session, true, &query) == EAGAIN);
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	assert(!ace6_adsp_pmic_ufcs_input(&session, true, &query));
+	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_HANDSHAKE);
+	assert(ace6_ufcs_same_session(session, live));
+
+	ufcs_pdo_notice(0x7d);
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	assert(ace6_adsp_pmic_ufcs_input(&session, true, &query) == EAGAIN && query == ACE6_USB_POWER_ROLE);
+	assert(!ufcs_test_get(query, ACE6_USB_REVERSE));
+	assert(ace6_adsp_pmic_ufcs_input(&session, true, &query) == EPERM);
+	ufcs_pdo_notice(0x51);
+	ufcs_pdo_notice(0x75);
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 0));
+	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_ATTACHMENT_CHANGED);
+	assert(live.attachment == session.attachment + 1 && ace6_ufcs_same_transport(session, live));
+	assert(ace6_adsp_pmic_ufcs_input(&live, true, &query) == ENXIO);
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 0));
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	assert(ace6_adsp_pmic_take_ufcs_notices(&live) == ACE6_UFCS_ATTACHMENT_CHANGED);
+	assert(live.attachment == session.attachment + 2);
+	puts("UFCS input: duplicate notices, role revocation, superseded and invalid GETs, confirmed detach/reattach passed");
 }

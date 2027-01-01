@@ -19,16 +19,89 @@ static struct {
 	struct glink_intent_pool intents;
 	struct pmic_fragment fragment[PMIC_MAX_INTENTS];
 	uint64_t intent_retry_at, set_deadline;
+	uint64_t input_epoch, role_epoch, pending_epoch;
 	unsigned advertised, pending_id, ufcs_notices;
 	uint16_t remote;
 	bool wanted, open_sent, opened, closing, close_sent, close_ack, pending;
 	bool subscribe_usb, subscribed, usb_notice;
+	bool input_known, input_valid, input_present, role_valid, role_reverse;
 	enum ace6_battery_reply reply;
 	struct ace6_pmic_sample sample;
 	struct ace6_ufcs_session_id auth_session;
 } pmic;
 /* Kept outside pmic so a channel reset cannot reuse an old session ID. */
 static struct ace6_ufcs_session_id pmic_ufcs_session = { .attachment = 1, .transport = 1 };
+
+static void
+pmic_ufcs_invalidate(unsigned event)
+{
+	pmic_ufcs_session.attachment++;
+	pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
+	pmic.ufcs_notices |= event;
+}
+
+static void
+pmic_ufcs_refresh(unsigned notice)
+{
+	if (notice & (ACE6_UFCS_REFRESH_INPUT | ACE6_UFCS_FIRMWARE_RESET)) {
+		pmic.input_epoch++;
+		pmic.input_valid = false;
+	}
+	if (notice & (ACE6_UFCS_REFRESH_ROLE | ACE6_UFCS_FIRMWARE_RESET)) {
+		pmic.role_epoch++;
+		pmic.role_valid = false;
+	}
+}
+
+/* Called when the GET is drained. An indication received even after the
+ * wire reply supersedes that sample. Keep the last known presence across
+ * unknown reads so a subsequent confirmed transition can retire the session. */
+static void
+pmic_ufcs_observe_input(void)
+{
+	if (pmic.pending_id == ACE6_USB_IN_STATUS && pmic.pending_epoch == pmic.input_epoch) {
+		pmic.input_valid = pmic.reply == ACE6_BATT_VALUE;
+		if (!pmic.input_valid) return;
+		bool present = pmic.sample.value != 0;
+		if (pmic.input_known && present != pmic.input_present) {
+			pmic_ufcs_invalidate(ACE6_UFCS_ATTACHMENT_CHANGED);
+			pmic_ufcs_refresh(ACE6_UFCS_REFRESH_ROLE);
+		}
+		pmic.input_known = true;
+		pmic.input_present = present;
+	} else if (pmic.pending_id == ACE6_USB_POWER_ROLE && pmic.pending_epoch == pmic.role_epoch) {
+		pmic.role_valid = pmic.reply == ACE6_BATT_VALUE;
+		pmic.role_reverse = pmic.sample.value == ACE6_USB_REVERSE;
+	}
+}
+
+static int
+pmic_ufcs_input_locked(bool sink, unsigned *query)
+{
+	if (!pmic.input_valid) {
+		if (query) *query = ACE6_USB_IN_STATUS;
+		return EAGAIN;
+	}
+	if (!sink) return 0;
+	if (!pmic.input_present) return ENXIO;
+	if (!pmic.role_valid) {
+		if (query) *query = ACE6_USB_POWER_ROLE;
+		return EAGAIN;
+	}
+	return pmic.role_reverse ? EPERM : 0;
+}
+
+int
+ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	int error = ENOTCONN;
+	if (adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing) {
+		error = ace6_ufcs_same_session(*session, pmic_ufcs_session) ? pmic_ufcs_input_locked(sink, query) : ECANCELED;
+	}
+	lck_mtx_unlock(&glink_rx_lock);
+	return error;
+}
 
 static bool
 pmic_ufcs_auth_slot(unsigned id)
@@ -109,10 +182,14 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 		if (!glink_send_cmd2(GLINK_DONE_REUSE, PMIC_CID, id)) return false;
 		if (pmic.subscribe_usb && !pmic.closing) {
 			unsigned notice = ace6_ufcs_notice(frame->data, total);
-			if (notice & ACE6_UFCS_SESSION_ABORT) pmic_ufcs_session.attachment++;
+			pmic_ufcs_refresh(notice);
+			if (notice & (ACE6_UFCS_REFRESH_ROLE | ACE6_UFCS_FIRMWARE_RESET)) pmic.usb_notice = true;
 			if (notice & ACE6_UFCS_STOP_PUMP) say("UFCS firmware requested pump stop 0x73\n");
-			if (notice & ACE6_UFCS_FIRMWARE_RESET) say("UFCS session invalidated by firmware reset 0x7e\n");
-			pmic.ufcs_notices |= notice;
+			if (notice & ACE6_UFCS_FIRMWARE_RESET) {
+				pmic_ufcs_invalidate(ACE6_UFCS_FIRMWARE_RESET);
+				say("UFCS session invalidated by firmware reset 0x7e\n");
+			}
+			pmic.ufcs_notices |= notice & (ACE6_UFCS_SESSION_READY | ACE6_UFCS_STOP_PUMP);
 		}
 		if (pmic.subscribe_usb && !pmic.closing && ace6_pmic_usb_notice(frame->data, total)) {
 			pmic.usb_notice = true;
@@ -237,6 +314,7 @@ pmic_queue_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 	if (pmic.advertised && pmic_send_payload(data, bytes)) {
 		pmic.pending = true;
 		pmic.pending_id = id;
+		pmic.pending_epoch = id == ACE6_USB_POWER_ROLE ? pmic.role_epoch : pmic.input_epoch;
 		if (!set && pmic_ufcs_auth_slot(id)) pmic.auth_session = pmic_ufcs_session;
 		pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
 		pmic.reply = ACE6_BATT_UNMATCHED;
@@ -280,7 +358,13 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 			lck_mtx_unlock(&glink_rx_lock);
 			return ECANCELED;
 		}
-		error = pmic_queue_request(id, data, bytes, set);
+		/* A refresh can race the worker after it checked the current sink. */
+		error = session && cancelled_by ? pmic_ufcs_input_locked(true, NULL) : 0;
+		if (!error && session && set && id == ACE6_PMIC_UFCS_EXIT)
+			error = pmic_ufcs_input_locked(false, NULL);
+		if (!error && session && !set && id == ACE6_USB_VOLTAGE)
+			error = pmic_ufcs_input_locked(false, NULL);
+		if (!error) error = pmic_queue_request(id, data, bytes, set);
 	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;
@@ -351,6 +435,7 @@ pmic_result_locked(struct ace6_pmic_sample *sample, const struct ace6_ufcs_sessi
 	if (pmic.reply != ACE6_BATT_UNMATCHED) {
 		int error = pmic.reply == ACE6_BATT_VALUE ? 0 : EPROTO;
 		if (session && !ace6_ufcs_same_session(*session, pmic_ufcs_session)) error = ECANCELED;
+		if (!pmic.set_deadline && error != ECANCELED) pmic_ufcs_observe_input();
 		if (!error && sample) *sample = pmic.sample;
 		pmic.pending = false;
 		return error;

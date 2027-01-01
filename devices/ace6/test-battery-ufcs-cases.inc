@@ -10,6 +10,8 @@ ufcs_reset(void)
     assert(battery.ufcs_probe && battery.cv_available && battery.dcp_policy && !battery.qc2_policy);
     battery.policy_enabled_once = true;
     ufcs_notices = 0;
+    ufcs_refresh = 0;
+    mock_ufcs_detached = mock_ufcs_reverse = false;
     mock_ufcs_session = (struct ace6_ufcs_session_id){ 1, 1 };
     mock_pump_active = false;
     mock_pump_error = 0;
@@ -38,6 +40,8 @@ ufcs_auth_preflight(bool armed_watchdog)
     assert(battery_start() && battery.ufcs_auth && battery.cv_available);
     mock_ufcs_session = (struct ace6_ufcs_session_id){ 100, 200 };
     ufcs_notices = 0;
+    ufcs_refresh = 0;
+    mock_ufcs_detached = mock_ufcs_reverse = false;
     mock_watchdog_armed = armed_watchdog;
     mock_pump_active = false;
     mock_pump_error = 0;
@@ -152,6 +156,43 @@ ufcs_start_request(void)
 }
 
 static void
+test_ufcs_attachment_refresh(void)
+{
+    ufcs_reset();
+    ufcs_start_request();
+    ufcs_refresh = ACE6_UFCS_REFRESH_INPUT | ACE6_UFCS_REFRESH_ROLE;
+    ufcs_notices = ACE6_UFCS_HANDSHAKE;
+    assert(battery_poll() && set_pending && !pending);
+    ufcs_reply(0); /* Drain START and hold the phase until input/role are known. */
+    assert(pending && query == ACE6_USB_IN_STATUS && battery.ufcs.response_ready);
+    ufcs_notices = ACE6_UFCS_PDO_READY;
+    ufcs_reply(1);
+    assert(pending && query == ACE6_USB_POWER_ROLE && battery.ufcs.response_ready);
+    ufcs_reply(ACE6_USB_NOT_REVERSE);
+    assert(pending && query == ACE6_UFCS_DEVICE_LOW && !battery.ufcs.response_ready);
+    assert(battery.ufcs.notices & ACE6_UFCS_PDO_READY);
+
+    ufcs_reset();
+    ufcs_start_request();
+    ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+    ufcs_notices = ACE6_UFCS_HANDSHAKE;
+    ufcs_reply(0);
+    assert(pending && query == ACE6_USB_IN_STATUS);
+    ufcs_reply(0);
+    assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+    assert(!battery.ufcs.response_ready && !battery.ufcs.attempted);
+
+    ufcs_reset();
+    ufcs_start_request();
+    ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+    ufcs_reply(0);
+    now = battery.ufcs.input_deadline_ms;
+    assert(battery_poll() && !pending && !battery.ufcs.response_ready);
+    assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && battery.ufcs.attempted);
+    puts("UFCS worker: START reply drains first, handshake survives same input, detach and unknown input exit safely");
+}
+
+static void
 ufcs_reply_exit_input(int32_t present, int32_t uv)
 {
     assert(pending && query == ACE6_USB_IN_STATUS && !set_pending);
@@ -163,6 +204,7 @@ ufcs_reply_exit_input(int32_t present, int32_t uv)
 static void
 ufcs_complete_exit(bool owns_attachment)
 {
+    bool attempted = battery.ufcs.attempted;
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(1);
     if (owns_attachment) {
@@ -183,7 +225,7 @@ ufcs_complete_exit(bool owns_attachment)
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
     assert(!set_pending);
-    assert(!battery.ufcs.owns_session && battery.ufcs.phase == BATT_UFCS_IDLE && battery.ufcs.attempted);
+    assert(!battery.ufcs.owns_session && battery.ufcs.phase == BATT_UFCS_IDLE && battery.ufcs.attempted == attempted);
 }
 
 static void
@@ -1000,6 +1042,7 @@ int
 main(void)
 {
     test_ufcs_auth_bridge();
+    test_ufcs_attachment_refresh();
     test_ufcs_capabilities();
     test_ufcs_probe();
     test_ufcs_pump_interlocks();

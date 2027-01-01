@@ -42,6 +42,10 @@ static unsigned
 battery_ufcs_end(uint64_t now, int error)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
+	ufcs->response_ready = false;
+	ufcs->input_waiting = false;
+	ufcs->input_deadline_ms = 0;
+	if (ufcs->notices & ACE6_UFCS_ATTACHMENT_CHANGED) battery_forget_wired_attachment();
 	if (battery.ufcs_auth) {
 		battery_ufcs_provider_clear(false);
 		ace6_ufcs_clear(&ufcs->provider, sizeof(ufcs->provider));
@@ -127,6 +131,27 @@ battery_ufcs_stop_owned(uint64_t now, bool final_attempt)
 	} else hakios_tl("ace6-battery: UFCS SC8517 MOS off and watchdog disabled\n");
 }
 
+/* Revalidate through the same PMIC slot between normal phase requests. A
+ * completed phase response remains held until the current sink is known. */
+static int
+battery_ufcs_check_input(uint64_t now, const struct ace6_ufcs_session_id *live, bool sink)
+{
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	unsigned query;
+	int error = ace6_adsp_pmic_ufcs_input(live, sink, &query);
+	if (error != EAGAIN) {
+		ufcs->input_deadline_ms = 0;
+		return error;
+	}
+	if (!ufcs->input_deadline_ms) ufcs->input_deadline_ms = now + UFCS_REPLY_MS;
+	if (now >= ufcs->input_deadline_ms) return ETIMEDOUT;
+	error = ace6_adsp_pmic_send_in_session(query, live);
+	if (error) return error;
+	ufcs->request_session = *live;
+	ufcs->input_waiting = true;
+	return EAGAIN;
+}
+
 static unsigned
 battery_poll_ufcs(uint64_t now, bool stopping)
 {
@@ -154,16 +179,33 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			hakios_tl("ace6-battery: UFCS provider cancelled by %s, notices=%#x\n", abort_reason, ufcs->notices);
 	}
 	if (exiting || abort_probe) battery_ufcs_stop_owned(now, false);
+	if (ufcs->input_waiting) {
+		struct ace6_pmic_sample input;
+		int error = ace6_adsp_pmic_result_in_session(&input, &ufcs->request_session);
+		if (error == EAGAIN && now < ufcs->input_deadline_ms) return 10;
+		ufcs->input_waiting = false;
+		if (error && error != EPROTO && error != ECANCELED) ace6_adsp_pmic_reconnect();
+		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
+		if (ufcs->owns_pump && (ufcs->notices & ACE6_UFCS_STOP_PUMP)) {
+			battery_ufcs_stop_owned(now, false);
+			abort_probe = true;
+		}
+		if (!error && !ace6_ufcs_same_session(ufcs->request_session, live)) error = ECANCELED;
+		if (error) {
+			if (ufcs->phase <= BATT_UFCS_CHECK_MOS) ufcs->foreign_session = true;
+			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
+		}
+	}
 	bool set = ufcs->phase == BATT_UFCS_START || ufcs->phase == BATT_UFCS_EXIT;
 	if (ufcs->waiting) {
-		struct ace6_pmic_sample sample = { 0 };
-		enum ace6_ufcs_verdict verdict = ACE6_UFCS_NO_VERDICT;
 		int error;
+		ufcs->response = (struct ace6_pmic_sample){ 0 };
+		ufcs->verdict = ACE6_UFCS_NO_VERDICT;
 		if (ufcs->phase == BATT_UFCS_PROVISION || ufcs->phase == BATT_UFCS_VERIFY)
-			error = ace6_adsp_pmic_ufcs_auth_result(ufcs->phase == BATT_UFCS_VERIFY ? &verdict : NULL,
+			error = ace6_adsp_pmic_ufcs_auth_result(ufcs->phase == BATT_UFCS_VERIFY ? &ufcs->verdict : NULL,
 			    &ufcs->request_session);
 		else
-			error = ace6_adsp_pmic_result_in_session(set ? NULL : &sample, &ufcs->request_session);
+			error = ace6_adsp_pmic_result_in_session(set ? NULL : &ufcs->response, &ufcs->request_session);
 		if (error == EAGAIN && now < ufcs->deadline_ms) return 10;
 		ufcs->waiting = false;
 		if (error) {
@@ -173,9 +215,14 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				 * is free to resume on this attachment. */
 				ufcs->foreign_session = true;
 			}
+			ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
 			if (error == ECANCELED && ufcs->phase == BATT_UFCS_START) now += UFCS_EVENT_MS;
 			return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 		}
+		ufcs->response_ready = true;
+		if (ufcs->phase == BATT_UFCS_START) ufcs->deadline_ms = now + UFCS_EVENT_MS;
+	}
+	if (ufcs->response_ready) {
 		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
 		if (!exiting && ufcs->owns_pump && (ufcs->notices & ACE6_UFCS_STOP_PUMP)) {
 			battery_ufcs_stop_owned(now, false);
@@ -194,6 +241,35 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			/* Acknowledged START can still be establishing the session. */
 			return battery_ufcs_end(ufcs->phase == BATT_UFCS_START ? now + UFCS_EVENT_MS : now, ECANCELED);
 		}
+	}
+	if (!stopping && !battery.protection.applied && ace6_usbtemp_snapshot().trip &&
+	    battery_start_usb_protection(false)) return 10;
+	bool check_sink = !exiting && !ufcs->foreign_session && !abort_probe &&
+	    (ufcs->phase > BATT_UFCS_CHECK_MOS ||
+	    (ufcs->phase == BATT_UFCS_CHECK_MOS && ufcs->response_ready && ufcs->response.value == 0));
+	if (check_sink || ufcs->phase == BATT_UFCS_EXIT) {
+		int error = battery_ufcs_check_input(now, &live, check_sink);
+		if (error == EAGAIN) return 10;
+		if (error) {
+			if (ufcs->phase == BATT_UFCS_CHECK_MOS) ufcs->foreign_session = true;
+			return battery_ufcs_end(now, error);
+		}
+	}
+	if (ufcs->phase == BATT_UFCS_EXIT_VBUS) {
+		/* Re-read the pair if a notice invalidated the input snapshot
+		 * between the input and voltage reads. */
+		int error = ace6_adsp_pmic_ufcs_input(&live, false, NULL);
+		if (error == EAGAIN) {
+			ufcs->response_ready = false;
+			battery_ufcs_read_exit_input(now);
+			return 10;
+		}
+		if (error) return battery_ufcs_end(now, error);
+	}
+	if (ufcs->response_ready) {
+		ufcs->response_ready = false;
+		const struct ace6_pmic_sample sample = ufcs->response;
+		const enum ace6_ufcs_verdict verdict = ufcs->verdict;
 		switch (ufcs->phase) {
 		case BATT_UFCS_CHECK_IDLE:
 			if (sample.value != 0) {
@@ -244,7 +320,6 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			break;
 		case BATT_UFCS_START:
 			ufcs->phase = BATT_UFCS_WAIT_HANDSHAKE;
-			ufcs->deadline_ms = now + UFCS_EVENT_MS;
 			break;
 		case BATT_UFCS_DEVICE_LOW:
 			ufcs->info_low = (uint32_t)sample.value;
@@ -388,8 +463,6 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, EPROTO);
 		}
 	}
-	if (!stopping && !battery.protection.applied && ace6_usbtemp_snapshot().trip &&
-	    battery_start_usb_protection(false)) return 10;
 	if (abort_probe && ufcs->phase != BATT_UFCS_CHECK_MOS) {
 		uint64_t due = ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE ? ufcs->deadline_ms : now;
 		return battery_ufcs_end(due, ECANCELED);

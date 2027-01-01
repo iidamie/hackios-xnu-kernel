@@ -107,11 +107,13 @@ struct battery_ufcs {
 	struct ace6_ufcs_btb_window btb;
 	struct ace6_ufcs_session_id session, request_session, idle_session;
 	struct ace6_ufcs_provider_reply provider;
+	struct ace6_pmic_sample response;
+	enum ace6_ufcs_verdict verdict;
 	unsigned notices, exit_polls;
 	uint32_t info_low;
-	uint64_t due_ms, deadline_ms, pump_retry_ms;
+	uint64_t due_ms, deadline_ms, pump_retry_ms, input_deadline_ms;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
-	bool owns_pump, pump_stop_requested;
+	bool owns_pump, pump_stop_requested, input_waiting, response_ready;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
@@ -605,6 +607,24 @@ battery_poll_sdp_set(uint64_t now)
 #include "ace6_qc2.inc"
 #include "ace6_wired_protection.inc"
 #include "ace6_qc2_exit.inc"
+
+static void
+battery_forget_wired_attachment(void)
+{
+	battery.ufcs.attempted = false;
+	battery.ufcs.btb = (struct ace6_ufcs_btb_window){ 0 };
+	battery.policy_stopped = false;
+	battery.policy_stop_failed = false;
+	battery.policy_enabled_once = false;
+	battery.active_type = -1;
+	memset(&battery.qc2, 0, sizeof(battery.qc2));
+	battery.aicl_valid = false;
+	battery.aicl_retry_ms = 0;
+	battery.aicl_retries = ACE6_DCP_RERUN_MAX;
+	battery.sdp_gear.valid = false;
+	ace6_wired_reset_fv_over(&battery.fv_state);
+}
+
 #include "ace6_ufcs.inc"
 
 static bool
@@ -623,16 +643,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 		battery.sdp_gear.valid = false;
 		/* A lost or transient USB type report does not end an attachment.
 		 * Forget our previous actuation only on a confirmed removal. */
-		if (present == 0) {
-			battery.ufcs.attempted = false;
-			battery.ufcs.btb = (struct ace6_ufcs_btb_window){ 0 };
-			battery.policy_stopped = false;
-			battery.policy_stop_failed = false;
-			battery.policy_enabled_once = false;
-			battery.active_type = -1;
-			memset(&battery.qc2, 0, sizeof(battery.qc2));
-			battery.aicl_retries = ACE6_DCP_RERUN_MAX;
-		}
+		if (present == 0) battery_forget_wired_attachment();
 		/* Withdraw a previously active protocol when classification changes. */
 		if (present == 1 && battery.native_policy && battery.policy_enabled_once && !battery.policy_stopped)
 			battery_begin_sdp_stop();
