@@ -67,6 +67,27 @@ ace6_ufcs_same_transport(struct ace6_ufcs_session_id a, struct ace6_ufcs_session
 	return a.transport && a.transport == b.transport;
 }
 
+static inline bool
+ace6_ufcs_verify_reply(const uint8_t *data, size_t size, uint32_t *bytes)
+{
+	if (size != ACE6_UFCS_BUFFER_REPLY_BYTES || ace6_battery_word(data) != ACE6_BATT_OWNER ||
+	    ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP || ace6_battery_word(data + 8) != ACE6_UFCS_BUFFER ||
+	    ace6_battery_word(data + ACE6_UFCS_BUFFER_REPLY_BYTES - 4) != ACE6_UFCS_VERIFY_MESSAGE_ID)
+		return false;
+	*bytes = ace6_battery_word(data + ACE6_UFCS_BUFFER_REPLY_BYTES - 8);
+	return true;
+}
+
+/* Stock completes the initial dispatch for a nonempty, in-bounds buffer.
+ * Its contents do not establish the adapter's identity. */
+static inline enum ace6_battery_reply
+ace6_ufcs_decode_provision(const uint8_t *data, size_t size)
+{
+	uint32_t bytes;
+	if (!ace6_ufcs_verify_reply(data, size, &bytes)) return ACE6_BATT_UNMATCHED;
+	return bytes && bytes <= ACE6_UFCS_BUFFER_BYTES ? ACE6_BATT_VALUE : ACE6_BATT_REJECTED;
+}
+
 /* Reply to an in-flight adapter verification on the serialized PMIC slot.
  * The request owner supplies its saved attachment and channel lifetime,
  * and must retire the slot on timeout or invalidation before issuing another.
@@ -75,12 +96,9 @@ static inline enum ace6_ufcs_verdict
 ace6_ufcs_decode_verdict(struct ace6_ufcs_session_id request, struct ace6_ufcs_session_id live,
     const uint8_t *data, size_t size)
 {
-	if (!ace6_ufcs_same_session(request, live) || size != ACE6_UFCS_BUFFER_REPLY_BYTES ||
-	    ace6_battery_word(data) != ACE6_BATT_OWNER || ace6_battery_word(data + 4) != ACE6_BATT_REQ_RESP ||
-	    ace6_battery_word(data + 8) != ACE6_UFCS_BUFFER ||
-	    ace6_battery_word(data + ACE6_UFCS_BUFFER_REPLY_BYTES - 4) != ACE6_UFCS_VERIFY_MESSAGE_ID)
+	uint32_t bytes;
+	if (!ace6_ufcs_same_session(request, live) || !ace6_ufcs_verify_reply(data, size, &bytes))
 		return ACE6_UFCS_NO_VERDICT;
-	uint32_t bytes = ace6_battery_word(data + ACE6_UFCS_BUFFER_REPLY_BYTES - 8);
 	if (bytes < sizeof(uint64_t) || bytes > ACE6_UFCS_BUFFER_BYTES) return ACE6_UFCS_INVALID_VERDICT;
 
 	const uint8_t *word = data + ACE6_UFCS_BUFFER_OFFSET;

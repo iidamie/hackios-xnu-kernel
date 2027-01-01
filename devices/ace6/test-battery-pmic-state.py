@@ -258,18 +258,18 @@ int ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const stru
     int error = ace6_adsp_pmic_result(stale && sample ? &ignored : sample);
     return stale && error != EAGAIN ? ECANCELED : error;
 }
-int ace6_adsp_pmic_ufcs_verify(const struct ace6_ufcs_provider_reply *provider,
+int ace6_adsp_pmic_ufcs_auth_send(const struct ace6_ufcs_provider_reply *provider, bool provision,
     const struct ace6_ufcs_session_id *session)
 {
     assert(provider->bytes[0] == 0x5a && provider->bytes[15] == 0xa5);
-    return ace6_adsp_pmic_send_in_session(ACE6_BATT_QUERY_COUNT, session);
+    return ace6_adsp_pmic_send_in_session(ACE6_BATT_QUERY_COUNT + (provision ? 0 : 1), session);
 }
-int ace6_adsp_pmic_ufcs_verdict(enum ace6_ufcs_verdict *verdict, const struct ace6_ufcs_session_id *session)
+int ace6_adsp_pmic_ufcs_auth_result(enum ace6_ufcs_verdict *verdict, const struct ace6_ufcs_session_id *session)
 {
-    assert(query == ACE6_BATT_QUERY_COUNT);
+    assert(query == ACE6_BATT_QUERY_COUNT + (verdict ? 1u : 0u));
     struct ace6_pmic_sample sample;
     int error = ace6_adsp_pmic_result_in_session(&sample, session);
-    *verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
+    if (verdict) *verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
     return error;
 }
 '''

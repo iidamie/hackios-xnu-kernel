@@ -756,10 +756,29 @@ test_ufcs_auth_slot(void)
 	ace6_battery_put(frame + 4, ACE6_BATT_REQ_RESP);
 	ace6_battery_put(frame + 8, ACE6_UFCS_BUFFER);
 	ace6_battery_put(frame + 16, 1);
-	ace6_battery_put(frame + 144, 8);
+	const struct { uint32_t bytes; bool stale; int error; } provisioning[] = {
+		{ 0, false, EPROTO }, { 1, false, 0 }, { 4, false, 0 }, { 7, true, ECANCELED },
+		{ 8, false, 0 }, { ACE6_UFCS_BUFFER_BYTES, false, 0 }, { ACE6_UFCS_BUFFER_BYTES + 1, false, EPROTO },
+	};
+	for (unsigned check = 0; check < sizeof(provisioning) / sizeof(provisioning[0]); check++) {
+		available = true;
+		assert(!ace6_adsp_pmic_ufcs_auth_send(&material, true, &session));
+		assert(ace6_adsp_pmic_result(&sample) == EINVAL);
+		ace6_battery_put(frame + 144, provisioning[check].bytes);
+		ace6_battery_put(frame + 148, 2);
+		receive_ufcs_buffer(frame);
+		assert(ace6_adsp_pmic_ufcs_auth_result(NULL, &session) == EAGAIN);
+		ace6_battery_put(frame + 148, 3);
+		if (provisioning[check].stale) pmic_ufcs_session.attachment++;
+		receive_ufcs_buffer(frame);
+		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == EINVAL && verdict == ACE6_UFCS_NO_VERDICT);
+		assert(ace6_adsp_pmic_ufcs_auth_result(NULL, &session) == provisioning[check].error);
+		assert(!pmic.pending);
+		session = pmic_ufcs_session;
+	}
 	for (unsigned check = 0; check < 4; check++) {
 		available = true;
-		assert(!ace6_adsp_pmic_ufcs_verify(&material, &session));
+		assert(!ace6_adsp_pmic_ufcs_auth_send(&material, false, &session));
 		assert(ace6_battery_word(outgoing + 8) == 44 && ace6_battery_word(outgoing + 32) == 3);
 		assert(ace6_battery_word(outgoing + 36) == 1 && ace6_battery_word(outgoing + 40) == 16);
 		assert(outgoing[59] == 0x7b);
@@ -767,7 +786,7 @@ test_ufcs_auth_slot(void)
 		assert(ace6_adsp_pmic_send(ACE6_UFCS_PDOS) == EAGAIN);
 		ace6_battery_put(frame + 148, 2);
 		receive_ufcs_buffer(frame);
-		assert(ace6_adsp_pmic_ufcs_verdict(&verdict, &session) == EAGAIN && verdict == ACE6_UFCS_NO_VERDICT);
+		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == EAGAIN && verdict == ACE6_UFCS_NO_VERDICT);
 		ace6_battery_put(frame + 148, 3);
 		ace6_battery_put(frame + 144, check == 1 ? 4 : 8);
 		ace6_battery_put(frame + 16, check == 3 ? 0 : 1);
@@ -777,11 +796,12 @@ test_ufcs_auth_slot(void)
 		const enum ace6_ufcs_verdict values[] = {
 			ACE6_UFCS_VERIFIED, ACE6_UFCS_NO_VERDICT, ACE6_UFCS_NO_VERDICT, ACE6_UFCS_DENIED,
 		};
-		assert(ace6_adsp_pmic_ufcs_verdict(&verdict, &session) == errors[check] && verdict == values[check]);
+		assert(ace6_adsp_pmic_ufcs_auth_result(NULL, &session) == EINVAL);
+		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == errors[check] && verdict == values[check]);
 		assert(!pmic.pending);
 		session = pmic_ufcs_session;
 	}
-	puts("UFCS GLINK authentication: slot ownership, full request, fragmented replies, malformed and stale verdicts passed");
+	puts("UFCS GLINK authentication: separate provisioning and verdict, fragmented replies, malformed and stale replies passed");
 }
 
 int

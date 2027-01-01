@@ -159,9 +159,12 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	if (ufcs->waiting) {
 		struct ace6_pmic_sample sample = { 0 };
 		enum ace6_ufcs_verdict verdict = ACE6_UFCS_NO_VERDICT;
-		bool verifying = ufcs->phase == BATT_UFCS_PROVISION || ufcs->phase == BATT_UFCS_VERIFY;
-		int error = verifying ? ace6_adsp_pmic_ufcs_verdict(&verdict, &ufcs->request_session) :
-		    ace6_adsp_pmic_result_in_session(set ? NULL : &sample, &ufcs->request_session);
+		int error;
+		if (ufcs->phase == BATT_UFCS_PROVISION || ufcs->phase == BATT_UFCS_VERIFY)
+			error = ace6_adsp_pmic_ufcs_auth_result(ufcs->phase == BATT_UFCS_VERIFY ? &verdict : NULL,
+			    &ufcs->request_session);
+		else
+			error = ace6_adsp_pmic_result_in_session(set ? NULL : &sample, &ufcs->request_session);
 		if (error == EAGAIN && now < ufcs->deadline_ms) return 10;
 		ufcs->waiting = false;
 		if (error) {
@@ -495,7 +498,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	case BATT_UFCS_PROVISION:
 	case BATT_UFCS_VERIFY:
 		if (!battery_ufcs_verify_safe(now)) return battery_ufcs_end(now, EPERM);
-		error = ace6_adsp_pmic_ufcs_verify(&ufcs->provider, &live);
+		error = ace6_adsp_pmic_ufcs_auth_send(&ufcs->provider, ufcs->phase == BATT_UFCS_PROVISION, &live);
 		if (!error && ufcs->phase == BATT_UFCS_VERIFY) ace6_ufcs_clear(&ufcs->provider, sizeof(ufcs->provider));
 		break;
 	case BATT_UFCS_READ_EMARK:

@@ -94,6 +94,14 @@ test_ufcs_auth_bridge(void)
     assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
     assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
 
+    ufcs_auth_preflight(false);
+    assert(ace6_ufcs_provider_issue(&mock_provider, &command));
+    assert(ace6_ufcs_provider_submit(&mock_provider, &provider));
+    ace6_ufcs_provider_close(&mock_provider);
+    assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_PROVISION);
+    reply_error = EPROTO;
+    assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE);
+
     for (unsigned verified = 0; verified < 2; verified++) {
         ufcs_auth_preflight(false);
         assert(ace6_ufcs_provider_issue(&mock_provider, &command));
@@ -104,7 +112,7 @@ test_ufcs_auth_bridge(void)
         assert(!ace6_ufcs_provider_submit(&mock_provider, &provider));
         ace6_ufcs_provider_close(&mock_provider);
         assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_PROVISION);
-        ufcs_reply(ACE6_UFCS_DENIED); /* Provisioning is not an adapter verdict. */
+        ufcs_reply(0); /* Provisioning acknowledgement. */
         assert(set_pending && set_control == ACE6_PMIC_UFCS_PREPARE_DPDM);
         ufcs_reply(0);
         assert(set_pending && set_control == ACE6_PMIC_UFCS_START);
@@ -114,6 +122,7 @@ test_ufcs_auth_bridge(void)
         ufcs_reply(0x47822206);
         ufcs_reply(0x22d90000);
         assert(!pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
+        assert(battery_poll() && !pending && battery.ufcs.phase == BATT_UFCS_WAIT_VERIFY);
         ufcs_notices = ACE6_UFCS_VERIFY_READY;
         assert(battery_poll() && pending && battery.ufcs.phase == BATT_UFCS_VERIFY);
         assert(!memcmp(&battery.ufcs.provider, &zero, sizeof(zero)));
