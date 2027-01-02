@@ -981,6 +981,7 @@ monitor_sample(uint64_t sampled_ms)
 {
     return (struct ace6_ufcs_monitor_sample){
         .session = monitor_session, .sampled_ms = sampled_ms,
+        .temperature_sampled_ms = sampled_ms,
         .btb = { .started_ms = sampled_ms, .sampled_ms = sampled_ms, .valid = true },
         .source = { .mv = 9600, .ma = 10950 },
         .gauge = { .sampled_ms = sampled_ms, .cell_min_mv = 3800, .current_ua = 6000000, .pack_verified = true },
@@ -1131,8 +1132,9 @@ test_ufcs_monitor(void)
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1000, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 10950 && monitor.impedance.next == 1);
     sample.shell_temp_decic = 425;
+    sample.temperature_sampled_ms = 1499;
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1499, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
-    assert(ceiling == 10950 && monitor.impedance.next == 1);
+    assert(ceiling == 6000 && monitor.impedance.next == 1);
     sample.sampled_ms = 1500;
     sample.gauge.sampled_ms = 1500;
     sample.btb.started_ms = sample.btb.sampled_ms = 1500;
@@ -1146,6 +1148,7 @@ test_ufcs_monitor(void)
     sample.source.ma = 5000; /* 400 mΩ */
     for (uint64_t ms = 2010; ms <= 7010; ms += 500) {
         sample.sampled_ms = ms;
+        sample.temperature_sampled_ms = ms;
         sample.gauge.sampled_ms = ms;
         sample.btb.started_ms = sample.btb.sampled_ms = ms;
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) ==
@@ -1155,6 +1158,7 @@ test_ufcs_monitor(void)
     sample.source.ma = 3000;
     for (uint64_t ms = 7510; ms <= 9010; ms += 500) {
         sample.sampled_ms = ms;
+        sample.temperature_sampled_ms = ms;
         sample.gauge.sampled_ms = ms;
         sample.btb.started_ms = sample.btb.sampled_ms = ms;
         enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling);
@@ -1176,7 +1180,7 @@ test_ufcs_monitor_faults(void)
 {
     uint32_t ceiling;
     const struct ace6_ufcs_monitor_sample initial = monitor_sample(1000);
-    for (unsigned i = 0; i < 17; i++) {
+    for (unsigned i = 0; i < 19; i++) {
         struct ace6_ufcs_monitor monitor = { 0 };
         struct ace6_ufcs_monitor_sample sample = monitor_sample(1500);
         assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &initial.btb));
@@ -1198,6 +1202,8 @@ test_ufcs_monitor_faults(void)
         case 14: sample.btb.started_ms = 999; break;
         case 15: sample.btb.sampled_ms = 1501; break;
         case 16: sample.btb.started_ms = 1501; break;
+        case 17: sample.temperature_sampled_ms = 999; break;
+        case 18: sample.temperature_sampled_ms = 1501; break;
         }
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_STOP);
         assert(monitor.stopping && !ceiling);
@@ -1207,6 +1213,18 @@ test_ufcs_monitor_faults(void)
     assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &initial.btb));
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1501, &ceiling) == ACE6_UFCS_MONITOR_STOP);
     assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+
+    for (unsigned i = 0; i < 3; i++) {
+        sample = monitor_sample(1000);
+        assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &initial.btb));
+        sample.temperature_sampled_ms = 1100;
+        assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1100, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+        sample = monitor_sample(i == 1 ? 2101 : 1200);
+        sample.temperature_sampled_ms = i == 0 ? 1099 : 1100;
+        if (i == 2) sample.shell_temp_decic++;
+        assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, sample.sampled_ms, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+        assert(!ceiling && ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+    }
     puts("UFCS monitor: stale inputs, replaced session, MOS conflict and missing protections passed");
 }
 

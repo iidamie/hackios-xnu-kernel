@@ -184,7 +184,8 @@ test_ufcs_charge_temperature(void)
             .gauge_decic = cases[i].gauge, .shell_back_mc = cases[i].shell_mc,
             .stock_hot_decic = cases[i].hot, .dynamic_warm_decic = cases[i].warm,
             .bms_heat_compensation_decic = cases[i].compensation,
-            .gauge_valid = true, .shell_back_valid = cases[i].shell_valid,
+            .gauge_valid = true,
+            .shell_state = cases[i].shell_valid ? ACE6_UFCS_SHELL_VALID : ACE6_UFCS_SHELL_READ_FAILED,
             .wired_online = cases[i].wired, .wireless_online = cases[i].wireless,
             .power_off_charging = cases[i].power_off, .high_reverse_charging = cases[i].reverse,
         };
@@ -193,8 +194,14 @@ test_ufcs_charge_temperature(void)
         assert(temp == cases[i].expected);
     }
     int32_t temp = 369;
-    const struct ace6_ufcs_temperature_inputs invalid = { .shell_back_valid = true, .shell_back_mc = 36900 };
+    const struct ace6_ufcs_temperature_inputs invalid = { .shell_state = ACE6_UFCS_SHELL_VALID, .shell_back_mc = 36900 };
     assert(!ace6_ufcs_charge_temperature(&invalid, &temp) && !temp);
+    struct ace6_ufcs_temperature_inputs unavailable = {
+        .gauge_valid = true, .gauge_decic = 321, .stock_hot_decic = 530, .dynamic_warm_decic = 450, .wired_online = true,
+    };
+    assert(!ace6_ufcs_charge_temperature(&unavailable, &temp) && !temp);
+    unavailable.gauge_decic = 320;
+    assert(ace6_ufcs_charge_temperature(&unavailable, &temp) && temp == 320);
     const struct ace6_ufcs_temperature_inputs overflow = {
         .gauge_valid = true, .gauge_decic = 200, .bms_heat_compensation_decic = (-2147483647 - 1),
     };
@@ -213,7 +220,7 @@ test_ufcs_curve_monitor_vote(void)
     uint32_t ceiling;
     const struct ace6_ufcs_temperature_inputs temperatures = {
         .gauge_decic = 345, .shell_back_mc = 41000, .stock_hot_decic = 530, .dynamic_warm_decic = 450,
-        .gauge_valid = true, .shell_back_valid = true, .wired_online = true,
+        .gauge_valid = true, .shell_state = ACE6_UFCS_SHELL_VALID, .wired_online = true,
     };
     sample.temperature_valid = ace6_ufcs_charge_temperature(&temperatures, &sample.shell_temp_decic);
     assert(sample.temperature_valid && sample.shell_temp_decic == 410);

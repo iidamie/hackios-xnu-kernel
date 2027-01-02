@@ -4,10 +4,17 @@
 
 #include "Ace6UfcsLimits.h"
 
+enum ace6_ufcs_shell_state {
+	ACE6_UFCS_SHELL_UNAVAILABLE,
+	ACE6_UFCS_SHELL_READ_FAILED,
+	ACE6_UFCS_SHELL_VALID,
+};
+
 struct ace6_ufcs_temperature_inputs {
 	int32_t gauge_decic, shell_back_mc;
 	int32_t stock_hot_decic, dynamic_warm_decic, bms_heat_compensation_decic;
-	bool gauge_valid, shell_back_valid;
+	enum ace6_ufcs_shell_state shell_state;
+	bool gauge_valid;
 	bool wired_online, wireless_online, power_off_charging, high_reverse_charging;
 };
 
@@ -20,14 +27,21 @@ ace6_ufcs_charge_temperature(const struct ace6_ufcs_temperature_inputs *inputs, 
 	*decic = 0;
 	if (!inputs->gauge_valid) return false;
 	int32_t gauge = inputs->gauge_decic;
-	int32_t shell = inputs->shell_back_mc / 100;
-	int64_t difference = (int64_t)shell - gauge;
 	int32_t temp = gauge;
-	if (inputs->shell_back_valid && !inputs->wireless_online && !inputs->power_off_charging &&
+	bool uses_shell = !inputs->wireless_online && !inputs->power_off_charging &&
 	    (inputs->wired_online || inputs->high_reverse_charging) &&
 	    gauge > 320 && gauge < 600 && gauge < inputs->stock_hot_decic &&
-	    gauge <= inputs->dynamic_warm_decic && difference > -150 && difference < 150)
-		temp = shell;
+	    gauge <= inputs->dynamic_warm_decic;
+	/* A failed read from an implemented thermal zone follows the stock
+	 * fallback. An unavailable or unverified provider cannot authorize
+	 * charging in a region that depends on the fitted temperature. */
+	if (uses_shell) {
+		if (inputs->shell_state == ACE6_UFCS_SHELL_VALID) {
+			int32_t shell = inputs->shell_back_mc / 100;
+			int64_t difference = (int64_t)shell - gauge;
+			if (difference > -150 && difference < 150) temp = shell;
+		} else if (inputs->shell_state != ACE6_UFCS_SHELL_READ_FAILED) return false;
+	}
 	if (temp < 250) {
 		int32_t adjusted;
 		if (__builtin_sub_overflow(temp, inputs->bms_heat_compensation_decic, &adjusted)) return false;

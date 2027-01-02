@@ -54,6 +54,25 @@ ace6_sc8517_check_watchdog(struct hakios_geni_i2c *i2c, uint8_t expected)
 	return value == expected ? NULL : "SC8517 watchdog readback mismatch";
 }
 
+static inline const char *
+ace6_sc8517_read_idle_state(struct hakios_geni_i2c *i2c, bool *idle)
+{
+	const uint8_t registers[] = { SC8517_WORK, SC8517_WATCHDOG, SC8517_CHARGE_MODE };
+	const uint8_t expected[] = { SC8517_MOS_OFF, SC8517_WATCHDOG_OFF, SC8517_CHARGE_FIXED };
+	const uint8_t masks[] = { 0xff, 0xff, SC8517_CHARGE_MODE_MASK };
+	for (unsigned i = 0; i < sizeof(registers); i++) {
+		uint8_t value;
+		const char *error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, registers[i], &value, 1);
+		if (error) return error;
+		if ((value & masks[i]) != expected[i]) {
+			*idle = false;
+			return NULL;
+		}
+	}
+	*idle = true;
+	return NULL;
+}
+
 /* OnePlus couples AUTO mode to the wired suspend vote. The UFCS owner
  * keeps its input suspended across start, work and verified shutdown. */
 static inline const char *
@@ -100,8 +119,10 @@ static inline const char *
 ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
 {
 	if (*owned) return "SC8517 work already owned";
-	const char *error = ace6_sc8517_check_work(i2c, SC8517_MOS_OFF);
+	bool idle;
+	const char *error = ace6_sc8517_read_idle_state(i2c, &idle);
 	if (error) return error;
+	if (!idle) return "SC8517 start without confirmed idle";
 
 	*owned = true;
 	/* PLQ110 set_work_mode, followed by set_work_start. */

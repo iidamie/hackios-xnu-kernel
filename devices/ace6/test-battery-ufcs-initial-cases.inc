@@ -35,8 +35,9 @@ test_ufcs_initial_pdo(void)
         ICL_TIMEOUT, SET_REJECT, TEMPERATURE, ROLE_CHANGE,
         UNPLUG, REPLACED, RETURN, MISSING_SOURCE, EXCESS_SOURCE, INVALID_VBUS, PUMP_ACTIVE,
         SOURCE_REFRESH_LOW, SOURCE_REFRESH_HIGH, SOURCE_ROLE_CHANGE, SOURCE_REATTACH,
-        SOURCE_CHANNEL_LOST, SOURCE_NO_HIGH, SOURCE_REJECT_HIGH, SOURCE_STALE_HIGH, SOURCE_LOST_SUSPEND };
-    for (unsigned scenario = OK; scenario <= SOURCE_LOST_SUSPEND; scenario++) {
+        SOURCE_CHANNEL_LOST, SOURCE_NO_HIGH, SOURCE_REJECT_HIGH, SOURCE_STALE_HIGH, SOURCE_LOST_SUSPEND,
+        VERIFY_REFRESH_VBUS, VERIFY_REFRESH_MOS, VERIFY_REFRESH_EXPIRED, VERIFY_SOURCE_EXPIRED };
+    for (unsigned scenario = OK; scenario <= VERIFY_SOURCE_EXPIRED; scenario++) {
         ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_INITIAL_PDO, scenario == CABLE ? 700 : 12000,
             scenario == DENIED ? ACE6_UFCS_DENIED : ACE6_UFCS_VERIFIED,
             scenario != LATE_READY && scenario != NO_READY);
@@ -173,12 +174,43 @@ test_ufcs_initial_pdo(void)
             }
         }
         if ((scenario < SOURCE_REFRESH_LOW && scenario != MISSING_SOURCE && scenario != EXCESS_SOURCE) ||
-            scenario == SOURCE_REFRESH_LOW || scenario == SOURCE_REFRESH_HIGH) {
+            scenario == SOURCE_REFRESH_LOW || scenario == SOURCE_REFRESH_HIGH ||
+            scenario >= VERIFY_REFRESH_VBUS) {
             assert(pending && query == ACE6_USB_VOLTAGE);
-            ufcs_reply(scenario == INVALID_VBUS ? 9000000 : 4950000);
+            if (scenario == VERIFY_REFRESH_VBUS) {
+                ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+                ufcs_reply(4950000);
+            } else ufcs_reply(scenario == INVALID_VBUS ? 9000000 : 4950000);
             if (scenario != INVALID_VBUS) {
-                assert(pending && query == ACE6_UFCS_ADSP_MOS);
-                ufcs_reply(scenario == PUMP_ACTIVE ? 1 : 0);
+                if (scenario != VERIFY_REFRESH_VBUS) {
+                    assert(pending && query == ACE6_UFCS_ADSP_MOS);
+                    if (scenario == VERIFY_REFRESH_MOS || scenario == VERIFY_REFRESH_EXPIRED)
+                        ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+                    if (scenario == VERIFY_SOURCE_EXPIRED) {
+                        now = battery.ufcs.source_started_ms + ACE6_UFCS_MONITOR_MS + 1;
+                        mock_btb.started_ms = mock_btb.sampled_ms = now;
+                    }
+                    ufcs_reply(scenario == PUMP_ACTIVE ? 1 : 0);
+                }
+                if (scenario >= VERIFY_REFRESH_VBUS && scenario <= VERIFY_REFRESH_EXPIRED) {
+                    assert(pending && query == ACE6_USB_IN_STATUS && !battery.ufcs.source.mv);
+                    assert(battery.ufcs.deadline_ms == source_deadline);
+                    if (scenario == VERIFY_REFRESH_EXPIRED) {
+                        now = source_deadline;
+                        mock_btb.started_ms = mock_btb.sampled_ms = now;
+                    }
+                    ufcs_reply(1);
+                    if (scenario != VERIFY_REFRESH_EXPIRED) {
+                        assert(pending && query == ACE6_UFCS_SOURCE_LOW);
+                        ufcs_reply((501 << 16) | 26);
+                        assert(pending && query == ACE6_UFCS_SOURCE_HIGH);
+                        ufcs_reply(81 | (86 << 8));
+                        assert(pending && query == ACE6_USB_VOLTAGE);
+                        ufcs_reply(4950000);
+                        assert(pending && query == ACE6_UFCS_ADSP_MOS);
+                        ufcs_reply(0);
+                    }
+                }
             }
         }
         assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);

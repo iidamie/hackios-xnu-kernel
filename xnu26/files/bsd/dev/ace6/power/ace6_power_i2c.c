@@ -67,7 +67,7 @@ power_i2c_wait_us(unsigned us)
 
 /* Exactly one operation per hub claim. Shutdown is selected only by its owner. */
 static int
-power_i2c_sc8517(bool *enabled, bool *owned, bool check_idle)
+power_i2c_sc8517(bool *status, bool *owned, bool check_idle)
 {
 	const vm_offset_t sda = 0xf1ce000u, scl = 0xf1cf000u;
 	const vm_offset_t pin_page = trunc_page(sda);
@@ -85,14 +85,13 @@ power_i2c_sc8517(bool *enabled, bool *owned, bool check_idle)
 	};
 	int result = ENXIO;
 	bool restored = true;
-	bool active;
+	bool readback;
 	if (pins && geni.gcc.base && geni.i2c.se.base) {
 		const char *error = ace6_hub_i2c_begin(&geni);
 		if (!error) {
-			error = owned ? ace6_sc8517_stop_work(&geni.i2c, owned) :
-			    ace6_sc8517_read_work_status(&geni.i2c, &active);
-			if (!error && check_idle && !active)
-				error = ace6_sc8517_check_watchdog(&geni.i2c, SC8517_WATCHDOG_OFF);
+			if (owned) error = ace6_sc8517_stop_work(&geni.i2c, owned);
+			else if (check_idle) error = ace6_sc8517_read_idle_state(&geni.i2c, &readback);
+			else error = ace6_sc8517_read_work_status(&geni.i2c, &readback);
 		}
 		if (geni.i2c.se.saved && !ace6_hub_i2c_wait_complete(&geni) && !error)
 			error = "GENI idle timeout";
@@ -105,7 +104,7 @@ power_i2c_sc8517(bool *enabled, bool *owned, bool check_idle)
 	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, gcc_bytes);
 	if (pins) ml_io_unmap(pins, pin_bytes);
 	ace6_power_i2c_release(restored);
-	if (!result && enabled) *enabled = active;
+	if (!result && status) *status = readback;
 	return result;
 }
 
@@ -118,10 +117,7 @@ ace6_sc8517_read_enabled(bool *enabled)
 int
 ace6_sc8517_read_idle(bool *idle)
 {
-	bool enabled;
-	int error = power_i2c_sc8517(&enabled, NULL, true);
-	if (!error) *idle = !enabled;
-	return error;
+	return power_i2c_sc8517(idle, NULL, true);
 }
 
 int

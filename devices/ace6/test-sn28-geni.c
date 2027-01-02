@@ -194,6 +194,18 @@ test_sc8517(void)
 	geni.dev.reg[2] = 0x80;
 	assert(!ace6_sc8517_read_work_status(&device.i2c, &enabled) && !enabled);
 	assert(geni.commands == 4 && geni.stops == 2 && geni.dev.reg[2] == 0x80);
+	bool idle = true;
+	geni.dev.reg[SC8517_WORK] = SC8517_MOS_PREPARE;
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
+	assert(!ace6_sc8517_read_idle_state(&device.i2c, &idle) && !idle);
+	geni.dev.reg[SC8517_WORK] = SC8517_MOS_OFF;
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_1S;
+	assert(!ace6_sc8517_read_idle_state(&device.i2c, &idle) && !idle);
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
+	geni.dev.reg[SC8517_CHARGE_MODE] = 0xa3;
+	assert(!ace6_sc8517_read_idle_state(&device.i2c, &idle) && !idle);
+	geni.dev.reg[SC8517_CHARGE_MODE] = 0xa0;
+	assert(!ace6_sc8517_read_idle_state(&device.i2c, &idle) && idle);
 	geni.dev.addr = 0x55;
 	enabled = true;
 	assert(ace6_sc8517_read_work_status(&device.i2c, &enabled) && enabled);
@@ -228,6 +240,9 @@ test_sc8517_work_transitions(void)
 
 	geni.dev.reg[2] = SC8517_MOS_OFF;
 	geni.dev.reg[SC8517_CHARGE_MODE] = 0xa0;
+	assert(ace6_sc8517_start_bypass(&device.i2c, &owned));
+	assert(!owned && !sc8517_write_count);
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
 	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned) && owned);
 	const uint16_t start[] = { 0x3604, 0xd12c, 0xa315, 0x7a02, 0x7b02, 0x3604 };
 	assert(sc8517_write_count == 6 && !memcmp(sc8517_writes, start, sizeof(start)));
@@ -251,7 +266,7 @@ test_sc8517_work_transitions(void)
 
 	/* Inject a NACK at each command, including the AUTO read-modify-write
 	 * and its readback. An untrusted initial state must receive no writes. */
-	for (unsigned command = 1; command <= 16; command++) {
+	for (unsigned command = 1; command <= 20; command++) {
 		device = setup();
 		device.port = active_port = &sc8517_hub_port;
 		geni.dev.addr = SC8517_ADDRESS;
@@ -262,7 +277,7 @@ test_sc8517_work_transitions(void)
 		sc8517_fault_command = command;
 		assert(!ace6_hub_i2c_begin(&device));
 		assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && !owned);
-		if (command <= 2) assert(!sc8517_write_count);
+		if (command <= 6) assert(!sc8517_write_count);
 		assert(geni.dev.reg[2] == SC8517_MOS_OFF && geni.dev.reg[4] == SC8517_WATCHDOG_OFF);
 		assert(geni.dev.reg[SC8517_CHARGE_MODE] == 0xa0);
 		assert(ace6_hub_i2c_end(&device));
@@ -272,6 +287,7 @@ test_sc8517_work_transitions(void)
 	device.port = active_port = &sc8517_hub_port;
 	geni.dev.addr = SC8517_ADDRESS;
 	geni.dev.reg[2] = SC8517_MOS_OFF;
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
 	sc8517_trace = true;
 	assert(!ace6_hub_i2c_begin(&device));
 	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned) && owned);

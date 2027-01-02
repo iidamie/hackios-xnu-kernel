@@ -39,14 +39,22 @@ battery_ufcs_restart_source(void)
 	ufcs->source_started_ms = 0;
 	ufcs->response_ready = false;
 	ufcs->phase = BATT_UFCS_PDO_SOURCE_LOW;
+	ufcs->deadline_ms = ufcs->source_deadline_ms;
 }
 
 static void
 battery_ufcs_begin_source(uint64_t due)
 {
+	battery.ufcs.source_deadline_ms = due + ACE6_UFCS_MONITOR_MS;
 	battery_ufcs_restart_source();
 	battery.ufcs.due_ms = due;
-	battery.ufcs.deadline_ms = due + ACE6_UFCS_MONITOR_MS;
+}
+
+static bool
+battery_ufcs_source_fresh(const struct battery_ufcs *ufcs, uint64_t now)
+{
+	return ufcs->source.mv && ufcs->source_started_ms <= now &&
+	    now - ufcs->source_started_ms <= ACE6_UFCS_MONITOR_MS;
 }
 
 static bool
@@ -81,6 +89,7 @@ battery_ufcs_end(uint64_t now, int error)
 	ufcs->source_low = 0;
 	ufcs->source = (struct ace6_ufcs_source_info){ 0 };
 	ufcs->source_started_ms = 0;
+	ufcs->source_deadline_ms = 0;
 	ufcs->response_ready = false;
 	ufcs->input_waiting = false;
 	ufcs->input_deadline_ms = 0;
@@ -220,8 +229,7 @@ battery_ufcs_bypass_step(void)
 		return 10;
 	}
 	if (!gauge.pack_verified) return battery_ufcs_end(now, EPERM);
-	if (ufcs->phase == BATT_UFCS_BYPASS_WAIT_GAUGE ||
-	    now - ufcs->source_started_ms > ACE6_UFCS_MONITOR_MS) {
+	if (ufcs->phase == BATT_UFCS_BYPASS_WAIT_GAUGE || !battery_ufcs_source_fresh(ufcs, now)) {
 		/* Reacquire source and rail measurements after waiting for the gauge
 		 * or if a delayed independent readback aged out the source sample. */
 		battery_ufcs_begin_source(now);
@@ -417,9 +425,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			 * Take a new sample after input requalification. */
 			if (ufcs->phase == BATT_UFCS_PROBE_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS)
 				ufcs->response_ready = false;
-			if (battery.ufcs_bypass_probe && (ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS ||
-			    ufcs->phase == BATT_UFCS_PDO_VERIFY_MOS))
-				battery_ufcs_begin_source(now);
+			if (ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_MOS) {
+				if (battery.ufcs_bypass_probe) battery_ufcs_begin_source(now);
+				else battery_ufcs_restart_source();
+			}
 			return 10;
 		}
 		if (error) {
@@ -649,6 +658,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			int error = battery_ufcs_pump_idle(&idle);
 			if (error || !idle || sample.value != 0) return battery_ufcs_end(now, error ? error : EBUSY);
 			if (battery.ufcs_bypass_probe) return battery_ufcs_bypass_step();
+			if (!battery_ufcs_source_fresh(ufcs, battery_now_ms()))
+				return battery_ufcs_end(now, ETIMEDOUT);
 			if (!battery_ufcs_attachment_ok() || (ufcs->notices & ACE6_UFCS_STOP_PUMP))
 				return battery_ufcs_end(now, ECANCELED);
 			hakios_tl("ace6-battery: UFCS initial PDO readback verified with MOS off\n");

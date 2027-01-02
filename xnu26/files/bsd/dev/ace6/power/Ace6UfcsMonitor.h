@@ -20,10 +20,12 @@ enum {
 /* The worker must obtain each input independently. Source data and both MOS
  * reads must describe the current BYPASS session. The temperature vote comes
  * from the public charging layer's shell temperature, independently of the
- * gauge, connector and BTB protections. A zero curve vote requests exit. */
+ * gauge, connector and BTB protections. Its timestamp is the evaluation time
+ * of the policy using fresh inputs, not the time of a later poll. A zero curve
+ * vote requests exit. */
 struct ace6_ufcs_monitor_sample {
 	struct ace6_ufcs_session_id session;
-	uint64_t sampled_ms;
+	uint64_t sampled_ms, temperature_sampled_ms;
 	struct ace6_ufcs_source_info source;
 	struct ace6_charge_gauge gauge;
 	struct ace6_ufcs_btb_sample btb;
@@ -38,7 +40,7 @@ struct ace6_ufcs_monitor {
 	struct ace6_ufcs_impedance impedance;
 	struct ace6_ufcs_temperature temperature;
 	struct ace6_ufcs_btb_window btb;
-	uint64_t armed_ms, source_ms, ibus_sample_ms, ibat_check_ms;
+	uint64_t armed_ms, source_ms, ibus_sample_ms, ibat_check_ms, temperature_ms;
 	uint32_t impedance_ma, temperature_ma;
 	unsigned ibus_over_samples, ibat_over_samples, ibat_discharge_samples;
 	bool active, sampled, stopping;
@@ -116,16 +118,25 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 	    !ace6_ufcs_btb_observe(&monitor->btb, &sample->btb, now) || monitor->btb.tripped ||
 	    sample->sampled_ms < monitor->armed_ms || sample->sampled_ms < monitor->ibus_sample_ms || now < sample->sampled_ms ||
 	    now - sample->sampled_ms > ACE6_UFCS_MONITOR_MS || !sample->source.mv || !sample->source.ma ||
+	    sample->temperature_sampled_ms < monitor->armed_ms || sample->temperature_sampled_ms < monitor->temperature_ms ||
+	    now < sample->temperature_sampled_ms || now - sample->temperature_sampled_ms > ACE6_SN28_UFCS_MAX_AGE_MS ||
 	    sample->gauge.sampled_ms < monitor->armed_ms || sample->gauge.sampled_ms < monitor->ibat_check_ms ||
 	    now < sample->gauge.sampled_ms || now - sample->gauge.sampled_ms > ACE6_SN28_UFCS_MAX_AGE_MS ||
 	    sample->gauge.cell_min_mv <= 0 || sample->gauge.cell_min_mv > ACE6_UFCS_TARGET_MV / 2 ||
 	    now - monitor->armed_ms >= ACE6_UFCS_TIMEOUT_MS || !ace6_ufcs_monitor_check_current(monitor, sample))
 		return ace6_ufcs_monitor_stop(monitor);
 
+	/* Temperature policy has an independent producer. A new value can
+	 * reduce the limit while the source sample is still in use. */
+	if (!monitor->temperature.initialized || sample->temperature_sampled_ms > monitor->temperature_ms) {
+		monitor->temperature_ma = ace6_ufcs_temperature_vote(&monitor->temperature, sample->shell_temp_decic);
+		monitor->temperature_ms = sample->temperature_sampled_ms;
+	} else if (sample->shell_temp_decic != monitor->temperature.last_decic) {
+		return ace6_ufcs_monitor_stop(monitor);
+	}
 	if (!monitor->sampled || sample->sampled_ms - monitor->source_ms >= ACE6_UFCS_MONITOR_MS) {
 		if (!ace6_ufcs_mos_vote(&monitor->impedance, &sample->source, sample->gauge.cell_min_mv,
 		    &monitor->impedance_ma)) return ace6_ufcs_monitor_stop(monitor);
-		monitor->temperature_ma = ace6_ufcs_temperature_vote(&monitor->temperature, sample->shell_temp_decic);
 		monitor->source_ms = sample->sampled_ms;
 		monitor->sampled = true;
 	}
