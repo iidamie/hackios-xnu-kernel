@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6BoardThermals.h"
+#include "../../xnu26/files/bsd/dev/ace6/power/Ace6UfcsBtbAdc.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempNtc.h"
 #include "../../xnu26/files/bsd/dev/ace6/power/Ace6UsbTempPolicy.h"
 
@@ -103,7 +104,7 @@ read_sdam(void *ctx, uint8_t reg, uint8_t *bytes, unsigned count)
 		for (unsigned i = 0; i < sizeof(stock_board) / sizeof(stock_board[0]); i++) {
 			if (stock_board[i].input == input) code = stock_board[i].raw;
 		}
-		if (sdam->invalid_input == input) code = 0x8000;
+		if (sdam->invalid_input == input) code = 0xffff;
 		sdam->reg[ACE6_ADC_DATA] = code & 0xff;
 		sdam->reg[ACE6_ADC_DATA + 1] = code >> 8;
 	}
@@ -624,11 +625,46 @@ test_board_thermals(void)
 	puts("PLQ110 board thermals: Gen3 IIO parity, GPIO4 guard, stale and invalid groups, bounded timeout and Gen4 recovery passed");
 }
 
+static void
+test_ufcs_btb_adc(void)
+{
+	struct fake_sdam sdam;
+	struct ace6_adc_io io = adc_io(&sdam);
+	elapsed = 1000;
+	struct ace6_ufcs_btb_sample sample = ace6_ufcs_btb_read(&io, elapsed, 51000);
+	assert(sample.valid && sdam.starts == 3 && !io.deadline_us);
+	assert(sample.started_ms == 1 && elapsed > 1000 && sample.sampled_ms == elapsed / 1000);
+	const uint16_t raw[] = { 0x3544, 0x3547, 0x354b };
+	const int32_t values[] = { sample.battery_mc, sample.usb_mc, sample.mos_mc };
+	for (unsigned i = 0; i < sizeof(raw) / sizeof(raw[0]); i++) {
+		int32_t expected;
+		assert(ace6_adc5_therm_processed(raw[i], ACE6_ADC5_GEN4_FULL_SCALE, &expected));
+		assert(values[i] == expected);
+	}
+
+	io = adc_io(&sdam);
+	sdam.invalid_input = ACE6_ADC_MOS_BTB;
+	sample = ace6_ufcs_btb_read(&io, elapsed, 50000);
+	assert(!sample.valid && sdam.starts == 3 && !io.deadline_us);
+	assert(io.slot_state == ACE6_ADC_SLOT_IDLE);
+
+	io = adc_io(&sdam);
+	sdam.conversion_us = 20000;
+	sample = ace6_ufcs_btb_read(&io, elapsed, 50000);
+	assert(!sample.valid && elapsed == 50000 && sdam.starts == 3 && !io.deadline_us);
+	assert(io.slot_state == ACE6_ADC_SLOT_UNRESOLVED);
+	sdam.conversion_us = 500;
+	sample = ace6_ufcs_btb_read(&io, elapsed, elapsed + 50000);
+	assert(sample.valid && sdam.starts == 6 && sdam.disables == 1 && !io.deadline_us);
+	puts("UFCS BTB ADC: exactly three channels, conversion mapping, invalid sample and timeout recovery passed");
+}
+
 int
 main(void)
 {
 	test_adc();
 	test_board_thermals();
+	test_ufcs_btb_adc();
 	test_adc_deadline();
 	test_adc_mailbox_polling();
 	test_adc_late_ack_recovery();

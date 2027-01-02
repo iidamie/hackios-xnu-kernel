@@ -14,6 +14,7 @@
 #include "mmio.h"
 #include "Ace6PowerSpmi.h"
 #include "Ace6BoardThermals.h"
+#include "Ace6UfcsBtbAdc.h"
 #include "ace6_usbtemp.h"
 
 extern void hakios_spmi_lock(void);
@@ -345,29 +346,6 @@ usbtemp_schedule(unsigned delay_ms)
 	}
 }
 
-static struct ace6_ufcs_btb_sample
-usbtemp_read_btb(uint64_t started_at)
-{
-	static const uint16_t channels[] = { ACE6_ADC_BATT_BTB, ACE6_ADC_USB_BTB, ACE6_ADC_MOS_BTB };
-	struct ace6_ufcs_btb_sample next = { .started_ms = started_at / 1000 };
-	int32_t *const readings[] = { &next.battery_mc, &next.usb_mc, &next.mos_mc };
-	adc.deadline_us = started_at + ACE6_USBTEMP_MONITOR_MS * 1000;
-	bool complete = true;
-	for (unsigned i = 0; i < sizeof(channels); i++) {
-		uint16_t raw;
-		if (ace6_adc_read_code(&adc, channels[i], &raw) != ACE6_ADC_OK ||
-		    !ace6_adc5_therm_processed(raw, ACE6_ADC5_GEN4_FULL_SCALE, readings[i])) {
-			complete = false;
-			break;
-		}
-	}
-	const uint64_t now = usbtemp_now_us();
-	next.sampled_ms = now / 1000;
-	next.valid = complete && now < adc.deadline_us;
-	adc.deadline_us = 0;
-	return next;
-}
-
 static void
 usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 {
@@ -438,9 +416,9 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 	 * never shares a round with a scheduled BTB read. */
 	struct ace6_ufcs_btb_sample btb = { 0 };
 	struct ace6_board_thermals board = { 0 };
-	if (read_btb) btb = usbtemp_read_btb(now);
-	else board = ace6_board_thermals_read(&adc, board_deadline);
 	const uint64_t next_us = read_btb ? now + ACE6_USBTEMP_MONITOR_MS * 1000 : board_deadline;
+	if (read_btb) btb = ace6_ufcs_btb_read(&adc, now, next_us);
+	else board = ace6_board_thermals_read(&adc, board_deadline);
 	const uint64_t finished = usbtemp_now_us();
 	lck_mtx_lock(&usbtemp_lock);
 	if (active && (uintptr_t)tag == generation) {
