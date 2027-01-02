@@ -20,6 +20,16 @@ struct ace6_ufcs_pdo_transaction {
 	int result;
 };
 
+struct ace6_ufcs_input_epoch {
+	uint64_t input, role;
+};
+
+static inline bool
+ace6_ufcs_same_input_epoch(struct ace6_ufcs_input_epoch a, struct ace6_ufcs_input_epoch b)
+{
+	return a.input == b.input && a.role == b.role;
+}
+
 static inline bool
 ace6_ufcs_pdo_ack_pending(const struct ace6_ufcs_pdo_transaction *pdo)
 {
@@ -55,12 +65,15 @@ bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session)
 bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request);
 /* ESTALE is recoverable only before the first SET. Refresh the measurements
- * and replan within the original READY deadline. UINT64_MAX permits a first
- * write that does not depend on a timed measurement. */
+ * and replan within the original READY deadline. The epoch belongs to the
+ * input/role qualification used for the measurements. Pass NULL and
+ * UINT64_MAX for a first write independent of those measurements. */
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma, uint64_t valid_through_ms);
+    uint32_t protection_ma, uint64_t valid_through_ms, const struct ace6_ufcs_input_epoch *epoch);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */
 int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query);
+/* Snapshot the epochs only while this attachment is a qualified sink. */
+int ace6_adsp_pmic_ufcs_input_epoch(const struct ace6_ufcs_session_id *session, struct ace6_ufcs_input_epoch *epoch);
 void ace6_adsp_pmic_reconnect(void);
 
 #endif

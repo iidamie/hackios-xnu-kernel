@@ -111,6 +111,7 @@ struct battery_ufcs {
 	struct ace6_ufcs_caps caps;
 	struct ace6_ufcs_pdo_transaction pdo;
 	struct ace6_ufcs_source_info source;
+	struct ace6_ufcs_input_epoch source_epoch;
 	struct ace6_ufcs_btb_window btb;
 	struct ace6_ufcs_session_id session, request_session, idle_session;
 	struct ace6_ufcs_provider_reply provider;

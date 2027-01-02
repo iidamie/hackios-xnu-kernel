@@ -59,7 +59,7 @@ static const struct ace6_ufcs_request ufcs_pdo_test_initial = { 5000, 800 };
 static int
 ufcs_pdo_test_poll(struct ace6_ufcs_pdo_transaction *pdo, uint32_t protection_ma)
 {
-	return ace6_adsp_pmic_ufcs_poll_pdo(pdo, pdo->session, protection_ma, UINT64_MAX);
+	return ace6_adsp_pmic_ufcs_poll_pdo(pdo, pdo->session, protection_ma, UINT64_MAX, NULL);
 }
 
 static void
@@ -203,7 +203,7 @@ test_ufcs_pdo_sample_deadline(void)
 		if (scenario != NO_READY) ufcs_pdo_notice(0x70);
 		uint64_t valid_through = clock_us / 1000 + 500;
 		clock_us = (valid_through + (scenario != AT_BOUNDARY)) * 1000;
-		int error = ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through);
+		int error = ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through, NULL);
 		if (scenario == AT_BOUNDARY) {
 			assert(error == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
 			ufcs_pdo_check_write(0x37, proposal.mv);
@@ -232,13 +232,128 @@ test_ufcs_pdo_sample_deadline(void)
 		 * Live protection and cancellation still apply to both writes. */
 		clock_us += 1000;
 		ufcs_pdo_reply(0x37, 0);
-		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0) == EAGAIN && pmic.pending);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0, NULL) == EAGAIN && pmic.pending);
 		ufcs_pdo_check_write(0x38, 800);
 		ufcs_pdo_reply(0x38, 0);
-		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0) == 0 && !pmic.pending);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0, NULL) == 0 && !pmic.pending);
 		assert(pdo.acknowledged.mv == (scenario == AT_BOUNDARY ? proposal.mv : revised.mv));
 	}
 	puts("UFCS PDO: sampled first-write deadline, replanning and ready latch lifetime passed");
+}
+
+static void
+test_ufcs_pdo_input_epoch(void)
+{
+	const struct ace6_ufcs_request initial = { 5000, 800 }, next = { 7000, 800 };
+	for (unsigned i = 0; i < 2; i++) {
+		ufcs_pdo_test_open();
+		struct ace6_ufcs_session_id session = pmic_ufcs_session;
+		struct ace6_ufcs_input_epoch sampled, live;
+		assert(!ace6_adsp_pmic_ufcs_input_epoch(&session, &sampled));
+		struct ace6_ufcs_pdo_transaction pdo = {
+			.session = session, .phase = UFCS_PDO_FINISHED, .acknowledged = initial,
+		};
+		assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, next));
+		uint64_t ready_deadline = pdo.send_deadline;
+		ufcs_pdo_notice(i ? 0x7d : 0x57);
+		assert(ace6_adsp_pmic_ufcs_input_epoch(&session, &live) == EAGAIN);
+		assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+		if (i) {
+			assert(ace6_adsp_pmic_ufcs_input_epoch(&session, &live) == EAGAIN);
+			available = true;
+			assert(!ufcs_test_get(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE));
+		}
+		available = true;
+		assert(!ace6_adsp_pmic_ufcs_input_epoch(&session, &live));
+		assert(!ace6_ufcs_same_input_epoch(sampled, live));
+		ufcs_pdo_notice(0x70);
+		uint64_t valid_through = clock_us / 1000 + 500;
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through, &sampled) == ESTALE);
+		assert(pdo.refresh_needed && !pmic.pending && pdo.acknowledged.mv == initial.mv);
+		assert(ace6_adsp_pmic_ufcs_power_ready(&session));
+		assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, next));
+		assert(pdo.send_deadline == ready_deadline);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through, &live) == EAGAIN);
+		ufcs_pdo_check_write(0x37, next.mv);
+		ufcs_pdo_reply(0x37, 0);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through, &live) == EAGAIN);
+		ufcs_pdo_check_write(0x38, next.ma);
+		ufcs_pdo_reply(0x38, 0);
+		assert(!ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through, &live));
+	}
+	puts("UFCS PDO: same-session input and role epoch changes require fresh measurements");
+}
+
+static void
+test_ufcs_loaded_plan(void)
+{
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	struct ace6_ufcs_input_epoch epoch;
+	assert(!ace6_adsp_pmic_ufcs_input_epoch(&session, &epoch));
+	clock_us = 1000 * 1000;
+	struct ace6_ufcs_monitor_sample sample = {
+		.session = session, .sampled_ms = 1000, .temperature_sampled_ms = 1000,
+		.source = { .mv = 8200, .ma = 800 },
+		.gauge = { .sampled_ms = 1000, .cell_min_mv = 3880, .cell_max_mv = 3900,
+		    .current_ua = 800000, .pack_verified = true },
+		.btb = { .started_ms = 980, .sampled_ms = 990, .valid = true },
+		.shell_temp_decic = 230, .temperature_valid = true, .gauge_safe = true,
+		.connector_safe = true, .adsp_mos_off = true, .physical_mos_on = true,
+	};
+	struct ace6_ufcs_curve_start start = {
+		.ui_soc = 50, .allowed_soc = 90, .shell_decic = 230,
+		.highest_cell_mv = 3900, .shell_valid = true,
+	};
+	struct ace6_ufcs_monitor monitor = { 0 };
+	struct ace6_ufcs_curve curve;
+	assert(ace6_ufcs_monitor_begin(&monitor, session, session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+	assert(ace6_ufcs_curve_begin(&curve, session, &start, 1000));
+	struct ace6_ufcs_loaded_plan plan;
+	struct ace6_ufcs_pdo_transaction pdo = {
+		.session = session, .phase = UFCS_PDO_FINISHED, .acknowledged = { 8200, 800 },
+	};
+	/* An active pump alone cannot authorize the 11 V transition. */
+	struct ace6_ufcs_monitor rejected = monitor;
+	struct ace6_ufcs_curve rejected_curve = curve;
+	assert(ace6_ufcs_monitor_plan(&rejected, &rejected_curve, &ufcs_pdo_test_caps, &sample, pdo.acknowledged,
+	    750, 1000, false, false, &plan) == ACE6_UFCS_MONITOR_STOP);
+	assert(!plan.request.mv && !plan.protection_ma);
+	for (unsigned i = 0; i < 3; i++) {
+		uint64_t now = clock_us / 1000;
+		assert(ace6_ufcs_monitor_plan(&monitor, &curve, &ufcs_pdo_test_caps, &sample, pdo.acknowledged,
+		    10950, now, false, false, &plan) == ACE6_UFCS_MONITOR_ADJUST);
+		assert(plan.request.mv == 11000 && plan.request.ma == 800 + i * 200 && plan.valid_through_ms == 1480);
+		assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, plan.request));
+		ufcs_pdo_notice(0x70);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, plan.protection_ma, plan.valid_through_ms, &epoch) == EAGAIN);
+		ufcs_pdo_check_write(0x37, 11000);
+		ufcs_pdo_reply(0x37, 0);
+		if (i == 2) {
+			/* Revoke the allowed current between SETs on the real executor. */
+			assert(ace6_ufcs_monitor_plan(&monitor, &curve, &ufcs_pdo_test_caps, &sample, pdo.acknowledged,
+			    800, now, false, false, &plan) == ACE6_UFCS_MONITOR_ADJUST);
+			assert(plan.protection_ma == 800 && plan.request.ma == 800);
+			unsigned sent = sent_count;
+			assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, plan.protection_ma,
+			    plan.valid_through_ms, &epoch) == ECANCELED);
+			assert(sent_count == sent && !pmic.pending && !pdo.acknowledged.mv);
+			break;
+		}
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, plan.protection_ma, plan.valid_through_ms, &epoch) == EAGAIN);
+		ufcs_pdo_check_write(0x38, plan.request.ma);
+		ufcs_pdo_reply(0x38, 0);
+		assert(!ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, plan.protection_ma, plan.valid_through_ms, &epoch));
+		clock_us += ACE6_UFCS_CURRENT_STEP_MS * 1000;
+	}
+	assert(monitor.impedance.next == 1 && monitor.gauge_ms == 1000);
+	sample.physical_mos_on = false;
+	assert(ace6_ufcs_monitor_plan(&monitor, &curve, &ufcs_pdo_test_caps, &sample,
+	    (struct ace6_ufcs_request){ 11000, 1000 }, 10950, 1400, false, false, &plan) == ACE6_UFCS_MONITOR_STOP);
+	assert(!plan.request.mv && !plan.protection_ma);
+	assert(!ace6_ufcs_monitor_finish_stop(&monitor, true, true, false));
+	assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+	puts("UFCS loaded plan: curve, independent protection and real SET pair cancellation passed");
 }
 
 static void

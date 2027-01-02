@@ -47,7 +47,7 @@ ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6
  * its original channel, or let the PMIC timeout retire the slot. */
 static int
 ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma, uint64_t valid_through_ms)
+    uint32_t protection_ma, uint64_t valid_through_ms, const struct ace6_ufcs_input_epoch *epoch)
 {
 	if (!adsp_hw_up || !pmic.wanted || !pmic.opened || !pmic.remote || pmic.closing ||
 	    !ace6_ufcs_same_transport(pdo->session, pmic_ufcs_session))
@@ -78,7 +78,9 @@ ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_ses
 	if (pdo->phase == UFCS_PDO_CONFIRM_CURRENT) return 0;
 
 	bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
-	if (voltage && (pdo->refresh_needed || now_us() / 1000 > valid_through_ms)) {
+	struct ace6_ufcs_input_epoch live_epoch = { pmic.input_epoch, pmic.role_epoch };
+	if (voltage && (pdo->refresh_needed || now_us() / 1000 > valid_through_ms ||
+	    (epoch && !ace6_ufcs_same_input_epoch(*epoch, live_epoch)))) {
 		pdo->refresh_needed = true;
 		return ESTALE;
 	}
@@ -98,12 +100,12 @@ ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_ses
  * The owner must verify shutdown before handing power back to the buck path. */
 int
 ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma, uint64_t valid_through_ms)
+    uint32_t protection_ma, uint64_t valid_through_ms, const struct ace6_ufcs_input_epoch *epoch)
 {
 	if (pdo->phase == UFCS_PDO_IDLE) return EINVAL;
 	if (pdo->phase == UFCS_PDO_FINISHED) return pdo->result;
 	lck_mtx_lock(&glink_rx_lock);
-	int error = ufcs_pdo_step_locked(pdo, verified, protection_ma, valid_through_ms);
+	int error = ufcs_pdo_step_locked(pdo, verified, protection_ma, valid_through_ms, epoch);
 	lck_mtx_unlock(&glink_rx_lock);
 	if (error != EAGAIN && error != ESTALE) {
 		pdo->acknowledged = error ? (struct ace6_ufcs_request){ 0 } : pdo->request;

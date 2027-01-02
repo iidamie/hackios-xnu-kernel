@@ -1311,6 +1311,7 @@ main(void)
     test_ufcs_monitor_btb();
     test_ufcs_ibus_protection();
     test_ufcs_ibat_protection();
+    test_ufcs_gauge_regression_between_ibat_checks();
     test_ufcs_monitor_timeout();
     return 0;
 }

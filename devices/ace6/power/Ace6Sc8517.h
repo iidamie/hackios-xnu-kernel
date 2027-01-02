@@ -55,22 +55,32 @@ ace6_sc8517_check_watchdog(struct hakios_geni_i2c *i2c, uint8_t expected)
 }
 
 static inline const char *
-ace6_sc8517_read_idle_state(struct hakios_geni_i2c *i2c, bool *idle)
+ace6_sc8517_read_state(struct hakios_geni_i2c *i2c, bool bypass, bool *matches)
 {
 	const uint8_t registers[] = { SC8517_WORK, SC8517_WATCHDOG, SC8517_CHARGE_MODE };
-	const uint8_t expected[] = { SC8517_MOS_OFF, SC8517_WATCHDOG_OFF, SC8517_CHARGE_FIXED };
+	const uint8_t expected[] = {
+		bypass ? SC8517_MOS_ON : SC8517_MOS_OFF,
+		bypass ? SC8517_WATCHDOG_1S : SC8517_WATCHDOG_OFF,
+		bypass ? SC8517_CHARGE_AUTO : SC8517_CHARGE_FIXED,
+	};
 	const uint8_t masks[] = { 0xff, 0xff, SC8517_CHARGE_MODE_MASK };
 	for (unsigned i = 0; i < sizeof(registers); i++) {
 		uint8_t value;
 		const char *error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, registers[i], &value, 1);
 		if (error) return error;
 		if ((value & masks[i]) != expected[i]) {
-			*idle = false;
+			*matches = false;
 			return NULL;
 		}
 	}
-	*idle = true;
+	*matches = true;
 	return NULL;
+}
+
+static inline const char *
+ace6_sc8517_read_idle_state(struct hakios_geni_i2c *i2c, bool *idle)
+{
+	return ace6_sc8517_read_state(i2c, false, idle);
 }
 
 /* OnePlus couples AUTO mode to the wired suspend vote. The UFCS owner
@@ -132,8 +142,9 @@ ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_PREPARE);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_ON);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_1S);
-	if (!error) error = ace6_sc8517_check_work(i2c, SC8517_MOS_ON);
-	if (!error) error = ace6_sc8517_check_watchdog(i2c, SC8517_WATCHDOG_1S);
+	bool working;
+	if (!error) error = ace6_sc8517_read_state(i2c, true, &working);
+	if (!error && !working) error = "SC8517 BYPASS state mismatch";
 	if (error) ace6_sc8517_stop_work(i2c, owned);
 	return error;
 }

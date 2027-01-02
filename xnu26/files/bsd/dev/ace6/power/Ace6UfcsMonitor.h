@@ -6,6 +6,7 @@
 #include "../adsp/Ace6UfcsWire.h"
 #include "Ace6UfcsBtb.h"
 #include "Ace6UfcsControl.h"
+#include "Ace6UfcsCurve.h"
 #include "Ace6UfcsTemperature.h"
 
 /* PLQ110 /oplus,ufcs_charge limits for OnePlus adapters in non-PLC BYPASS. */
@@ -40,7 +41,7 @@ struct ace6_ufcs_monitor {
 	struct ace6_ufcs_impedance impedance;
 	struct ace6_ufcs_temperature temperature;
 	struct ace6_ufcs_btb_window btb;
-	uint64_t armed_ms, source_ms, ibus_sample_ms, ibat_check_ms, temperature_ms;
+	uint64_t armed_ms, source_ms, ibus_sample_ms, gauge_ms, ibat_check_ms, temperature_ms;
 	uint32_t impedance_ma, temperature_ma;
 	unsigned ibus_over_samples, ibat_over_samples, ibat_discharge_samples;
 	bool active, sampled, stopping;
@@ -120,11 +121,12 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 	    now - sample->sampled_ms > ACE6_UFCS_MONITOR_MS || !sample->source.mv || !sample->source.ma ||
 	    sample->temperature_sampled_ms < monitor->armed_ms || sample->temperature_sampled_ms < monitor->temperature_ms ||
 	    now < sample->temperature_sampled_ms || now - sample->temperature_sampled_ms > ACE6_SN28_UFCS_MAX_AGE_MS ||
-	    sample->gauge.sampled_ms < monitor->armed_ms || sample->gauge.sampled_ms < monitor->ibat_check_ms ||
+	    sample->gauge.sampled_ms < monitor->armed_ms || sample->gauge.sampled_ms < monitor->gauge_ms ||
 	    now < sample->gauge.sampled_ms || now - sample->gauge.sampled_ms > ACE6_SN28_UFCS_MAX_AGE_MS ||
 	    sample->gauge.cell_min_mv <= 0 || sample->gauge.cell_min_mv > ACE6_UFCS_TARGET_MV / 2 ||
 	    now - monitor->armed_ms >= ACE6_UFCS_TIMEOUT_MS || !ace6_ufcs_monitor_check_current(monitor, sample))
 		return ace6_ufcs_monitor_stop(monitor);
+	monitor->gauge_ms = sample->gauge.sampled_ms;
 
 	/* Temperature policy has an independent producer. A new value can
 	 * reduce the limit while the source sample is still in use. */
@@ -187,6 +189,66 @@ ace6_ufcs_monitor_finish_stop(struct ace6_ufcs_monitor *monitor, bool adsp_off, 
 	    !physical_watchdog_disarmed) return false;
 	*monitor = (struct ace6_ufcs_monitor){ 0 };
 	return true;
+}
+
+struct ace6_ufcs_loaded_plan {
+	struct ace6_ufcs_request request;
+	uint64_t valid_through_ms;
+	uint32_t protection_ma;
+};
+
+/* Consume one coherent BYPASS sample. The curve and all safety votes must
+ * be live before either the loaded 11 V transition or current adjustment.
+ * The worker may use the ceiling to guard an in-flight SET while replanning. */
+static inline enum ace6_ufcs_monitor_action
+ace6_ufcs_monitor_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve *curve,
+    const struct ace6_ufcs_caps *caps, const struct ace6_ufcs_monitor_sample *sample,
+    struct ace6_ufcs_request applied, uint32_t wired_ceiling_ma, uint64_t now,
+    bool preliminary_impedance, bool fcl_active, struct ace6_ufcs_loaded_plan *plan)
+{
+	*plan = (struct ace6_ufcs_loaded_plan){ 0 };
+	uint32_t protection_ma;
+	enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_protection(monitor, sample, now, &protection_ma);
+	if (action != ACE6_UFCS_MONITOR_LIMIT) return action;
+
+	const struct ace6_ufcs_curve_row *vote;
+	if (ace6_ufcs_curve_step(curve, sample->session, sample->gauge.cell_max_mv,
+	    sample->gauge.sampled_ms, &vote) != ACE6_UFCS_CURVE_ACTIVE || vote->vbus_mv != ACE6_UFCS_TARGET_MV)
+		return ace6_ufcs_monitor_stop(monitor);
+	if (wired_ceiling_ma < protection_ma) protection_ma = wired_ceiling_ma;
+	protection_ma = ace6_ufcs_source_ceiling_ma(caps, vote->vbus_mv, protection_ma);
+	if (protection_ma < ACE6_UFCS_CURRENT_MIN_MA) return ace6_ufcs_monitor_stop(monitor);
+
+	struct ace6_ufcs_request request;
+	if (applied.mv != vote->vbus_mv) {
+		/* Stock keeps the last confirmed 800 mA through pump startup. */
+		if (applied.mv <= ACE6_UFCS_START_MIN_MV || applied.mv > vote->vbus_mv ||
+		    applied.ma != ACE6_UFCS_START_MA ||
+		    ace6_ufcs_source_ceiling_ma(caps, applied.mv, applied.ma) != applied.ma ||
+		    !ace6_ufcs_start_request(caps, vote->vbus_mv,
+		    vote->ibus_ma < protection_ma ? vote->ibus_ma : protection_ma, &request))
+			return ace6_ufcs_monitor_stop(monitor);
+		action = ACE6_UFCS_MONITOR_ADJUST;
+	} else {
+		enum ace6_ufcs_current_action current = ace6_ufcs_oplus_current_request(caps, applied, vote->ibus_ma,
+		    protection_ma, preliminary_impedance, fcl_active, &request);
+		if (current == ACE6_UFCS_CURRENT_STOP) return ace6_ufcs_monitor_stop(monitor);
+		action = current == ACE6_UFCS_CURRENT_ADJUST ? ACE6_UFCS_MONITOR_ADJUST : ACE6_UFCS_MONITOR_LIMIT;
+	}
+	const uint64_t expiry[] = {
+		sample->sampled_ms + ACE6_UFCS_MONITOR_MS,
+		sample->btb.started_ms + ACE6_UFCS_MONITOR_MS,
+		sample->gauge.sampled_ms + ACE6_SN28_UFCS_MAX_AGE_MS,
+		sample->temperature_sampled_ms + ACE6_SN28_UFCS_MAX_AGE_MS,
+		monitor->armed_ms + ACE6_UFCS_TIMEOUT_MS - 1,
+	};
+	uint64_t valid_through_ms = expiry[0];
+	for (unsigned i = 1; i < sizeof(expiry) / sizeof(expiry[0]); i++) {
+		if (expiry[i] < valid_through_ms) valid_through_ms = expiry[i];
+	}
+	*plan = (struct ace6_ufcs_loaded_plan){ .request = request, .protection_ma = protection_ma,
+		.valid_through_ms = valid_through_ms };
+	return action;
 }
 
 #endif

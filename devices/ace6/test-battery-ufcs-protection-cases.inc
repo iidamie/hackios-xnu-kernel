@@ -82,6 +82,23 @@ test_ufcs_ibat_protection(void)
 }
 
 static void
+test_ufcs_gauge_regression_between_ibat_checks(void)
+{
+    struct ace6_ufcs_monitor monitor = { 0 };
+    struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
+    uint32_t ceiling;
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1000, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+    sample = monitor_sample(1500);
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+    assert(monitor.gauge_ms == 1500 && monitor.ibat_check_ms == 1000);
+    sample = monitor_sample(1600);
+    sample.gauge.sampled_ms = 1400;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1600, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+    assert(!ceiling);
+}
+
+static void
 test_ufcs_monitor_timeout(void)
 {
     struct ace6_ufcs_monitor monitor = { 0 };

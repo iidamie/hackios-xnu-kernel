@@ -366,7 +366,7 @@ test_ufcs_bypass_probe(void)
 static void
 test_ufcs_bypass_before_voltage_write(void)
 {
-    enum { OLD_SOURCE, OLD_GAUGE, PORT_REFRESH, TIMEOUT, DETACH, RETURN };
+    enum { OLD_SOURCE, OLD_GAUGE, PORT_REFRESH, REQUALIFIED, TIMEOUT, DETACH, RETURN };
     for (unsigned scenario = OLD_SOURCE; scenario <= RETURN; scenario++) {
         now += 1000;
         ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
@@ -394,6 +394,9 @@ test_ufcs_bypass_before_voltage_write(void)
             ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
             assert(battery_poll() && pending && query == ACE6_USB_IN_STATUS && !set_pending);
             ufcs_reply(1);
+        } else if (scenario == REQUALIFIED) {
+            ++mock_ufcs_epoch.input;
+            assert(battery_poll() && !set_pending && !pending);
         } else {
             now = battery.ufcs.pdo_valid_through_ms + 1;
             mock_btb.started_ms = mock_btb.sampled_ms = now;

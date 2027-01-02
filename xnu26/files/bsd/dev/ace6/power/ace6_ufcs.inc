@@ -36,6 +36,7 @@ battery_ufcs_restart_source(void)
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	ufcs->source_low = 0;
 	ufcs->source = (struct ace6_ufcs_source_info){ 0 };
+	ufcs->source_epoch = (struct ace6_ufcs_input_epoch){ 0 };
 	ufcs->source_started_ms = 0;
 	ufcs->response_ready = false;
 	ufcs->phase = BATT_UFCS_PDO_SOURCE_LOW;
@@ -58,6 +59,14 @@ battery_ufcs_source_fresh(const struct battery_ufcs *ufcs, uint64_t now)
 {
 	return ufcs->source.mv && ufcs->source_started_ms <= now &&
 	    now - ufcs->source_started_ms <= ACE6_UFCS_MONITOR_MS;
+}
+
+static bool
+battery_ufcs_source_port_current(const struct battery_ufcs *ufcs)
+{
+	struct ace6_ufcs_input_epoch epoch;
+	return !ace6_adsp_pmic_ufcs_input_epoch(&ufcs->session, &epoch) &&
+	    ace6_ufcs_same_input_epoch(ufcs->source_epoch, epoch);
 }
 
 static bool
@@ -91,6 +100,7 @@ battery_ufcs_end(uint64_t now, int error)
 	battery_ufcs_release_gauge();
 	ufcs->source_low = 0;
 	ufcs->source = (struct ace6_ufcs_source_info){ 0 };
+	ufcs->source_epoch = (struct ace6_ufcs_input_epoch){ 0 };
 	ufcs->source_started_ms = 0;
 	ufcs->source_deadline_ms = 0;
 	ufcs->pdo_valid_through_ms = 0;
@@ -233,7 +243,8 @@ battery_ufcs_bypass_step(void)
 		return 10;
 	}
 	if (!gauge.pack_verified) return battery_ufcs_end(now, EPERM);
-	if (ufcs->phase == BATT_UFCS_BYPASS_WAIT_GAUGE || !battery_ufcs_source_fresh(ufcs, now)) {
+	if (ufcs->phase == BATT_UFCS_BYPASS_WAIT_GAUGE || !battery_ufcs_source_fresh(ufcs, now) ||
+	    !battery_ufcs_source_port_current(ufcs)) {
 		/* Reacquire source and rail measurements after waiting for the gauge
 		 * or if a delayed independent readback aged out the source sample. */
 		battery_ufcs_begin_source(now);
@@ -290,7 +301,8 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 		buck_error = battery_ufcs_confirm_buck(waiting_to_send &&
 		    ace6_adsp_pmic_ufcs_power_ready(&ufcs->session));
 	int error = ace6_adsp_pmic_ufcs_poll_pdo(&ufcs->pdo, ufcs->session,
-	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA, ramp ? ufcs->pdo_valid_through_ms : UINT64_MAX);
+	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA, ramp ? ufcs->pdo_valid_through_ms : UINT64_MAX,
+	    ramp ? &ufcs->source_epoch : NULL);
 	if (error == ESTALE) {
 		battery_ufcs_begin_source(battery_now_ms());
 		return 10;
@@ -468,6 +480,14 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return 10;
 		}
 		if (error) return battery_ufcs_end(now, error);
+	}
+	if (!abort_probe && ufcs->phase >= BATT_UFCS_PDO_SOURCE_HIGH && ufcs->phase <= BATT_UFCS_PDO_VERIFY_MOS &&
+	    !battery_ufcs_source_port_current(ufcs)) {
+		/* A refresh can arrive and be requalified on the same attachment.
+		 * The previous input epoch still cannot contribute to this group. */
+		if (reading_source || !battery.ufcs_bypass_probe) battery_ufcs_restart_source();
+		else battery_ufcs_begin_source(now);
+		return 10;
 	}
 	if (ufcs->response_ready) {
 		ufcs->response_ready = false;
@@ -680,10 +700,14 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			int error = battery_ufcs_pump_idle(&idle);
 			if (error || !idle || sample.value != 0) return battery_ufcs_end(now, error ? error : EBUSY);
 			if (battery.ufcs_bypass_probe) return battery_ufcs_bypass_step();
-			if (!battery_ufcs_source_fresh(ufcs, battery_now_ms()))
-				return battery_ufcs_end(now, ETIMEDOUT);
 			if (!battery_ufcs_attachment_ok() || (ufcs->notices & ACE6_UFCS_STOP_PUMP))
 				return battery_ufcs_end(now, ECANCELED);
+			if (!battery_ufcs_source_fresh(ufcs, battery_now_ms()))
+				return battery_ufcs_end(now, ETIMEDOUT);
+			if (!battery_ufcs_source_port_current(ufcs)) {
+				battery_ufcs_restart_source();
+				return 10;
+			}
 			hakios_tl("ace6-battery: UFCS initial PDO readback verified with MOS off\n");
 			return battery_ufcs_end(now, 0);
 		}
@@ -918,10 +942,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		if (!error) ufcs->buck_suspend_queued = true;
 		break;
 	case BATT_UFCS_PDO_SOURCE_LOW:
+		error = ace6_adsp_pmic_ufcs_input_epoch(&live, &ufcs->source_epoch);
+		if (error) break;
+		error = ace6_adsp_pmic_send_in_session(ACE6_UFCS_SOURCE_LOW, &live);
+		if (!error) ufcs->source_started_ms = now;
+		break;
 	case BATT_UFCS_PDO_SOURCE_HIGH:
-		error = ace6_adsp_pmic_send_in_session(ufcs->phase == BATT_UFCS_PDO_SOURCE_LOW ?
-		    ACE6_UFCS_SOURCE_LOW : ACE6_UFCS_SOURCE_HIGH, &live);
-		if (!error && ufcs->phase == BATT_UFCS_PDO_SOURCE_LOW) ufcs->source_started_ms = now;
+		error = ace6_adsp_pmic_send_in_session(ACE6_UFCS_SOURCE_HIGH, &live);
 		break;
 	default:
 		return battery_ufcs_end(now, EPROTO);

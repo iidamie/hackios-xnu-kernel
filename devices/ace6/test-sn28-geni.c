@@ -247,6 +247,14 @@ test_sc8517_work_transitions(void)
 	const uint16_t start[] = { 0x3604, 0xd12c, 0xa315, 0x7a02, 0x7b02, 0x3604 };
 	assert(sc8517_write_count == 6 && !memcmp(sc8517_writes, start, sizeof(start)));
 	assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && sc8517_write_count == 6);
+	bool working;
+	assert(!ace6_sc8517_read_state(&device.i2c, true, &working) && working);
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
+	assert(!ace6_sc8517_read_state(&device.i2c, true, &working) && !working);
+	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_1S;
+	geni.dev.reg[SC8517_CHARGE_MODE] = 0xa0;
+	assert(!ace6_sc8517_read_state(&device.i2c, true, &working) && !working);
+	geni.dev.reg[SC8517_CHARGE_MODE] = 0xa3;
 	sc8517_off_readback = SC8517_MOS_PREPARE;
 	assert(ace6_sc8517_stop_work(&device.i2c, &owned) && owned);
 	assert(sc8517_write_count == 8 && geni.dev.reg[4] == SC8517_WATCHDOG_1S);
@@ -266,7 +274,7 @@ test_sc8517_work_transitions(void)
 
 	/* Inject a NACK at each command, including the AUTO read-modify-write
 	 * and its readback. An untrusted initial state must receive no writes. */
-	for (unsigned command = 1; command <= 20; command++) {
+	for (unsigned command = 1; command <= 22; command++) {
 		device = setup();
 		device.port = active_port = &sc8517_hub_port;
 		geni.dev.addr = SC8517_ADDRESS;

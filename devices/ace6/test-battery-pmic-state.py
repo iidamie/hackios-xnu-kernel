@@ -281,6 +281,13 @@ int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool s
     }
     return mock_ufcs_reverse ? EPERM : 0;
 }
+static struct ace6_ufcs_input_epoch mock_ufcs_epoch;
+int ace6_adsp_pmic_ufcs_input_epoch(const struct ace6_ufcs_session_id *session, struct ace6_ufcs_input_epoch *epoch)
+{
+    int error = ace6_adsp_pmic_ufcs_input(session, true, NULL);
+    if (!error) *epoch = mock_ufcs_epoch;
+    return error;
+}
 int ace6_adsp_pmic_send(unsigned requested) { if (disconnected) return ENXIO; assert(!pending); query = requested; sent++; pending = true; return 0; }
 int ace6_adsp_pmic_set(enum ace6_pmic_control control, uint32_t value)
 {
@@ -320,6 +327,7 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
             sample->ufcs_words[0] = mock_ufcs_word;
         if (query == ACE6_USB_IN_STATUS && (ufcs_refresh & ACE6_UFCS_REFRESH_INPUT)) {
             ufcs_refresh &= ~ACE6_UFCS_REFRESH_INPUT;
+            mock_ufcs_epoch.input++;
             if (mock_ufcs_detached != (reply_value == 0)) {
                 mock_ufcs_detached = reply_value == 0;
                 ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
@@ -328,6 +336,7 @@ int ace6_adsp_pmic_result(struct ace6_pmic_sample *sample)
         }
         if (query == ACE6_USB_POWER_ROLE && (ufcs_refresh & ACE6_UFCS_REFRESH_ROLE)) {
             ufcs_refresh &= ~ACE6_UFCS_REFRESH_ROLE;
+            mock_ufcs_epoch.role++;
             mock_ufcs_reverse = reply_value == ACE6_USB_REVERSE;
         }
     }
@@ -377,7 +386,7 @@ bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct
     return true;
 }
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma, uint64_t valid_through_ms)
+    uint32_t protection_ma, uint64_t valid_through_ms, const struct ace6_ufcs_input_epoch *epoch)
 {
     if (!ace6_ufcs_same_transport(verified, mock_ufcs_session)) return ECANCELED;
     if (!protection_ma || !ace6_ufcs_same_session(verified, mock_ufcs_session)) pdo->cancelled = true;
@@ -399,7 +408,8 @@ int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct a
     bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
     if (voltage) {
         if (now * 1000 >= pdo->send_deadline) return ETIMEDOUT;
-        if (pdo->refresh_needed || now > valid_through_ms) {
+        if (pdo->refresh_needed || now > valid_through_ms ||
+            (epoch && !ace6_ufcs_same_input_epoch(*epoch, mock_ufcs_epoch))) {
             pdo->refresh_needed = true;
             return ESTALE;
         }

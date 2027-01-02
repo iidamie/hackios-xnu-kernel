@@ -91,14 +91,28 @@ pmic_ufcs_input_locked(bool sink, unsigned *query)
 	return pmic.role_reverse ? EPERM : 0;
 }
 
+static int
+pmic_ufcs_session_input_locked(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query)
+{
+	if (!adsp_hw_up || !pmic.wanted || !pmic.opened || !pmic.remote || pmic.closing) return ENOTCONN;
+	return ace6_ufcs_same_session(*session, pmic_ufcs_session) ? pmic_ufcs_input_locked(sink, query) : ECANCELED;
+}
+
 int
 ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query)
 {
 	lck_mtx_lock(&glink_rx_lock);
-	int error = ENOTCONN;
-	if (adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing) {
-		error = ace6_ufcs_same_session(*session, pmic_ufcs_session) ? pmic_ufcs_input_locked(sink, query) : ECANCELED;
-	}
+	int error = pmic_ufcs_session_input_locked(session, sink, query);
+	lck_mtx_unlock(&glink_rx_lock);
+	return error;
+}
+
+int
+ace6_adsp_pmic_ufcs_input_epoch(const struct ace6_ufcs_session_id *session, struct ace6_ufcs_input_epoch *epoch)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	int error = pmic_ufcs_session_input_locked(session, true, NULL);
+	if (!error) *epoch = (struct ace6_ufcs_input_epoch){ pmic.input_epoch, pmic.role_epoch };
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;
 }
