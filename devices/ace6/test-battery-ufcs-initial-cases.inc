@@ -195,12 +195,25 @@ test_ufcs_initial_pdo(void)
 }
 
 static void
+ufcs_reply_bypass_source(unsigned mv)
+{
+    assert(pending && query == ACE6_UFCS_SOURCE_LOW);
+    ufcs_reply((mv / 10) << 16); /* Zero IBUS is valid with both pumps off. */
+    assert(pending && query == ACE6_UFCS_SOURCE_HIGH && !battery.ufcs.source.mv);
+    ufcs_reply(80 | (85 << 8));
+    assert(pending && query == ACE6_USB_VOLTAGE);
+    assert(battery.ufcs.source.mv == mv && !battery.ufcs.source.ma &&
+        battery.ufcs.source.connector_c == 30 && battery.ufcs.source.adapter_c == 35);
+}
+
+static void
 test_ufcs_bypass_probe(void)
 {
     static const uint32_t request_mv[] = { 5000, 7000, 8000, 8100, 8200 };
     static const int32_t readback_uv[] = { 4984000, 6998000, 7993000, 8098000, 8206000 };
-    enum { PASS, NO_READY, PARTIAL_ACK, SUSPEND_LOST, STALE_VBUS, STALLED_RAIL, NEW_CHANNEL, HOT, HIGH_EXIT };
-    for (unsigned scenario = PASS; scenario <= HIGH_EXIT; scenario++) {
+    enum { PASS, NO_READY, PARTIAL_ACK, SUSPEND_LOST, STALE_VBUS, STALLED_RAIL, NEW_CHANNEL, HOT, HIGH_EXIT,
+        SOURCE_REFRESH, SOURCE_TIMEOUT, HIGH_SOURCE, AGED_SOURCE };
+    for (unsigned scenario = PASS; scenario <= AGED_SOURCE; scenario++) {
         ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
         mock_gauge.cell_max_mv = 3887;
         assert(battery.ufcs_bypass_probe && pending && query == ACE6_USB_MOISTURE);
@@ -245,12 +258,31 @@ test_ufcs_bypass_probe(void)
                 break;
             }
             ufcs_reply(0);
-            assert(battery.ufcs.phase == BATT_UFCS_PDO_VERIFY_VBUS && !pending && !set_pending);
+            assert(battery.ufcs.phase == BATT_UFCS_PDO_SOURCE_LOW && !pending && !set_pending);
             assert(battery.ufcs.due_ms == now + UFCS_ADSP_PDO_SETTLE_MS);
             now = battery.ufcs.due_ms - 1;
             assert(battery_poll() && !pending && !set_pending);
             ++now;
-            assert(battery_poll() && pending && query == ACE6_USB_VOLTAGE);
+            assert(battery_poll() && pending && query == ACE6_UFCS_SOURCE_LOW);
+            if (i == 1 && scenario == HIGH_SOURCE) {
+                ufcs_reply(1200 << 16);
+                assert(pending && query == ACE6_UFCS_SOURCE_HIGH);
+                ufcs_reply(80 | (85 << 8));
+                break;
+            }
+            if (i == 1 && (scenario == SOURCE_REFRESH || scenario == SOURCE_TIMEOUT)) {
+                uint64_t source_deadline = battery.ufcs.deadline_ms;
+                ufcs_reply(690 << 16);
+                assert(pending && query == ACE6_UFCS_SOURCE_HIGH);
+                ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+                ufcs_reply(70 | (75 << 8));
+                assert(pending && query == ACE6_USB_IN_STATUS && !battery.ufcs.source_low);
+                if (scenario == SOURCE_TIMEOUT) now = source_deadline;
+                ufcs_reply(1);
+                if (scenario == SOURCE_TIMEOUT) break;
+                assert(battery.ufcs.deadline_ms == source_deadline);
+            }
+            ufcs_reply_bypass_source(request_mv[i]);
             if (i && scenario == STALLED_RAIL) {
                 ufcs_reply(readback_uv[i - 1]);
                 break;
@@ -261,14 +293,25 @@ test_ufcs_bypass_probe(void)
                 ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
                 ufcs_reply(0);
                 assert(pending && query == ACE6_USB_IN_STATUS && !set_pending);
+                assert(!battery.ufcs.source.mv);
                 ufcs_reply(1);
-                assert(pending && query == ACE6_USB_VOLTAGE);
+                ufcs_reply_bypass_source(request_mv[i]);
                 ufcs_reply(readback_uv[i]);
                 assert(pending && query == ACE6_UFCS_ADSP_MOS);
+            }
+            if (i == 1 && scenario == AGED_SOURCE) {
+                now = battery.ufcs.source_started_ms + ACE6_UFCS_MONITOR_MS + 1;
+                mock_btb.started_ms = mock_btb.sampled_ms = now;
+                ufcs_reply(0);
+                assert(!set_pending && !battery.ufcs.source.mv);
+                assert(battery_poll());
+                ufcs_reply_bypass_source(request_mv[i]);
+                ufcs_reply(readback_uv[i]);
             }
             ufcs_reply(0);
         }
         assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+        assert(!battery.ufcs.source.mv && !battery.ufcs.source_started_ms);
         assert(!battery.ufcs.owns_pump && !mock_pump_active && !mock_watchdog_armed);
         if (scenario == HIGH_EXIT) {
             assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
@@ -313,7 +356,8 @@ test_ufcs_bypass_gauge(void)
         assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MA && set_value == 800);
         ufcs_reply(0);
         now = battery.ufcs.due_ms;
-        assert(battery_poll() && pending && query == ACE6_USB_VOLTAGE);
+        assert(battery_poll());
+        ufcs_reply_bypass_source(4980);
         ufcs_reply(4984000);
         assert(pending && query == ACE6_UFCS_ADSP_MOS);
         ufcs_reply(0);
@@ -342,10 +386,10 @@ test_ufcs_bypass_gauge(void)
         } else {
             if (scenario == DELAYED || scenario == PORT_REFRESH) {
                 mock_gauge_pending = false;
-                assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_PDO_VERIFY_VBUS);
+                assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_PDO_SOURCE_LOW);
                 assert(!pending && !set_pending && battery.ufcs.gauge_deadline_ms == gauge_deadline);
                 assert(battery_poll());
-                assert(pending && query == ACE6_USB_VOLTAGE && !set_pending);
+                ufcs_reply_bypass_source(4980);
                 ufcs_reply(4984000);
                 assert(pending && query == ACE6_UFCS_ADSP_MOS);
                 ufcs_reply(0);

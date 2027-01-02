@@ -21,7 +21,8 @@ static bool icc_active;
 static enum ace6_rpmh_bcm_result icc_acquire_result;
 static unsigned sc8517_fault_command, sc8517_write_count;
 static uint16_t sc8517_writes[16];
-static bool sc8517_trace, sc8517_stuck_on;
+static bool sc8517_trace;
+static uint8_t sc8517_off_readback;
 
 uint32_t
 ace6_rpmh_bcm_kbps(const char *name, uint64_t kbps, uint32_t divisor)
@@ -90,7 +91,7 @@ wr(vm_offset_t address, uint32_t value)
 		if (sc8517_write) {
 			assert(sc8517_write_count < sizeof(sc8517_writes) / sizeof(sc8517_writes[0]));
 			sc8517_writes[sc8517_write_count++] = value;
-			if (sc8517_stuck_on && (uint16_t)value == 0x7802) geni.dev.reg[2] |= 1;
+			if ((uint16_t)value == 0x7802) geni.dev.reg[2] = sc8517_off_readback;
 		}
 		return;
 	}
@@ -123,7 +124,8 @@ setup(void)
 	stop_requested = false;
 	icc_active = false;
 	icc_acquire_result = ACE6_RPMH_BCM_COMPLETED;
-	sc8517_trace = sc8517_stuck_on = false;
+	sc8517_trace = false;
+	sc8517_off_readback = SC8517_MOS_OFF;
 	sc8517_fault_command = sc8517_write_count = 0;
 	return (struct ace6_hub_i2c){
 		.gcc = { .name = "gcc", .base = ACE6_HUB_GCC_BASE },
@@ -230,11 +232,11 @@ test_sc8517_work_transitions(void)
 	const uint16_t start[] = { 0x3604, 0xd12c, 0xa315, 0x7a02, 0x7b02, 0x3604 };
 	assert(sc8517_write_count == 6 && !memcmp(sc8517_writes, start, sizeof(start)));
 	assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && sc8517_write_count == 6);
-	sc8517_stuck_on = true;
+	sc8517_off_readback = SC8517_MOS_PREPARE;
 	assert(ace6_sc8517_stop_work(&device.i2c, &owned) && owned);
 	assert(sc8517_write_count == 8 && geni.dev.reg[4] == SC8517_WATCHDOG_1S);
 	assert(geni.dev.reg[SC8517_CHARGE_MODE] == 0xa3);
-	sc8517_stuck_on = false;
+	sc8517_off_readback = SC8517_MOS_OFF;
 	/* The two readback commands follow PREPARE, OFF, the MOS read
 	 * and watchdog-off. A failed readback must keep ownership. */
 	sc8517_fault_command = geni.commands + 6;
