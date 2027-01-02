@@ -982,9 +982,10 @@ monitor_sample(uint64_t sampled_ms)
     return (struct ace6_ufcs_monitor_sample){
         .session = monitor_session, .sampled_ms = sampled_ms,
         .btb = { .started_ms = sampled_ms, .sampled_ms = sampled_ms, .valid = true },
-        .source = { .mv = 9600, .ma = 10950 }, .cell_min_mv = 3800,
+        .source = { .mv = 9600, .ma = 10950 },
+        .gauge = { .sampled_ms = sampled_ms, .cell_min_mv = 3800, .current_ua = 6000000, .pack_verified = true },
         .strategy_ma = 10950, .shell_temp_decic = 390,
-        .pack_verified = true, .gauge_safe = true, .connector_safe = true, .temperature_valid = true,
+        .gauge_safe = true, .connector_safe = true, .temperature_valid = true,
         .adsp_mos_off = true, .physical_mos_on = true,
     };
 }
@@ -1133,6 +1134,7 @@ test_ufcs_monitor(void)
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1499, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 10950 && monitor.impedance.next == 1);
     sample.sampled_ms = 1500;
+    sample.gauge.sampled_ms = 1500;
     sample.btb.started_ms = sample.btb.sampled_ms = 1500;
     assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 1500, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
     assert(ceiling == 6000 && monitor.impedance.next == 2);
@@ -1144,6 +1146,7 @@ test_ufcs_monitor(void)
     sample.source.ma = 5000; /* 400 mΩ */
     for (uint64_t ms = 2010; ms <= 7010; ms += 500) {
         sample.sampled_ms = ms;
+        sample.gauge.sampled_ms = ms;
         sample.btb.started_ms = sample.btb.sampled_ms = ms;
         assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling) ==
             ACE6_UFCS_MONITOR_LIMIT);
@@ -1152,6 +1155,7 @@ test_ufcs_monitor(void)
     sample.source.ma = 3000;
     for (uint64_t ms = 7510; ms <= 9010; ms += 500) {
         sample.sampled_ms = ms;
+        sample.gauge.sampled_ms = ms;
         sample.btb.started_ms = sample.btb.sampled_ms = ms;
         enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, ms, &ceiling);
         if (ms == 9010) {
@@ -1186,8 +1190,8 @@ test_ufcs_monitor_faults(void)
         case 6: sample.connector_safe = false; break;
         case 7: sample.adsp_mos_off = false; break;
         case 8: sample.physical_mos_on = false; break;
-        case 9: sample.pack_verified = false; break;
-        case 10: sample.cell_min_mv = 0; break;
+        case 9: sample.gauge.pack_verified = false; break;
+        case 10: sample.gauge.cell_min_mv = 0; break;
         case 11: sample.strategy_ma = 0; break;
         case 12: sample.source.ma = 0; break;
         case 13: sample.btb.valid = false; break;
@@ -1250,6 +1254,7 @@ test_ufcs_monitor_btb(void)
 
 #include "test-battery-ufcs-initial-cases.inc"
 #include "test-battery-ufcs-curve-cases.inc"
+#include "test-battery-ufcs-protection-cases.inc"
 
 int
 main(void)
@@ -1284,5 +1289,8 @@ main(void)
     test_ufcs_monitor();
     test_ufcs_monitor_faults();
     test_ufcs_monitor_btb();
+    test_ufcs_ibus_protection();
+    test_ufcs_ibat_protection();
+    test_ufcs_monitor_timeout();
     return 0;
 }

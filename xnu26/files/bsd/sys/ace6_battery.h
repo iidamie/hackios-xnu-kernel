@@ -56,7 +56,9 @@ struct ace6_battery_usb {
 enum { ACE6_CHARGE_CV_RECORD_SIZE = 28 };
 
 struct ace6_charge_gauge {
-	int32_t temperature_centi, cell_min_mv, cell_max_mv, soc, cycles, current_ua;
+	uint64_t sampled_ms;
+	int32_t temperature_centi, cell_min_mv, cell_max_mv, soc, cycles;
+	int32_t current_ua; /* Positive when the pack is charging. */
 	bool pack_verified;
 };
 

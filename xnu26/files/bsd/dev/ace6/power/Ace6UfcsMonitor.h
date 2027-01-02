@@ -2,10 +2,20 @@
 #ifndef ACE6_UFCS_MONITOR_H
 #define ACE6_UFCS_MONITOR_H
 
+#include <sys/ace6_battery.h>
 #include "../adsp/Ace6UfcsWire.h"
 #include "Ace6UfcsBtb.h"
 #include "Ace6UfcsControl.h"
 #include "Ace6UfcsTemperature.h"
+
+/* PLQ110 /oplus,ufcs_charge limits for OnePlus adapters in non-PLC BYPASS. */
+enum {
+	ACE6_UFCS_IBUS_OVER_MA = 12350, ACE6_UFCS_IBUS_OVER_SAMPLES = 4,
+	ACE6_UFCS_IBUS_OVER_LIMIT_MA = 2000,
+	ACE6_UFCS_IBAT_OVER_UA = 12350000, ACE6_UFCS_IBAT_DISCHARGE_UA = 2000000,
+	ACE6_UFCS_IBAT_CHECK_MS = 1000, ACE6_UFCS_IBAT_STOP_SAMPLES = 8,
+	ACE6_UFCS_TIMEOUT_MS = 19594 * 1000,
+};
 
 /* The worker must obtain each input independently. Source data and both MOS
  * reads must describe the current BYPASS session. The temperature vote comes
@@ -15,10 +25,11 @@ struct ace6_ufcs_monitor_sample {
 	struct ace6_ufcs_session_id session;
 	uint64_t sampled_ms;
 	struct ace6_ufcs_source_info source;
+	struct ace6_charge_gauge gauge;
 	struct ace6_ufcs_btb_sample btb;
-	int32_t cell_min_mv, shell_temp_decic;
+	int32_t shell_temp_decic;
 	uint32_t strategy_ma;
-	bool pack_verified, gauge_safe, connector_safe, temperature_valid;
+	bool gauge_safe, connector_safe, temperature_valid;
 	bool adsp_mos_off, physical_mos_on;
 };
 
@@ -27,9 +38,11 @@ struct ace6_ufcs_monitor {
 	struct ace6_ufcs_impedance impedance;
 	struct ace6_ufcs_temperature temperature;
 	struct ace6_ufcs_btb_window btb;
-	uint64_t armed_ms, source_ms;
+	uint64_t armed_ms, source_ms, ibus_sample_ms, ibat_check_ms;
 	uint32_t impedance_ma, temperature_ma;
+	unsigned ibus_over_samples, ibat_over_samples, ibat_discharge_samples;
 	bool active, sampled, stopping;
+	bool ibus_seen, ibus_limited, ibat_seen;
 };
 
 enum ace6_ufcs_monitor_action {
@@ -60,6 +73,35 @@ ace6_ufcs_monitor_stop(struct ace6_ufcs_monitor *monitor)
 	return ACE6_UFCS_MONITOR_STOP;
 }
 
+/* Reusing a poll's source or gauge snapshot cannot advance the counters. */
+static inline bool
+ace6_ufcs_monitor_check_current(struct ace6_ufcs_monitor *monitor, const struct ace6_ufcs_monitor_sample *sample)
+{
+	if (!monitor->ibus_seen || sample->sampled_ms > monitor->ibus_sample_ms) {
+		monitor->ibus_seen = true;
+		monitor->ibus_sample_ms = sample->sampled_ms;
+		if (!monitor->ibus_limited) {
+			monitor->ibus_over_samples = sample->source.ma > ACE6_UFCS_IBUS_OVER_MA ?
+			    monitor->ibus_over_samples + 1 : 0;
+			monitor->ibus_limited = monitor->ibus_over_samples >= ACE6_UFCS_IBUS_OVER_SAMPLES;
+		}
+	}
+
+	uint64_t gauge_ms = sample->gauge.sampled_ms;
+	if (monitor->ibat_seen && gauge_ms - monitor->ibat_check_ms < ACE6_UFCS_IBAT_CHECK_MS)
+		return true;
+	monitor->ibat_seen = true;
+	monitor->ibat_check_ms = gauge_ms;
+	/* SN28 reports positive current when charging. The stock Oplus gauge
+	 * topic uses the opposite sign. */
+	monitor->ibat_over_samples = sample->gauge.current_ua > ACE6_UFCS_IBAT_OVER_UA ?
+	    monitor->ibat_over_samples + 1 : 0;
+	monitor->ibat_discharge_samples = sample->gauge.current_ua < -ACE6_UFCS_IBAT_DISCHARGE_UA ?
+	    monitor->ibat_discharge_samples + 1 : 0;
+	return monitor->ibat_over_samples < ACE6_UFCS_IBAT_STOP_SAMPLES &&
+	    monitor->ibat_discharge_samples < ACE6_UFCS_IBAT_STOP_SAMPLES;
+}
+
 static inline enum ace6_ufcs_monitor_action
 ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
     const struct ace6_ufcs_monitor_sample *sample, uint64_t now, uint32_t *protection_ma)
@@ -69,16 +111,19 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 	/* SC8517 is the physical main pump. Both MOS observations must agree
 	 * with the current BYPASS session. */
 	if (monitor->stopping || !ace6_ufcs_same_session(monitor->session, sample->session) ||
-	    !sample->pack_verified || !sample->gauge_safe || !sample->connector_safe ||
+	    !sample->gauge.pack_verified || !sample->gauge_safe || !sample->connector_safe ||
 	    !sample->temperature_valid || !sample->adsp_mos_off || !sample->physical_mos_on ||
 	    !ace6_ufcs_btb_observe(&monitor->btb, &sample->btb, now) || monitor->btb.tripped ||
-	    sample->sampled_ms < monitor->armed_ms || sample->sampled_ms < monitor->source_ms || now < sample->sampled_ms ||
+	    sample->sampled_ms < monitor->armed_ms || sample->sampled_ms < monitor->ibus_sample_ms || now < sample->sampled_ms ||
 	    now - sample->sampled_ms > ACE6_UFCS_MONITOR_MS || !sample->source.mv || !sample->source.ma ||
-	    sample->cell_min_mv <= 0 || sample->cell_min_mv > ACE6_UFCS_TARGET_MV / 2)
+	    sample->gauge.sampled_ms < monitor->armed_ms || sample->gauge.sampled_ms < monitor->ibat_check_ms ||
+	    now < sample->gauge.sampled_ms || now - sample->gauge.sampled_ms > ACE6_UFCS_IBAT_CHECK_MS ||
+	    sample->gauge.cell_min_mv <= 0 || sample->gauge.cell_min_mv > ACE6_UFCS_TARGET_MV / 2 ||
+	    now - monitor->armed_ms >= ACE6_UFCS_TIMEOUT_MS || !ace6_ufcs_monitor_check_current(monitor, sample))
 		return ace6_ufcs_monitor_stop(monitor);
 
 	if (!monitor->sampled || sample->sampled_ms - monitor->source_ms >= ACE6_UFCS_MONITOR_MS) {
-		if (!ace6_ufcs_mos_vote(&monitor->impedance, &sample->source, sample->cell_min_mv,
+		if (!ace6_ufcs_mos_vote(&monitor->impedance, &sample->source, sample->gauge.cell_min_mv,
 		    &monitor->impedance_ma)) return ace6_ufcs_monitor_stop(monitor);
 		monitor->temperature_ma = ace6_ufcs_temperature_vote(&monitor->temperature, sample->shell_temp_decic);
 		monitor->source_ms = sample->sampled_ms;
@@ -87,6 +132,8 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 
 	*protection_ma = monitor->temperature_ma < monitor->impedance_ma ?
 	    monitor->temperature_ma : monitor->impedance_ma;
+	if (monitor->ibus_limited && *protection_ma > ACE6_UFCS_IBUS_OVER_LIMIT_MA)
+		*protection_ma = ACE6_UFCS_IBUS_OVER_LIMIT_MA;
 	return ACE6_UFCS_MONITOR_LIMIT;
 }
 

@@ -32,14 +32,14 @@ static _Atomic bool sn28_bus_safe = true;
 static LCK_GRP_DECLARE(sn28_sample_group, "ace6-sn28-sample");
 static LCK_MTX_DECLARE(sn28_sample_lock, &sn28_sample_group);
 static struct ace6_charge_gauge sn28_charge_sample;
-static uint64_t sn28_charge_ms;
 static bool sn28_charge_valid;
 
 bool
 ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms)
 {
 	lck_mtx_lock(&sn28_sample_lock);
-	bool fresh = sn28_charge_valid && now_ms >= sn28_charge_ms && now_ms - sn28_charge_ms < 6000;
+	uint64_t sampled_ms = sn28_charge_sample.sampled_ms;
+	bool fresh = sn28_charge_valid && now_ms >= sampled_ms && now_ms - sampled_ms < 6000;
 	if (fresh) *sample = sn28_charge_sample;
 	lck_mtx_unlock(&sn28_sample_lock);
 	return fresh;
@@ -53,8 +53,8 @@ sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at, boo
 	if (sample) {
 		uint64_t ns;
 		absolutetime_to_nanoseconds(sampled_at, &ns);
-		sn28_charge_ms = ns / NSEC_PER_MSEC;
 		sn28_charge_sample = (struct ace6_charge_gauge){
+			.sampled_ms = ns / NSEC_PER_MSEC,
 			.temperature_centi = sample->temperature_centi,
 			.cell_min_mv = sample->cell_mv[0] < sample->cell_mv[1] ?
 			    sample->cell_mv[0] : sample->cell_mv[1],
