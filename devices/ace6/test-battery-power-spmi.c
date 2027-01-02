@@ -101,6 +101,11 @@ main(void)
 	ace6_power_spmi_unmap(observer, ARB_V7_OBSERVER_SIZE);
 	ace6_power_spmi_unmap(writer, ARB_V7_WRITE_CHANNEL);
 
+	unsigned before = mappings;
+	assert(ace6_power_spmi_map(0x78d, &observer, NULL, &apid));
+	assert(observer == 0x0c440000 && apid == LEFT_NTC_APID && mappings == before + 3);
+	ace6_power_spmi_unmap(observer, ARB_V7_OBSERVER_SIZE);
+
 	reported_apids = GPIO_APID;
 	assert(ace6_power_spmi_map(ACE6_PM8550VS_J_GPIO6_PPID, &observer, &writer, &apid));
 	assert(observer == 0x0c440000 && writer == 0 && apid == GPIO_OTHER_OWNER_APID);

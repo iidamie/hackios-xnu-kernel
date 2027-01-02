@@ -143,8 +143,6 @@ test_codec(void)
 		{ ACE6_USB_INPUT_LIMIT, 0x32, 5, 1500000, 1500000 },
 		{ ACE6_USB_INPUT_LIMIT, 0x32, 5, 0, 0 },
 		{ ACE6_USB_INPUT_LIMIT, 0x32, 5, UINT32_MAX, ACE6_USB_ICL_RELEASED },
-		{ ACE6_USB_SUSPEND_PMIC, 0x32, 0x1d, 0, 0 },
-		{ ACE6_USB_SUSPEND_PMIC, 0x32, 0x1d, 1, 1 },
 		{ ACE6_BATT_FCC, 0x30, 10, 6500000, 6500000 },
 		{ ACE6_BATT_FV_RAW, 0x30, 8, 8900000, 8900000 },
 		{ ACE6_USB_CID, 0x32, 0x15, 1, 1 },
@@ -180,11 +178,6 @@ test_codec(void)
 	assert(present.value == 0);
 	make_reply(ACE6_USB_MOISTURE, 2, 0, no_input);
 	assert(ace6_battery_decode(ACE6_USB_MOISTURE, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
-	assert(present.value == 0);
-	make_reply(ACE6_USB_SUSPEND_PMIC, 2, 0, no_input);
-	assert(ace6_battery_decode(ACE6_USB_SUSPEND_PMIC, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);
-	make_reply(ACE6_USB_INPUT_LIMIT, 0, 0, no_input);
-	assert(ace6_battery_decode(ACE6_USB_SUSPEND_PMIC, no_input, sizeof(no_input), &present) == ACE6_BATT_UNMATCHED);
 	assert(present.value == 0);
 	make_reply(ACE6_BATT_CHG_EN, 2, 0, no_input);
 	assert(ace6_battery_decode(ACE6_BATT_CHG_EN, no_input, sizeof(no_input), &present) == ACE6_BATT_REJECTED);

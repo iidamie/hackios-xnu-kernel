@@ -26,6 +26,7 @@ preamble = r'''
 #include "dev/ace6/power/Ace6ChargeVotes.h"
 #include "dev/ace6/power/Ace6UfcsLimits.h"
 #include "dev/ace6/power/Ace6UfcsProvider.h"
+#include "dev/ace6/power/ace6_buck.h"
 #include "dev/ace6/power/Ace6Sn28Auth.h"
 #include "Sm8750SocInfo.h"
 #include "dev/ace6/power/Ace6SdpActuation.h"
@@ -44,6 +45,8 @@ static unsigned wakeups, sent, query, probes, ufcs_notices;
 static unsigned ufcs_refresh;
 static unsigned mock_ufcs_power_reports, mock_ufcs_power_report_ready;
 static bool mock_ufcs_power_ready;
+static uint8_t mock_buck_control;
+static int mock_buck_error;
 static bool mock_ufcs_detached, mock_ufcs_reverse;
 static struct ace6_ufcs_session_id mock_ufcs_session = { 1, 1 };
 static struct ace6_ufcs_pdo mock_pdo;
@@ -56,6 +59,14 @@ static unsigned mock_pump_stop_attempts;
 static struct ace6_ufcs_provider mock_provider;
 
 bool hakios_ace6_usb_dpdm_idle(void) { return !mock_usb_dpdm_busy; }
+
+int ace6_buck_input_control(uint8_t *value)
+{
+    if (mock_buck_error) return mock_buck_error;
+    *value = mock_buck_control;
+    return 0;
+}
+void ace6_buck_stop(void) {}
 
 int ace6_sc8517_read_enabled(bool *enabled)
 {

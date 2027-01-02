@@ -21,7 +21,7 @@ enum ace6_battery_query {
 	ACE6_USB_SUBTYPE, ACE6_USB_COLLAPSE, ACE6_BATT_UFCS_RUNNING,
 	ACE6_UFCS_PDOS, ACE6_UFCS_POWER_INFO, ACE6_UFCS_EMARK,
 	ACE6_UFCS_DEVICE_LOW, ACE6_UFCS_DEVICE_HIGH, ACE6_UFCS_SOURCE_LOW, ACE6_UFCS_SOURCE_HIGH,
-	ACE6_UFCS_ADSP_MOS, ACE6_USB_SUSPEND_PMIC,
+	ACE6_UFCS_ADSP_MOS,
 	ACE6_BATT_QUERY_COUNT,
 };
 enum ace6_battery_reply {
@@ -117,8 +117,6 @@ static const struct { uint32_t opcode, property; } ace6_battery_properties[] = {
 	[ACE6_UFCS_SOURCE_HIGH] = { 0x32, 0x3f },
 	/* Same-device oplus_chg_adsp_cp_get_work_status, USB_PPS_MOS_CTRL. */
 	[ACE6_UFCS_ADSP_MOS] = { 0x32, 0x27 },
-	/* Stock PLQ110 reads the USB input suspend state separately from ICL. */
-	[ACE6_USB_SUSPEND_PMIC] = { 0x32, 0x1d },
 };
 
 static inline uint32_t
@@ -304,7 +302,6 @@ ace6_battery_decode(unsigned query, const uint8_t *data, size_t size, struct ace
 	case ACE6_USB_MOISTURE:
 	case ACE6_BATT_UFCS_RUNNING:
 	case ACE6_UFCS_ADSP_MOS:
-	case ACE6_USB_SUSPEND_PMIC:
 		if (raw != 0 && raw != 1) return ACE6_BATT_REJECTED;
 		break;
 	case ACE6_USB_COLLAPSE:

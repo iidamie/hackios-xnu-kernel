@@ -26,6 +26,7 @@
     "bsd/dev/ace6/adsp/ace6_adsp_dma.c",
     "bsd/dev/ace6/adsp/ace6_adsp_sysmon.c",
     "bsd/dev/ace6/power/ace6_battery.c",
+    "bsd/dev/ace6/power/ace6_buck.c",
     "bsd/dev/ace6/power/ace6_sn28.c",
     "bsd/dev/ace6/power/ace6_power_i2c.c",
     "common/drivers/board/ace6/Sm8750SocInfo.c",

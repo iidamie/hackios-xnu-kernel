@@ -16,6 +16,7 @@
 #include "Ace6ChargeCv.h"
 #include "Ace6ChargeVotes.h"
 #include "Ace6UfcsLimits.h"
+#include "ace6_buck.h"
 #include "ace6_usbtemp.h"
 #include "ace6_usbdischg.h"
 #include "ace6_power_i2c.h"
@@ -97,8 +98,8 @@ enum battery_ufcs_phase {
 	BATT_UFCS_WAIT_VERIFY, BATT_UFCS_VERIFY,
 	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_WAIT_EMARK, BATT_UFCS_READ_EMARK,
 	BATT_UFCS_WAIT_POWER, BATT_UFCS_READ_POWER, BATT_UFCS_PROBE_VBUS,
-	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_WAIT_PDO_POWER,
-	BATT_UFCS_PDO_CHECK_MOISTURE, BATT_UFCS_PDO_SUSPEND_BUCK, BATT_UFCS_PDO_CHECK_SUSPEND,
+	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_PDO_CHECK_MOISTURE, BATT_UFCS_PDO_SUSPEND_BUCK,
+	BATT_UFCS_WAIT_PDO_POWER,
 	BATT_UFCS_PDO_REQUEST, BATT_UFCS_PDO_SOURCE_LOW, BATT_UFCS_PDO_SOURCE_HIGH,
 	BATT_UFCS_PDO_VERIFY_VBUS, BATT_UFCS_PDO_VERIFY_MOS, BATT_UFCS_EXIT_STOP_PUMP,
 	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP,
@@ -1076,6 +1077,7 @@ battery_stop(void)
 	/* A lost GLINK transport can end the worker without calling quiesce. */
 	battery_ufcs_stop_owned(battery_now_ms(), true);
 	ace6_adsp_pmic_stop();
+	if (battery.ufcs_initial_pdo) ace6_buck_stop();
 	if (battery.sdp_qualify) ace6_usbdischg_stop();
 	if (battery.sdp_qualify) ace6_usbtemp_stop();
 	if (battery.usb_only) {

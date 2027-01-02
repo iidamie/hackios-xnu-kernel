@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 
 static void
-ufcs_initial_ready(uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict)
+ufcs_initial_ready(uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict, bool early_power_ready)
 {
     const unsigned ready = ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY |
-        ACE6_UFCS_PDO_READY | ACE6_UFCS_POWER_READY;
+        ACE6_UFCS_PDO_READY | (early_power_ready ? ACE6_UFCS_POWER_READY : 0);
+    mock_buck_control = 0;
+    mock_buck_error = 0;
     ufcs_auth_start_mode(ready, 0x22d90000, ACE6_BATTERY_SN28_UFCS_INITIAL_PDO);
     assert(battery.ufcs_initial_pdo);
     ufcs_auth_verify();
@@ -21,25 +23,28 @@ ufcs_initial_ready(uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict)
     ufcs_reply(1);
     ufcs_read_probe_vbus();
     ufcs_reply(0);
-    assert(!pending && !set_pending && !battery.ufcs.owns_pump);
+    assert(!set_pending && !battery.ufcs.owns_pump);
 }
 
 static void
 test_ufcs_initial_pdo(void)
 {
-    enum { OK, DENIED, CABLE, WATER, SUSPEND_NOT_SET, SUSPEND_READ_ERROR, SUSPEND_REFRESH,
+    enum { OK, LATE_READY, NO_READY, DENIED, CABLE, WATER, BUCK_UNAVAILABLE,
+        SUSPEND_NOT_SET, SUSPEND_READ_ERROR, SUSPEND_REFRESH, SUSPEND_LOST,
         ICL_TIMEOUT, SET_REJECT, TEMPERATURE, ROLE_CHANGE,
         UNPLUG, REPLACED, RETURN, MISSING_SOURCE, EXCESS_SOURCE, INVALID_VBUS, PUMP_ACTIVE };
     for (unsigned scenario = OK; scenario <= PUMP_ACTIVE; scenario++) {
         ufcs_initial_ready(scenario == CABLE ? 700 : 12000,
-            scenario == DENIED ? ACE6_UFCS_DENIED : ACE6_UFCS_VERIFIED);
+            scenario == DENIED ? ACE6_UFCS_DENIED : ACE6_UFCS_VERIFIED,
+            scenario != LATE_READY && scenario != NO_READY);
         if (scenario == DENIED || scenario == CABLE) {
             assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !battery.ufcs.buck_suspend_queued);
             continue;
         }
-        assert(battery_poll() && pending && query == ACE6_USB_MOISTURE);
+        assert(pending && query == ACE6_USB_MOISTURE);
+        if (scenario == BUCK_UNAVAILABLE) mock_buck_error = ENODEV;
         ufcs_reply(scenario == WATER);
-        if (scenario == WATER) {
+        if (scenario == WATER || scenario == BUCK_UNAVAILABLE) {
             assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !battery.ufcs.buck_suspend_queued);
             continue;
         }
@@ -52,26 +57,46 @@ test_ufcs_initial_pdo(void)
             assert(battery.policy_stopped);
             continue;
         }
+        if (scenario != SUSPEND_NOT_SET) mock_buck_control = ACE6_BUCK_USB_SUSPEND;
+        if (scenario == SUSPEND_READ_ERROR) mock_buck_error = EIO;
+        if (scenario == SUSPEND_REFRESH) ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
         ufcs_reply(0);
-        assert(pending && query == ACE6_USB_SUSPEND_PMIC && !set_pending);
-        if (scenario == SUSPEND_READ_ERROR) {
-            reply_error = EPROTO;
-            assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
-            continue;
+        if (scenario == LATE_READY || scenario == NO_READY) {
+            assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_WAIT_PDO_POWER);
+            assert(battery_poll() && !set_pending);
+            if (scenario == NO_READY) {
+                now = battery.ufcs.deadline_ms;
+                assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
+                ufcs_complete_exit(true);
+                assert(battery.policy_stopped);
+                continue;
+            }
+            ufcs_notices |= ACE6_UFCS_POWER_READY;
+            assert(battery_poll());
         }
         if (scenario == SUSPEND_REFRESH) {
-            ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
-            ufcs_reply(1);
             assert(!set_pending && pending && query == ACE6_USB_IN_STATUS);
+            mock_buck_control = 0;
             ufcs_reply(1);
-            assert(!set_pending && pending && query == ACE6_USB_SUSPEND_PMIC);
         }
-        ufcs_reply(scenario == SUSPEND_NOT_SET || scenario == SUSPEND_REFRESH ? 0 : 1);
-        if (scenario == SUSPEND_NOT_SET || scenario == SUSPEND_REFRESH) {
-            assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending && battery.ufcs.pdo.phase == UFCS_PDO_IDLE);
+        if (scenario == SUSPEND_NOT_SET || scenario == SUSPEND_READ_ERROR || scenario == SUSPEND_REFRESH) {
+            assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
+            ufcs_complete_exit(true);
+            assert(battery.policy_stopped);
             continue;
         }
         assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 5000);
+        if (scenario == SUSPEND_LOST) {
+            mock_buck_control = 0;
+            assert(battery_poll() && set_pending && battery.ufcs.pdo.cancelled);
+            assert(set_control == ACE6_PMIC_UFCS_PDO_MV);
+            mock_buck_control = ACE6_BUCK_USB_SUSPEND;
+            ufcs_reply(0);
+            assert(!set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+            ufcs_complete_exit(true);
+            assert(battery.policy_stopped);
+            continue;
+        }
         if (scenario == ROLE_CHANGE || scenario == UNPLUG) {
             ufcs_refresh = scenario == ROLE_CHANGE ? ACE6_UFCS_REFRESH_ROLE : ACE6_UFCS_REFRESH_INPUT;
             ufcs_reply(0);
@@ -122,5 +147,5 @@ test_ufcs_initial_pdo(void)
             assert(battery.setting && !battery.set_update && battery.aicl_phase == BATT_AICL_IDLE);
         }
     }
-    puts("UFCS initial PDO: buck suspend, ordered SETs, readback, cancellation and requalified handoff passed");
+    puts("UFCS initial PDO: PMIH010X suspend, early/late readiness, ordered SETs, cancellation and handoff passed");
 }

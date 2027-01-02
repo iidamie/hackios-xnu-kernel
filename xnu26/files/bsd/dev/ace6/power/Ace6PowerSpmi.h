@@ -39,8 +39,10 @@ ace6_power_spmi_map(uint16_t ppid, vm_offset_t *observer, vm_offset_t *writer, u
 	if (channel < 0) return false;
 	*observer = ml_io_map_unmappable(ACE6_POWER_SPMI_OBSERVER, ARB_V7_OBSERVER_SIZE, VM_WIMG_IO);
 	if (!*observer) return false;
-	*writer = ours ? ml_io_map_unmappable(ACE6_POWER_SPMI_WRITER + ARB_V7_WRITE_CHANNEL * channel,
-	    ARB_V7_WRITE_CHANNEL, VM_WIMG_IO) : 0;
+	if (writer) {
+		*writer = ours ? ml_io_map_unmappable(ACE6_POWER_SPMI_WRITER + ARB_V7_WRITE_CHANNEL * channel,
+		    ARB_V7_WRITE_CHANNEL, VM_WIMG_IO) : 0;
+	}
 	*apid = (unsigned)channel;
 	return true;
 }
