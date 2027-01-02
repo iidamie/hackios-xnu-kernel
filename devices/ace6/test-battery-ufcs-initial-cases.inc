@@ -19,7 +19,7 @@ ufcs_initial_ready(unsigned profile, uint32_t cable_limit_ma, enum ace6_ufcs_ver
     mock_ufcs_word = UINT64_C(1) << 35 | UINT64_C(1100) << 16 | 1095;
     ufcs_reply(1);
     assert(pending && query == ACE6_UFCS_PDOS);
-    const unsigned max_mv = profile == ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE ? 11000 : 5000;
+    const unsigned max_mv = battery.ufcs_bypass_probe ? 11000 : 5000;
     mock_pdo = (struct ace6_ufcs_pdo){ 3300, max_mv, 500, 6000, 20, 50, 1 };
     ufcs_reply(1);
     ufcs_read_probe_vbus();

@@ -42,6 +42,9 @@ ufcs_auth_prepare_mode(bool armed_watchdog, unsigned battery_mode)
     ufcs_notices = 0;
     ufcs_refresh = 0;
     mock_ufcs_detached = mock_ufcs_reverse = false;
+    mock_pump_start_attempts = mock_pump_stop_attempts = 0;
+    mock_pump_stop_error = 0;
+    mock_revoke_pump_start = false;
     mock_watchdog_armed = armed_watchdog;
     mock_pump_active = false;
     mock_pump_error = 0;
@@ -1271,6 +1274,7 @@ test_ufcs_monitor_btb(void)
 }
 
 #include "test-battery-ufcs-initial-cases.inc"
+#include "test-battery-ufcs-pump-cases.inc"
 #include "test-battery-ufcs-curve-cases.inc"
 #include "test-battery-ufcs-protection-cases.inc"
 
@@ -1281,6 +1285,7 @@ main(void)
     test_ufcs_verified_capabilities();
     test_ufcs_initial_pdo();
     test_ufcs_bypass_probe();
+    test_ufcs_loaded_probe();
     test_ufcs_bypass_gauge();
     test_ufcs_bypass_before_voltage_write();
     test_ufcs_bypass_after_voltage_write();

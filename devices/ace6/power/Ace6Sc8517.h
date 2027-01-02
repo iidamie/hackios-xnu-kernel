@@ -126,13 +126,14 @@ ace6_sc8517_stop_work(struct hakios_geni_i2c *i2c, bool *owned)
  * establish genuine session authentication, exclusive ownership of the
  * suspended buck input, an eligible input rail and all protections. */
 static inline const char *
-ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
+ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned, bool (*eligible)(void))
 {
 	if (*owned) return "SC8517 work already owned";
 	bool idle;
 	const char *error = ace6_sc8517_read_idle_state(i2c, &idle);
 	if (error) return error;
 	if (!idle) return "SC8517 start without confirmed idle";
+	if (!eligible()) return "SC8517 start permission withdrawn";
 
 	*owned = true;
 	/* PLQ110 set_work_mode, followed by set_work_start. */
@@ -140,6 +141,7 @@ ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_DETECT, SC8517_LOOSE_DETECT);
 	if (!error) error = ace6_sc8517_set_charge_mode(i2c, SC8517_CHARGE_AUTO);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_PREPARE);
+	if (!error && !eligible()) error = "SC8517 work permission withdrawn";
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_ON);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_1S);
 	bool working;

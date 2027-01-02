@@ -65,9 +65,11 @@ power_i2c_wait_us(unsigned us)
 	return true;
 }
 
-/* Exactly one operation per hub claim. Shutdown is selected only by its owner. */
+enum sc8517_operation { SC8517_READ_MOS, SC8517_READ_IDLE, SC8517_READ_BYPASS, SC8517_START, SC8517_STOP };
+
+/* Exactly one operation per hub claim. Transitions are serialized with SN28. */
 static int
-power_i2c_sc8517(bool *status, bool *owned, bool check_idle)
+power_i2c_sc8517(enum sc8517_operation operation, bool *status, bool *owned, bool (*eligible)(void))
 {
 	const vm_offset_t sda = 0xf1ce000u, scl = 0xf1cf000u;
 	const vm_offset_t pin_page = trunc_page(sda);
@@ -85,20 +87,25 @@ power_i2c_sc8517(bool *status, bool *owned, bool check_idle)
 	};
 	int result = ENXIO;
 	bool restored = true;
-	bool readback;
+	bool readback = false;
 	if (pins && geni.gcc.base && geni.i2c.se.base) {
 		const char *error = ace6_hub_i2c_begin(&geni);
 		if (!error) {
-			if (owned) error = ace6_sc8517_stop_work(&geni.i2c, owned);
-			else if (check_idle) error = ace6_sc8517_read_idle_state(&geni.i2c, &readback);
-			else error = ace6_sc8517_read_work_status(&geni.i2c, &readback);
+			switch (operation) {
+			case SC8517_READ_MOS: error = ace6_sc8517_read_work_status(&geni.i2c, &readback); break;
+			case SC8517_READ_IDLE: error = ace6_sc8517_read_idle_state(&geni.i2c, &readback); break;
+			case SC8517_READ_BYPASS: error = ace6_sc8517_read_state(&geni.i2c, true, &readback); break;
+			case SC8517_START: error = ace6_sc8517_start_bypass(&geni.i2c, owned, eligible); break;
+			case SC8517_STOP: error = ace6_sc8517_stop_work(&geni.i2c, owned); break;
+			}
 		}
 		if (geni.i2c.se.saved && !ace6_hub_i2c_wait_complete(&geni) && !error)
 			error = "GENI idle timeout";
 		restored = ace6_hub_i2c_end(&geni);
 		result = (error || !restored) ? EIO : 0;
 		if (result) hakios_tl("ace6-battery: SC8517 %s error=%s restored=%u\n",
-		    owned ? "shutdown" : "readback", error ? error : "resource restoration", (unsigned)restored);
+		    operation == SC8517_START ? "start" : operation == SC8517_STOP ? "shutdown" : "readback",
+		    error ? error : "resource restoration", (unsigned)restored);
 	}
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
 	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, gcc_bytes);
@@ -111,18 +118,30 @@ power_i2c_sc8517(bool *status, bool *owned, bool check_idle)
 int
 ace6_sc8517_read_enabled(bool *enabled)
 {
-	return power_i2c_sc8517(enabled, NULL, false);
+	return power_i2c_sc8517(SC8517_READ_MOS, enabled, NULL, NULL);
 }
 
 int
 ace6_sc8517_read_idle(bool *idle)
 {
-	return power_i2c_sc8517(idle, NULL, true);
+	return power_i2c_sc8517(SC8517_READ_IDLE, idle, NULL, NULL);
+}
+
+int
+ace6_sc8517_read_bypass(bool *working)
+{
+	return power_i2c_sc8517(SC8517_READ_BYPASS, working, NULL, NULL);
+}
+
+int
+ace6_sc8517_start_owned(bool *owned, bool (*eligible)(void))
+{
+	return power_i2c_sc8517(SC8517_START, NULL, owned, eligible);
 }
 
 int
 ace6_sc8517_shutdown_owned(bool *owned)
 {
 	if (!*owned) return EPERM;
-	return power_i2c_sc8517(NULL, owned, false);
+	return power_i2c_sc8517(SC8517_STOP, NULL, owned, NULL);
 }

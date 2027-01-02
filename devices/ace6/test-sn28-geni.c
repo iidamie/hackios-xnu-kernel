@@ -224,6 +224,14 @@ test_sc8517(void)
 	restored();
 }
 
+static unsigned sc8517_eligible_checks, sc8517_revoke_at;
+
+static bool
+sc8517_eligible(void)
+{
+	return ++sc8517_eligible_checks != sc8517_revoke_at;
+}
+
 static void
 test_sc8517_work_transitions(void)
 {
@@ -235,18 +243,18 @@ test_sc8517_work_transitions(void)
 	assert(!ace6_hub_i2c_begin(&device));
 	bool owned = false;
 	assert(ace6_sc8517_stop_work(&device.i2c, &owned));
-	assert(ace6_sc8517_start_bypass(&device.i2c, &owned));
+	assert(ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible));
 	assert(!owned && !sc8517_write_count);
 
 	geni.dev.reg[2] = SC8517_MOS_OFF;
 	geni.dev.reg[SC8517_CHARGE_MODE] = 0xa0;
-	assert(ace6_sc8517_start_bypass(&device.i2c, &owned));
+	assert(ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible));
 	assert(!owned && !sc8517_write_count);
 	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
-	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned) && owned);
+	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible) && owned);
 	const uint16_t start[] = { 0x3604, 0xd12c, 0xa315, 0x7a02, 0x7b02, 0x3604 };
 	assert(sc8517_write_count == 6 && !memcmp(sc8517_writes, start, sizeof(start)));
-	assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && sc8517_write_count == 6);
+	assert(ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible) && sc8517_write_count == 6);
 	bool working;
 	assert(!ace6_sc8517_read_state(&device.i2c, true, &working) && working);
 	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
@@ -284,7 +292,7 @@ test_sc8517_work_transitions(void)
 		sc8517_trace = true;
 		sc8517_fault_command = command;
 		assert(!ace6_hub_i2c_begin(&device));
-		assert(ace6_sc8517_start_bypass(&device.i2c, &owned) && !owned);
+		assert(ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible) && !owned);
 		if (command <= 6) assert(!sc8517_write_count);
 		assert(geni.dev.reg[2] == SC8517_MOS_OFF && geni.dev.reg[4] == SC8517_WATCHDOG_OFF);
 		assert(geni.dev.reg[SC8517_CHARGE_MODE] == 0xa0);
@@ -298,7 +306,7 @@ test_sc8517_work_transitions(void)
 	geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
 	sc8517_trace = true;
 	assert(!ace6_hub_i2c_begin(&device));
-	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned) && owned);
+	assert(!ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible) && owned);
 	/* A fault while clearing AUTO after MOS-off must retain ownership. */
 	sc8517_fault_command = geni.commands + 10;
 	assert(ace6_sc8517_stop_work(&device.i2c, &owned) && owned);
@@ -308,6 +316,33 @@ test_sc8517_work_transitions(void)
 	assert(ace6_hub_i2c_end(&device));
 	restored();
 	puts("SC8517 BYPASS: watchdog, AUTO mode, failure rollback and shutdown ownership passed");
+}
+
+static void
+test_sc8517_start_permission(void)
+{
+	for (unsigned revoke_at = 1; revoke_at <= 2; revoke_at++) {
+		struct ace6_hub_i2c device = setup();
+		device.port = active_port = &sc8517_hub_port;
+		geni.dev.addr = SC8517_ADDRESS;
+		geni.dev.reg[SC8517_WORK] = SC8517_MOS_OFF;
+		geni.dev.reg[SC8517_CHARGE_MODE] = 0xa0;
+		geni.dev.reg[SC8517_WATCHDOG] = SC8517_WATCHDOG_OFF;
+		sc8517_trace = true;
+		sc8517_eligible_checks = 0;
+		sc8517_revoke_at = revoke_at;
+		bool owned = false, idle;
+		assert(!ace6_hub_i2c_begin(&device));
+		assert(ace6_sc8517_start_bypass(&device.i2c, &owned, sc8517_eligible));
+		assert(!owned && sc8517_eligible_checks == revoke_at);
+		assert(!ace6_sc8517_read_idle_state(&device.i2c, &idle) && idle);
+		const uint16_t cancelled[] = { 0x3604, 0xd12c, 0xa315, 0x7a02,
+		    0x7a02, 0x7802, 0x0604, 0xa015 };
+		if (revoke_at == 1) assert(!sc8517_write_count);
+		else assert(sc8517_write_count == 8 && !memcmp(sc8517_writes, cancelled, sizeof(cancelled)));
+		assert(ace6_hub_i2c_end(&device));
+	}
+	sc8517_revoke_at = 0;
 }
 
 static void
@@ -469,6 +504,7 @@ main(void)
 		assert((active_port == &sn28_hub_port ? gcc_votes : se8_votes) & (1u << active_port->bit));
 	test_sc8517();
 	test_sc8517_work_transitions();
+	test_sc8517_start_permission();
 	puts("SC8517 GENI 400 kHz, status reads, bus errors and shared clock restoration PASS");
 	puts("SN28 GENI register timing, full sample and resource lifecycle PASS");
 	return 0;

@@ -26,7 +26,7 @@ preamble = r'''
 #include "dev/ace6/power/Ace6ChargeVotes.h"
 #include "dev/ace6/power/Ace6UfcsLimits.h"
 #include "dev/ace6/power/Ace6UfcsProvider.h"
-#include "dev/ace6/power/Ace6UfcsTemperature.h"
+#include "dev/ace6/power/Ace6UfcsMonitor.h"
 #include "dev/ace6/power/ace6_buck.h"
 #include "dev/ace6/power/Ace6Sn28Auth.h"
 #include "Sm8750SocInfo.h"
@@ -56,7 +56,8 @@ static struct ace6_ufcs_btb_sample mock_btb;
 static bool mock_pump_active, mock_watchdog_armed;
 static bool mock_usb_dpdm_busy;
 static int mock_pump_error, mock_pump_stop_error;
-static unsigned mock_pump_stop_attempts;
+static unsigned mock_pump_start_attempts, mock_pump_stop_attempts;
+static bool mock_revoke_pump_start;
 static struct ace6_ufcs_provider mock_provider;
 
 bool hakios_ace6_usb_dpdm_idle(void) { return !mock_usb_dpdm_busy; }
@@ -83,12 +84,28 @@ int ace6_sc8517_read_idle(bool *idle)
     if (!error) *idle = !enabled;
     return error;
 }
+int ace6_sc8517_read_bypass(bool *working)
+{
+    if (mock_pump_error) return mock_pump_error;
+    *working = mock_pump_active && mock_watchdog_armed;
+    return 0;
+}
+int ace6_sc8517_start_owned(bool *owned, bool (*eligible)(void))
+{
+    assert(!*owned && !mock_pump_active && !mock_watchdog_armed);
+    ++mock_pump_start_attempts;
+    if (mock_revoke_pump_start) ufcs_notices |= ACE6_UFCS_STOP_PUMP;
+    if (!eligible()) return EPERM;
+    *owned = mock_pump_active = mock_watchdog_armed = true;
+    return 0;
+}
 int ace6_sc8517_shutdown_owned(bool *owned)
 {
     assert(*owned);
     ++mock_pump_stop_attempts;
     if (mock_pump_stop_error) return mock_pump_stop_error;
     mock_pump_active = false;
+    mock_watchdog_armed = false;
     *owned = false;
     return 0;
 }
@@ -437,7 +454,7 @@ test = Path(__file__).with_name('test-battery-pmic-cases.inc').read_text()
 def run_cases(cases):
     body = driver.read_text()
     for include in ('ace6_dcp_aicl.inc', 'ace6_qc2.inc', 'ace6_wired_protection.inc', 'ace6_qc2_exit.inc',
-                    'ace6_ufcs.inc'):
+                    'ace6_ufcs.inc', 'ace6_ufcs_pump.inc'):
         body = body.replace(f'#include "{include}"', driver.with_name(include).read_text())
     body = "\n".join(line for line in body.splitlines() if not line.startswith("#include"))
     with tempfile.TemporaryDirectory(prefix="ace6-battery-pmic-state-") as workspace:
