@@ -444,8 +444,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	bool check_sink = !exiting && !ufcs->foreign_session && !abort_probe &&
 	    (ufcs->phase > BATT_UFCS_CHECK_MOS ||
 	    (ufcs->phase == BATT_UFCS_CHECK_MOS && ufcs->response_ready && ufcs->response.value == 0));
-	if (check_sink || ufcs->phase == BATT_UFCS_EXIT) {
-		int error = battery_ufcs_check_input(now, &live, check_sink);
+	if (check_sink) {
+		int error = battery_ufcs_check_input(now, &live, true);
 		if (error == EAGAIN) {
 			/* A port recheck makes both words of the source sample stale.
 			 * Keep the original deadline when restarting on the same sink. */
@@ -932,6 +932,15 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		    ACE6_UFCS_DEVICE_LOW : ACE6_UFCS_DEVICE_HIGH, &live);
 		break;
 	case BATT_UFCS_EXIT:
+		/* The running reply can select EXIT in this iteration. Confirm
+		 * the port here so the first EXIT also uses a current input. */
+		error = battery_ufcs_check_input(now, &live, false);
+		if (error == EAGAIN) return 10;
+		if (error) return battery_ufcs_end(now, error);
+		/* The GET above may confirm a detach. EXIT belongs only to the
+		 * attachment that owned the interrupted transaction. */
+		if (!ace6_ufcs_same_session(ufcs->session, live))
+			return battery_ufcs_end(now, ECANCELED);
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_EXIT, 1, &live);
 		break;
 	case BATT_UFCS_PDO_CHECK_MOISTURE:

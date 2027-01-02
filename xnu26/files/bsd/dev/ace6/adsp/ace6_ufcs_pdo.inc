@@ -71,16 +71,21 @@ ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_ses
 		pdo->send_deadline = now_us() + PMIC_SET_TIMEOUT_US;
 	}
 	if (pdo->cancelled) return ECANCELED;
-	if (now_us() >= pdo->send_deadline) return ETIMEDOUT;
+	const uint64_t now = now_us();
+	if (now >= pdo->send_deadline) return ETIMEDOUT;
+	bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
+	struct ace6_ufcs_input_epoch live_epoch = { pmic.input_epoch, pmic.role_epoch };
+	bool stale = now / 1000 > valid_through_ms ||
+	    (epoch && !ace6_ufcs_same_input_epoch(*epoch, live_epoch));
+	if (pdo->phase == UFCS_PDO_SEND_CURRENT && (stale || (pdo->voltage_qualified &&
+	    (!epoch || !ace6_ufcs_same_input_epoch(pdo->voltage_epoch, live_epoch))))) return ECANCELED;
+
 	/* The owner must resolve a raw port notice before a further write. */
 	int input = pmic_ufcs_input_locked(true, NULL);
 	if (input) return input == EAGAIN ? EAGAIN : ECANCELED;
 	if (pdo->phase == UFCS_PDO_CONFIRM_CURRENT) return 0;
 
-	bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
-	struct ace6_ufcs_input_epoch live_epoch = { pmic.input_epoch, pmic.role_epoch };
-	if (voltage && (pdo->refresh_needed || now_us() / 1000 > valid_through_ms ||
-	    (epoch && !ace6_ufcs_same_input_epoch(*epoch, live_epoch)))) {
+	if (voltage && (pdo->refresh_needed || stale)) {
 		pdo->refresh_needed = true;
 		return ESTALE;
 	}
@@ -90,6 +95,10 @@ ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_ses
 	if (!ace6_pmic_encode_control(control, voltage ? pdo->request.mv : pdo->request.ma, wire)) return EINVAL;
 	int error = pmic_queue_request(control, wire, sizeof(wire), true);
 	if (error) return error;
+	if (voltage && epoch) {
+		pdo->voltage_epoch = *epoch;
+		pdo->voltage_qualified = true;
+	}
 	pdo->phase = voltage ? UFCS_PDO_WAIT_VOLTAGE_ACK : UFCS_PDO_WAIT_CURRENT_ACK;
 	return EAGAIN;
 }

@@ -7,6 +7,7 @@
 #include "Ace6UfcsBtb.h"
 #include "Ace6UfcsControl.h"
 #include "Ace6UfcsCurve.h"
+#include "Ace6UfcsFull.h"
 #include "Ace6UfcsTemperature.h"
 
 /* PLQ110 /oplus,ufcs_charge limits for OnePlus adapters in non-PLC BYPASS. */
@@ -21,15 +22,16 @@ enum {
 /* The worker must obtain each input independently. Source data and both MOS
  * reads must describe the current BYPASS session. The temperature vote comes
  * from the public charging layer's shell temperature, independently of the
- * gauge, connector and BTB protections. Its timestamp is the evaluation time
- * of the policy using fresh inputs, not the time of a later poll. A zero curve
- * vote requests exit. */
+ * gauge, connector and BTB protections. full_temperature describes the
+ * charger temperature policy at temperature_sampled_ms. A zero curve vote
+ * requests exit. */
 struct ace6_ufcs_monitor_sample {
 	struct ace6_ufcs_session_id session;
 	uint64_t sampled_ms, temperature_sampled_ms;
 	struct ace6_ufcs_source_info source;
 	struct ace6_charge_gauge gauge;
 	struct ace6_ufcs_btb_sample btb;
+	struct ace6_ufcs_full_temperature full_temperature;
 	int32_t shell_temp_decic;
 	uint32_t strategy_ma;
 	bool gauge_safe, connector_safe, temperature_valid;
@@ -40,6 +42,7 @@ struct ace6_ufcs_monitor {
 	struct ace6_ufcs_session_id session;
 	struct ace6_ufcs_impedance impedance;
 	struct ace6_ufcs_temperature temperature;
+	struct ace6_ufcs_full full;
 	struct ace6_ufcs_btb_window btb;
 	uint64_t armed_ms, source_ms, ibus_sample_ms, gauge_ms, ibat_check_ms, temperature_ms;
 	uint32_t impedance_ma, temperature_ma;
@@ -211,10 +214,19 @@ ace6_ufcs_monitor_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve
 	enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_protection(monitor, sample, now, &protection_ma);
 	if (action != ACE6_UFCS_MONITOR_LIMIT) return action;
 
-	const struct ace6_ufcs_curve_row *vote;
-	if (ace6_ufcs_curve_step(curve, sample->session, sample->gauge.cell_max_mv,
-	    sample->gauge.sampled_ms, &vote) != ACE6_UFCS_CURVE_ACTIVE || vote->vbus_mv != ACE6_UFCS_TARGET_MV)
+	if (sample->full_temperature.cool_decic <= 0 || sample->gauge.cell_max_mv < sample->gauge.cell_min_mv)
 		return ace6_ufcs_monitor_stop(monitor);
+	const struct ace6_ufcs_curve_row *vote;
+	enum ace6_ufcs_curve_result curve_result = ace6_ufcs_curve_step(curve, sample->session,
+	    sample->gauge.cell_max_mv, sample->gauge.sampled_ms, &vote);
+	if (curve_result == ACE6_UFCS_CURVE_EXIT) {
+		monitor->full.votes = sample->full_temperature.warm ? ACE6_UFCS_FULL_WARM_RECHECK :
+		    ace6_ufcs_full_voltage_vote(sample->shell_temp_decic);
+		monitor->full.switch_to_ffc = true;
+	}
+	if (curve_result != ACE6_UFCS_CURVE_ACTIVE || vote->vbus_mv != ACE6_UFCS_TARGET_MV ||
+	    ace6_ufcs_full_check(&monitor->full, sample->full_temperature, sample->shell_temp_decic,
+	    &sample->gauge, vote->last_gear)) return ace6_ufcs_monitor_stop(monitor);
 	if (wired_ceiling_ma < protection_ma) protection_ma = wired_ceiling_ma;
 	protection_ma = ace6_ufcs_source_ceiling_ma(caps, vote->vbus_mv, protection_ma);
 	if (protection_ma < ACE6_UFCS_CURRENT_MIN_MA) return ace6_ufcs_monitor_stop(monitor);

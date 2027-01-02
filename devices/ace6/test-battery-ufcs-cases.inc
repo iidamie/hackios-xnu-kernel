@@ -1283,6 +1283,7 @@ main(void)
     test_ufcs_bypass_probe();
     test_ufcs_bypass_gauge();
     test_ufcs_bypass_before_voltage_write();
+    test_ufcs_bypass_after_voltage_write();
     test_ufcs_usb_handoff();
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();
@@ -1312,6 +1313,8 @@ main(void)
     test_ufcs_ibus_protection();
     test_ufcs_ibat_protection();
     test_ufcs_gauge_regression_between_ibat_checks();
+    test_ufcs_full_voltage();
+    test_ufcs_full_low_current();
     test_ufcs_monitor_timeout();
     return 0;
 }

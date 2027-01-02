@@ -309,6 +309,7 @@ int ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value
     const struct ace6_ufcs_session_id *session)
 {
     if (!session || !ace6_ufcs_same_session(*session, mock_ufcs_session)) return ECANCELED;
+    if (control == ACE6_PMIC_UFCS_EXIT && (ufcs_refresh & ACE6_UFCS_REFRESH_INPUT)) return EAGAIN;
     int error = ace6_adsp_pmic_set(control, value);
     if (!error && (control == ACE6_PMIC_UFCS_START || control == ACE6_PMIC_UFCS_EXIT))
         mock_ufcs_power_ready = false;
@@ -403,13 +404,16 @@ int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct a
         pdo->phase = UFCS_PDO_SEND_CURRENT;
     }
     if (pdo->cancelled) return ECANCELED;
+    bool stale = now > valid_through_ms || (epoch && !ace6_ufcs_same_input_epoch(*epoch, mock_ufcs_epoch));
+    if (pdo->phase == UFCS_PDO_SEND_CURRENT && (stale || (pdo->voltage_qualified &&
+        (ufcs_refresh || !epoch || !ace6_ufcs_same_input_epoch(pdo->voltage_epoch, mock_ufcs_epoch)))))
+        return ECANCELED;
     int error = ace6_adsp_pmic_ufcs_input(&verified, true, NULL);
     if (error) return error;
     bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
     if (voltage) {
         if (now * 1000 >= pdo->send_deadline) return ETIMEDOUT;
-        if (pdo->refresh_needed || now > valid_through_ms ||
-            (epoch && !ace6_ufcs_same_input_epoch(*epoch, mock_ufcs_epoch))) {
+        if (pdo->refresh_needed || stale) {
             pdo->refresh_needed = true;
             return ESTALE;
         }
@@ -418,6 +422,10 @@ int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct a
     error = ace6_adsp_pmic_set(voltage ? ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA,
         voltage ? pdo->request.mv : pdo->request.ma);
     if (error) return error;
+    if (voltage && epoch) {
+        pdo->voltage_epoch = *epoch;
+        pdo->voltage_qualified = true;
+    }
     pdo->phase = voltage ? UFCS_PDO_WAIT_VOLTAGE_ACK : UFCS_PDO_WAIT_CURRENT_ACK;
     return EAGAIN;
 }

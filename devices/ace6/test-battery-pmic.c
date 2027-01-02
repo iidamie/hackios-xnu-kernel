@@ -895,6 +895,8 @@ main(void)
 	test_ufcs_pdo_sample_deadline();
 	test_ufcs_pdo_input_epoch();
 	test_ufcs_loaded_plan();
+	test_ufcs_full_cancels_current();
+	test_ufcs_pdo_partial_pair();
 	test_ufcs_pdo_failures();
 	test_ufcs_session_results();
 	test_ufcs_input_confirmation();

@@ -99,6 +99,103 @@ test_ufcs_gauge_regression_between_ibat_checks(void)
 }
 
 static void
+test_ufcs_full_voltage(void)
+{
+    static const struct {
+        int shell, edge, mv;
+        bool warm, last;
+        unsigned count, vote;
+    } cases[] = {
+        { 119, 120, 4570, false, false, 6, ACE6_UFCS_FULL_COOL_RECHECK },
+        { 120, 120, 4570, false, true, 6, ACE6_UFCS_FULL_COOL_RECHECK },
+        { 210, 120, 4570, false, true, 6, ACE6_UFCS_FULL_COOL_RECHECK },
+        { 211, 120, 4570, false, true, 6, ACE6_UFCS_FULL_DISABLE },
+        { 230, 120, 4580, false, false, 3, ACE6_UFCS_FULL_DISABLE },
+        { 450, 120, 4130, true, false, 6, ACE6_UFCS_FULL_WARM_RECHECK },
+        { 230, 120, 4570, false, false, 6, 0 },
+        { 450, 120, 4130, false, false, 6, 0 },
+        { 510, 120, 4580, false, false, 6, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct ace6_ufcs_full full = { 0 };
+        struct ace6_charge_gauge gauge = { .sampled_ms = 1000, .current_ua = 2000000 };
+        struct ace6_ufcs_full_temperature temp = { .cool_decic = cases[i].edge, .warm = cases[i].warm };
+        int shell = cases[i].shell;
+        for (unsigned j = 0; j < cases[i].count; j++) {
+            gauge.cell_max_mv = cases[i].mv;
+            assert(!ace6_ufcs_full_check(&full, temp, shell, &gauge, cases[i].last));
+            gauge.sampled_ms += ACE6_UFCS_MONITOR_MS;
+        }
+        gauge.cell_max_mv++;
+        for (unsigned j = 0; j < cases[i].count; j++) {
+            bool stop = cases[i].vote && j + 1 == cases[i].count;
+            assert(ace6_ufcs_full_check(&full, temp, shell, &gauge, cases[i].last) == stop);
+            assert(ace6_ufcs_full_check(&full, temp, shell, &gauge, cases[i].last) == stop);
+            gauge.sampled_ms++;
+            assert(ace6_ufcs_full_check(&full, temp, shell, &gauge, cases[i].last) == stop);
+            gauge.sampled_ms += ACE6_UFCS_MONITOR_MS - 1;
+        }
+        assert(full.votes == cases[i].vote);
+        assert(full.switch_to_ffc == (cases[i].vote && cases[i].vote != ACE6_UFCS_FULL_WARM_RECHECK));
+    }
+    struct ace6_ufcs_full full = { 0 };
+    struct ace6_ufcs_full_temperature temp = { .cool_decic = 120 };
+    struct ace6_charge_gauge gauge = { .sampled_ms = 1000, .cell_max_mv = 4581, .current_ua = 2000000 };
+    assert(!ace6_ufcs_full_check(&full, temp, 230, &gauge, true));
+    assert(full.normal_sw == 1 && full.normal_hw == 1);
+    gauge.sampled_ms += 500;
+    assert(!ace6_ufcs_full_check(&full, temp, 230, &gauge, false));
+    assert(full.normal_sw == 0 && full.normal_hw == 2);
+    gauge.sampled_ms += 500;
+    gauge.cell_max_mv = 4570;
+    assert(!ace6_ufcs_full_check(&full, temp, 230, &gauge, true));
+    assert(full.normal_sw == 0 && full.normal_hw == 0);
+    puts("UFCS voltage full: strict edges, last gear, cooldown/FFC, sample deduplication and resets passed");
+}
+
+static void
+test_ufcs_full_low_current(void)
+{
+    static const struct { int shell, ma, mv; } endpoints[] = {
+        { 49, 190, 4530 }, { 50, 500, 4570 }, { 120, 550, 4570 },
+        { 160, 600, 4570 }, { 210, 900, 4570 }, { 380, 1600, 4564 },
+    };
+    struct ace6_ufcs_full_temperature temp = { .cool_decic = 120 };
+    for (unsigned i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); i++) {
+        struct ace6_ufcs_full full = { 0 };
+        struct ace6_charge_gauge gauge = { .sampled_ms = 1000, .cell_max_mv = endpoints[i].mv };
+        int shell = endpoints[i].shell;
+        gauge.current_ua = endpoints[i].ma * 1000 + 1;
+        assert(!ace6_ufcs_full_check(&full, temp, shell, &gauge, false));
+        assert(full.low_current == 0);
+        gauge.sampled_ms += 500;
+        gauge.current_ua--;
+        gauge.cell_max_mv--;
+        assert(!ace6_ufcs_full_check(&full, temp, shell, &gauge, false));
+        assert(full.low_current == 0);
+        gauge.cell_max_mv++;
+        for (unsigned j = 0; j < 7; j++) {
+            gauge.sampled_ms += 500;
+            assert(ace6_ufcs_full_check(&full, temp, shell, &gauge, false) == (j == 6));
+            assert(full.low_current == j + 1);
+        }
+        assert(full.votes == ACE6_UFCS_FULL_DISABLE && full.switch_to_ffc);
+    }
+
+    struct ace6_ufcs_full full = { 0 };
+    struct ace6_charge_gauge gauge = { .sampled_ms = 1000, .current_ua = 750000, .cell_max_mv = 4550 };
+    const int shell[] = { 379, 380, 379, 380, 380, 440, 440 };
+    const unsigned band[] = { 4, 4, 4, 4, 5, 5, 6 };
+    const unsigned count[] = { 1, 2, 3, 4, 5, 6, 0 };
+    for (unsigned i = 0; i < sizeof(shell) / sizeof(shell[0]); i++) {
+        assert(!ace6_ufcs_full_check(&full, temp, shell[i], &gauge, false));
+        assert(full.low_band == band[i] && full.low_current == count[i]);
+        gauge.sampled_ms += 500;
+    }
+    puts("UFCS taper: paired inclusive edges, seven samples, band debounce and reset passed");
+}
+
+static void
 test_ufcs_monitor_timeout(void)
 {
     struct ace6_ufcs_monitor monitor = { 0 };

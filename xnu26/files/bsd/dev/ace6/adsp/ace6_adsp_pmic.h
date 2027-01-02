@@ -11,17 +11,18 @@ enum ace6_ufcs_pdo_phase {
 	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_CONFIRM_CURRENT, UFCS_PDO_FINISHED,
 };
 
+struct ace6_ufcs_input_epoch {
+	uint64_t input, role;
+};
+
 struct ace6_ufcs_pdo_transaction {
 	struct ace6_ufcs_session_id session;
 	struct ace6_ufcs_request request, acknowledged;
+	struct ace6_ufcs_input_epoch voltage_epoch;
 	uint64_t send_deadline; /* Absolute monotonic time in microseconds. */
 	enum ace6_ufcs_pdo_phase phase;
-	bool cancelled, refresh_needed;
+	bool cancelled, refresh_needed, voltage_qualified;
 	int result;
-};
-
-struct ace6_ufcs_input_epoch {
-	uint64_t input, role;
 };
 
 static inline bool
@@ -64,10 +65,10 @@ bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session)
  * last complete SET pair; rail and pump state require independent reads. */
 bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request);
-/* ESTALE is recoverable only before the first SET. Refresh the measurements
- * and replan within the original READY deadline. The epoch belongs to the
- * input/role qualification used for the measurements. Pass NULL and
- * UINT64_MAX for a first write independent of those measurements. */
+/* Both SETs require live protection. ESTALE before voltage permits a replan
+ * within the READY deadline. After voltage, expiry or an epoch change before
+ * the current SET requires exit after draining the voltage ACK. Pass NULL
+ * and UINT64_MAX for a pair independent of those measurements. */
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     uint32_t protection_ma, uint64_t valid_through_ms, const struct ace6_ufcs_input_epoch *epoch);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */

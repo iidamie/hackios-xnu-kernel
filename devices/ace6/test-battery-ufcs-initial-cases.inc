@@ -440,6 +440,56 @@ test_ufcs_bypass_before_voltage_write(void)
 }
 
 static void
+test_ufcs_bypass_after_voltage_write(void)
+{
+    for (unsigned refresh = 0; refresh < 2; refresh++) {
+        now += 1000;
+        ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
+        mock_gauge.cell_max_mv = 3887;
+        ufcs_reply(0);
+        mock_buck_control = ACE6_BUCK_USB_SUSPEND;
+        ufcs_reply(0);
+        ufcs_reply(0);
+        ufcs_reply(0);
+        now = battery.ufcs.due_ms;
+        assert(battery_poll());
+        ufcs_reply_bypass_source(4980);
+        ufcs_reply(4984000);
+        assert(pending && query == ACE6_UFCS_ADSP_MOS);
+        ufcs_reply(0);
+        ufcs_notices |= ACE6_UFCS_POWER_READY;
+        assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 7000);
+        if (refresh) {
+            ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+        } else {
+            now = battery.ufcs.pdo_valid_through_ms + 1;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+        }
+        assert(set_pending && !pending);
+        ufcs_reply(0);
+        assert(!set_pending && !pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+        assert(!mock_gauge_request && battery.ufcs.buck_suspend_queued && !battery.ufcs.owns_pump);
+        assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+        ufcs_reply(1);
+        if (refresh) {
+            assert(pending && query == ACE6_USB_IN_STATUS && !set_pending);
+            ufcs_reply(1);
+        }
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_EXIT);
+        ufcs_reply(0);
+        assert(pending && query == ACE6_BATT_UFCS_RUNNING);
+        ufcs_reply(0);
+        now = battery.ufcs.due_ms;
+        assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
+        ufcs_reply(0);
+        ufcs_reply_exit_input(1, 5000000);
+        assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_IDLE && !battery.ufcs.owns_session);
+        assert(battery.policy_stopped && !battery.ufcs.buck_suspend_queued);
+    }
+    puts("UFCS BYPASS: partial PDOs exit through verified 5 V handoff after expiry or input refresh");
+}
+
+static void
 test_ufcs_bypass_gauge(void)
 {
     enum { DELAYED, TIMEOUT, PORT_REFRESH, PORT_TIMEOUT, RETURN, DISCONNECT, UNAVAILABLE, WORKER_STOP };

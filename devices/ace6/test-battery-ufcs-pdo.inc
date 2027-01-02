@@ -228,14 +228,14 @@ test_ufcs_pdo_sample_deadline(void)
 			assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending);
 			ufcs_pdo_check_write(0x37, revised.mv);
 		}
-		/* A measurement deadline cannot abandon a pair after its first SET.
-		 * Live protection and cancellation still apply to both writes. */
+		/* Fresh telemetry can authorize the second SET in the same epoch. */
 		clock_us += 1000;
 		ufcs_pdo_reply(0x37, 0);
-		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0, NULL) == EAGAIN && pmic.pending);
+		uint64_t refreshed = clock_us / 1000;
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, refreshed, NULL) == EAGAIN && pmic.pending);
 		ufcs_pdo_check_write(0x38, 800);
 		ufcs_pdo_reply(0x38, 0);
-		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0, NULL) == 0 && !pmic.pending);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, refreshed, NULL) == 0 && !pmic.pending);
 		assert(pdo.acknowledged.mv == (scenario == AT_BOUNDARY ? proposal.mv : revised.mv));
 	}
 	puts("UFCS PDO: sampled first-write deadline, replanning and ready latch lifetime passed");
@@ -285,6 +285,48 @@ test_ufcs_pdo_input_epoch(void)
 }
 
 static void
+test_ufcs_pdo_partial_pair(void)
+{
+	enum { EXPIRED, INPUT_EPOCH, ROLE_EPOCH, REQUALIFIED, LOST_EPOCH };
+	for (unsigned scenario = EXPIRED; scenario <= LOST_EPOCH; scenario++) {
+		ufcs_pdo_test_open();
+		struct ace6_ufcs_session_id session = pmic_ufcs_session;
+		struct ace6_ufcs_input_epoch epoch;
+		assert(!ace6_adsp_pmic_ufcs_input_epoch(&session, &epoch));
+		struct ace6_ufcs_pdo_transaction pdo = {
+			.session = session, .phase = UFCS_PDO_FINISHED, .acknowledged = { 8200, 800 },
+		};
+		struct ace6_ufcs_request request = { 11000, 800 };
+		assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, request));
+		ufcs_pdo_notice(0x70);
+		uint64_t valid = clock_us / 1000 + 500;
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid, &epoch) == EAGAIN);
+		ufcs_pdo_check_write(0x37, 11000);
+		if (scenario == EXPIRED) clock_us = (valid + 1) * 1000;
+		if (scenario == INPUT_EPOCH || scenario == ROLE_EPOCH)
+			ufcs_pdo_notice(scenario == INPUT_EPOCH ? 0x57 : 0x7d);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid, &epoch) == EAGAIN && pmic.pending);
+		ufcs_pdo_reply(0x37, 0);
+		if (scenario == REQUALIFIED) {
+			available = false;
+			assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid, &epoch) == EAGAIN);
+			assert(pdo.phase == UFCS_PDO_SEND_CURRENT && !pmic.pending);
+			ufcs_pdo_notice(0x7d);
+			available = true;
+			assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+			assert(!ufcs_test_get(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE));
+			assert(!ace6_adsp_pmic_ufcs_input_epoch(&session, &epoch));
+		}
+		unsigned sent = sent_count;
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid,
+		    scenario == LOST_EPOCH ? NULL : &epoch) == ECANCELED);
+		assert(!pmic.pending && sent_count == sent && !pdo.acknowledged.mv);
+		assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, request));
+	}
+	puts("UFCS PDO: partial pairs drain voltage ACK and stop on stale data or port refresh");
+}
+
+static void
 test_ufcs_loaded_plan(void)
 {
 	ufcs_pdo_test_open();
@@ -298,6 +340,7 @@ test_ufcs_loaded_plan(void)
 		.gauge = { .sampled_ms = 1000, .cell_min_mv = 3880, .cell_max_mv = 3900,
 		    .current_ua = 800000, .pack_verified = true },
 		.btb = { .started_ms = 980, .sampled_ms = 990, .valid = true },
+		.full_temperature = { .cool_decic = 120 },
 		.shell_temp_decic = 230, .temperature_valid = true, .gauge_safe = true,
 		.connector_safe = true, .adsp_mos_off = true, .physical_mos_on = true,
 	};
@@ -354,6 +397,65 @@ test_ufcs_loaded_plan(void)
 	assert(!ace6_ufcs_monitor_finish_stop(&monitor, true, true, false));
 	assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
 	puts("UFCS loaded plan: curve, independent protection and real SET pair cancellation passed");
+}
+
+static void
+test_ufcs_full_cancels_current(void)
+{
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	struct ace6_ufcs_input_epoch epoch;
+	assert(!ace6_adsp_pmic_ufcs_input_epoch(&session, &epoch));
+	struct ace6_ufcs_monitor monitor = { 0 };
+	struct ace6_ufcs_curve curve;
+	struct ace6_ufcs_curve_start start = {
+		.ui_soc = 50, .allowed_soc = 90, .shell_decic = 230,
+		.highest_cell_mv = 4550, .shell_valid = true,
+	};
+	struct ace6_ufcs_pdo_transaction pdo = {
+		.session = session, .phase = UFCS_PDO_FINISHED, .acknowledged = { 11000, 1000 },
+	};
+	struct ace6_ufcs_loaded_plan plan;
+	for (unsigned i = 0; i < 7; i++) {
+		uint64_t now = 1000 + i * ACE6_UFCS_MONITOR_MS;
+		clock_us = now * 1000;
+		struct ace6_ufcs_monitor_sample sample = {
+			.session = session, .sampled_ms = now, .temperature_sampled_ms = now,
+			.source = { .mv = 9200, .ma = 1000 },
+			.gauge = { .sampled_ms = now, .cell_min_mv = 4540, .cell_max_mv = 4550,
+			    .current_ua = 750000, .pack_verified = true },
+			.btb = { .started_ms = now, .sampled_ms = now, .valid = true },
+			.full_temperature = { .cool_decic = 120 }, .shell_temp_decic = 230,
+			.temperature_valid = true, .gauge_safe = true, .connector_safe = true,
+			.adsp_mos_off = true, .physical_mos_on = true,
+		};
+		if (!i) {
+			assert(ace6_ufcs_monitor_begin(&monitor, session, session, ACE6_UFCS_VERIFIED, now, &sample.btb));
+			assert(ace6_ufcs_curve_begin(&curve, session, &start, now));
+		}
+		enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_plan(&monitor, &curve, &ufcs_pdo_test_caps,
+		    &sample, pdo.acknowledged, 10950, now, false, false, &plan);
+		if (i < 6) {
+			assert(action == ACE6_UFCS_MONITOR_ADJUST && monitor.full.low_current == i + 1);
+			if (i != 5) continue;
+			assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, plan.request));
+			ufcs_pdo_notice(0x70);
+			assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, plan.protection_ma,
+			    plan.valid_through_ms, &epoch) == EAGAIN);
+			ufcs_pdo_check_write(0x37, 11000);
+		} else {
+			assert(action == ACE6_UFCS_MONITOR_STOP && monitor.full.votes == ACE6_UFCS_FULL_DISABLE);
+			assert(monitor.full.switch_to_ffc && !plan.request.mv && !plan.protection_ma);
+			assert(ufcs_pdo_test_poll(&pdo, plan.protection_ma) == EAGAIN && pmic.pending);
+			ufcs_pdo_reply(0x37, 0);
+			unsigned sent = sent_count;
+			assert(ufcs_pdo_test_poll(&pdo, plan.protection_ma) == ECANCELED);
+			assert(!pmic.pending && sent_count == sent && !pdo.acknowledged.mv);
+			assert(!ace6_ufcs_monitor_finish_stop(&monitor, true, false, true));
+			assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+		}
+	}
+	puts("UFCS full: taper vote drains voltage ACK, cancels current and waits for pump off");
 }
 
 static void
