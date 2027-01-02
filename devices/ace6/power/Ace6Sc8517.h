@@ -12,8 +12,9 @@ static const struct ace6_hub_port sc8517_hub_port = {
 
 enum {
 	SC8517_ADDRESS = 0x69,
-	SC8517_WORK = 0x02, SC8517_WATCHDOG = 0x04, SC8517_DETECT = 0x2c,
+	SC8517_WORK = 0x02, SC8517_WATCHDOG = 0x04, SC8517_CHARGE_MODE = 0x15, SC8517_DETECT = 0x2c,
 	SC8517_WORK_BIT = 1,
+	SC8517_CHARGE_MODE_MASK = 3, SC8517_CHARGE_FIXED = 0, SC8517_CHARGE_AUTO = 3,
 	SC8517_MOS_PREPARE = 0x7a, SC8517_MOS_ON = 0x7b, SC8517_MOS_OFF = 0x78,
 	SC8517_WATCHDOG_1S = 0x36, SC8517_WATCHDOG_OFF = 0x06, SC8517_LOOSE_DETECT = 0xd1,
 };
@@ -43,6 +44,25 @@ ace6_sc8517_check_watchdog(struct hakios_geni_i2c *i2c, uint8_t expected)
 	return value == expected ? NULL : "SC8517 watchdog readback mismatch";
 }
 
+/* OnePlus couples AUTO mode to the wired suspend vote. The UFCS owner
+ * keeps its input suspended across start, work and verified shutdown. */
+static inline const char *
+ace6_sc8517_set_charge_mode(struct hakios_geni_i2c *i2c, uint8_t mode)
+{
+	uint8_t value;
+	const char *error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, SC8517_CHARGE_MODE, &value, 1);
+	if (error) return error;
+	uint8_t current = value & SC8517_CHARGE_MODE_MASK;
+	if (current == mode) return NULL;
+	if (current != SC8517_CHARGE_FIXED && current != SC8517_CHARGE_AUTO)
+		return "SC8517 unexpected charge mode";
+	value = (value & ~SC8517_CHARGE_MODE_MASK) | mode;
+	error = ace6_sc8517_write(i2c, SC8517_CHARGE_MODE, value);
+	if (!error) error = hakios_geni_i2c_read_reg(i2c, SC8517_ADDRESS, SC8517_CHARGE_MODE, &value, 1);
+	if (error) return error;
+	return (value & SC8517_CHARGE_MODE_MASK) == mode ? NULL : "SC8517 charge mode readback mismatch";
+}
+
 /* The caller serializes transitions, holds the I2C hub and owns the pump
  * from its first write until shutdown readback. The physical watchdog
  * stays armed if MOS-off cannot be established. */
@@ -59,14 +79,15 @@ ace6_sc8517_stop_work(struct hakios_geni_i2c *i2c, bool *owned)
 	if (enabled) return "SC8517 output still enabled";
 	error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_OFF);
 	if (!error) error = ace6_sc8517_check_watchdog(i2c, SC8517_WATCHDOG_OFF);
+	if (!error) error = ace6_sc8517_set_charge_mode(i2c, SC8517_CHARGE_FIXED);
 	if (error) return error;
 	*owned = false;
 	return prepare;
 }
 
 /* Low-level work transition for a qualified BYPASS path. Its caller must
- * establish genuine session authentication, an eligible input rail and
- * the protection prerequisites before entering here. */
+ * establish genuine session authentication, exclusive ownership of the
+ * suspended buck input, an eligible input rail and all protections. */
 static inline const char *
 ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
 {
@@ -80,6 +101,7 @@ ace6_sc8517_start_bypass(struct hakios_geni_i2c *i2c, bool *owned)
 	/* PLQ110 set_work_mode, followed by set_work_start. */
 	error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_1S);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_DETECT, SC8517_LOOSE_DETECT);
+	if (!error) error = ace6_sc8517_set_charge_mode(i2c, SC8517_CHARGE_AUTO);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_PREPARE);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WORK, SC8517_MOS_ON);
 	if (!error) error = ace6_sc8517_write(i2c, SC8517_WATCHDOG, SC8517_WATCHDOG_1S);
