@@ -1246,6 +1246,7 @@ test_ufcs_monitor_btb(void)
 }
 
 #include "test-battery-ufcs-initial-cases.inc"
+#include "test-battery-ufcs-curve-cases.inc"
 
 int
 main(void)
@@ -1272,6 +1273,10 @@ main(void)
     test_ufcs_bypass_tracking();
     test_ufcs_current_work();
     test_ufcs_temperature();
+    test_ufcs_curve_selection();
+    test_ufcs_curve_progression();
+    test_ufcs_curve_tail();
+    test_ufcs_curve_monitor_vote();
     test_ufcs_monitor();
     test_ufcs_monitor_faults();
     test_ufcs_monitor_btb();

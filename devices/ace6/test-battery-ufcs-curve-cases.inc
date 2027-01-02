@@ -1,0 +1,202 @@
+#include "dev/ace6/power/Ace6UfcsCurve.h"
+
+static struct ace6_ufcs_curve_start
+curve_start(void)
+{
+    return (struct ace6_ufcs_curve_start){
+        .ui_soc = 20, .allowed_soc = -1, .shell_decic = 230,
+        .highest_cell_mv = 4000, .shell_valid = true,
+    };
+}
+
+static void
+test_ufcs_curve_selection(void)
+{
+    static const int32_t soc_max[] = { 20, 35, 55, 75, 85, 90 };
+    static const int32_t temp_edges[] = { 0, 50, 120, 160, 210, 350, 440, 510 };
+    struct ace6_ufcs_curve curve;
+    struct ace6_ufcs_curve_start start = curve_start();
+    unsigned rows = 0;
+    unsigned timed_rows = 0;
+
+    for (unsigned soc = 0; soc < sizeof(soc_max) / sizeof(soc_max[0]); soc++) {
+        for (unsigned temp = 0; temp + 1 < sizeof(temp_edges) / sizeof(temp_edges[0]); temp++) {
+            const struct ace6_ufcs_curve_profile *profile = &ace6_ufcs_oplus_curve[soc][temp];
+            rows += profile->count;
+            start.ui_soc = soc_max[soc];
+            start.shell_decic = temp_edges[temp];
+            start.highest_cell_mv = profile->rows[0].cell_mv - 1;
+            assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+            assert(curve.profile == profile && curve.gear == 0);
+            start.ui_soc = soc ? soc_max[soc - 1] + 1 : 0;
+            start.shell_decic = temp_edges[temp + 1] - 1;
+            assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+            assert(curve.profile == profile);
+
+            unsigned gear = 0;
+            for (unsigned i = 0; i < profile->count; i++) {
+                const struct ace6_ufcs_curve_row *row = &profile->rows[i];
+                assert(row->vbus_mv == 11000 && row->ibus_ma > 0 && row->ibus_ma <= 10950);
+                assert(row->last_gear == (i + 1 == profile->count));
+                while (gear + 1 < profile->count && profile->rows[gear].cell_mv <= row->cell_mv)
+                    gear++;
+                start.highest_cell_mv = row->cell_mv;
+                assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+                assert(curve.gear == gear);
+            }
+
+            start.highest_cell_mv = profile->rows[0].cell_mv - 1;
+            assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+            uint64_t tick_ms = 0;
+            for (unsigned i = 0; i < profile->count; i++) {
+                const struct ace6_ufcs_curve_row *row = &profile->rows[i];
+                const struct ace6_ufcs_curve_row *vote;
+                int32_t cell_mv = row->cell_mv;
+                if (row->dwell_seconds) {
+                    timed_rows++;
+                    tick_ms += row->dwell_seconds * 1000;
+                } else {
+                    cell_mv++;
+                    assert(ace6_ufcs_curve_step(&curve, monitor_session, cell_mv,
+                        ACE6_UFCS_TAIL_NORMAL, tick_ms, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+                    tick_ms += 2500;
+                }
+                assert(ace6_ufcs_curve_step(&curve, monitor_session, cell_mv,
+                    ACE6_UFCS_TAIL_NORMAL, tick_ms, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+                assert(vote == row);
+                tick_ms += 4;
+                enum ace6_ufcs_curve_result result = ace6_ufcs_curve_step(&curve, monitor_session,
+                    cell_mv, ACE6_UFCS_TAIL_NORMAL, tick_ms, &vote);
+                assert(curve.gear == i + 1);
+                if (row->last_gear) {
+                    assert(result == ACE6_UFCS_CURVE_EXIT && !vote);
+                } else {
+                    assert(result == ACE6_UFCS_CURVE_ACTIVE && vote == row + 1);
+                }
+            }
+        }
+    }
+    assert(rows == 330);
+    assert(timed_rows == 18);
+
+    start = curve_start();
+    start.ui_soc = 91;
+    assert(!ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    start.allowed_soc = 90;
+    assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    assert(curve.profile == &ace6_ufcs_oplus_curve[5][4]);
+    start.ui_soc = 92;
+    assert(!ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    start = curve_start();
+    start.shell_decic = -1;
+    assert(!ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    start.shell_decic = 510;
+    assert(!ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    start.shell_decic = 350;
+    start.temp_region = 5;
+    assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    assert(curve.profile == &ace6_ufcs_oplus_curve[0][4]);
+    start.shell_valid = false;
+    assert(!ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+}
+
+static void
+test_ufcs_curve_progression(void)
+{
+    struct ace6_ufcs_curve curve;
+    struct ace6_ufcs_curve_start start = curve_start();
+    const struct ace6_ufcs_curve_row *vote;
+    assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4100, ACE6_UFCS_TAIL_NORMAL, 29999, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(vote->ibus_ma == 10950 && vote->cell_mv == 4100 && vote->dwell_seconds == 30);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4100, ACE6_UFCS_TAIL_NORMAL, 30000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.gear == 0);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4100, ACE6_UFCS_TAIL_NORMAL, 30004, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.gear == 1 && vote->ibus_ma == 10200 && vote->dwell_seconds == 180);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4121, ACE6_UFCS_TAIL_NORMAL, 30400, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4120, ACE6_UFCS_TAIL_NORMAL, 32800, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4121, ACE6_UFCS_TAIL_NORMAL, 32900, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4121, ACE6_UFCS_TAIL_NORMAL, 35400, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.gear == 1);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4121, ACE6_UFCS_TAIL_NORMAL, 35404, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.gear == 2 && vote->ibus_ma == 10000 && curve.deadline == 0);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4120, ACE6_UFCS_TAIL_NORMAL, 36000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.gear == 2);
+
+    const struct ace6_ufcs_session_id replacement = { .attachment = 9, .transport = monitor_session.transport };
+    assert(ace6_ufcs_curve_step(&curve, replacement, 4121, ACE6_UFCS_TAIL_NORMAL, 36004, &vote) == ACE6_UFCS_CURVE_INVALID);
+    assert(!vote && !curve.profile);
+    assert(ace6_ufcs_curve_begin(&curve, replacement, &start, 36004));
+    assert(curve.gear == 0 && !curve.over_deadline);
+    assert(ace6_ufcs_curve_step(&curve, replacement, 4121, ACE6_UFCS_TAIL_NORMAL, 36003, &vote) == ACE6_UFCS_CURVE_INVALID);
+    assert(!vote);
+}
+
+static void
+test_ufcs_curve_tail(void)
+{
+    struct ace6_ufcs_curve curve;
+    struct ace6_ufcs_curve_start start = curve_start();
+    const struct ace6_ufcs_curve_row *vote;
+    start.shell_decic = 440;
+    start.highest_cell_mv = 4130;
+    assert(ace6_ufcs_curve_begin(&curve, monitor_session, &start, 0));
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4131, ACE6_UFCS_TAIL_NORMAL, 10, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(vote->last_gear && vote->ibus_ma == 500);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4131, ACE6_UFCS_TAIL_CLIENT_PAUSE, 2000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.paused && !curve.over_deadline);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4131, ACE6_UFCS_TAIL_CLIENT_HOLD, 5000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(!curve.paused && !curve.over_deadline);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4131, ACE6_UFCS_TAIL_NORMAL, 6000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4131, ACE6_UFCS_TAIL_NORMAL, 8500, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4131, ACE6_UFCS_TAIL_NORMAL, 8504, &vote) == ACE6_UFCS_CURVE_EXIT);
+    assert(!vote);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4130, ACE6_UFCS_TAIL_NORMAL, 9000, &vote) == ACE6_UFCS_CURVE_EXIT);
+    assert(!vote);
+
+    /* The stock Ace 6 table has no timed last gear. Exercise the pause and
+     * resume bookkeeping independently with one timed tail row. */
+    const struct ace6_ufcs_curve_row timed_tail = { 11000, 4500, 800, 30, true };
+    const struct ace6_ufcs_curve_profile profile = { &timed_tail, 1 };
+    curve = (struct ace6_ufcs_curve){ .profile = &profile, .session = monitor_session };
+    ace6_ufcs_curve_arm(&curve, 0);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4300, ACE6_UFCS_TAIL_CLIENT_PAUSE, 10000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(curve.remaining == 5000 && !curve.deadline);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4300, ACE6_UFCS_TAIL_CLIENT_PAUSE, 40000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4300, ACE6_UFCS_TAIL_NORMAL, 41000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4300, ACE6_UFCS_TAIL_NORMAL, 61000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor_session, 4300, ACE6_UFCS_TAIL_NORMAL, 61004, &vote) == ACE6_UFCS_CURVE_EXIT);
+}
+
+static void
+test_ufcs_curve_monitor_vote(void)
+{
+    struct ace6_ufcs_curve curve;
+    struct ace6_ufcs_curve_start start = curve_start();
+    struct ace6_ufcs_monitor monitor = { 0 };
+    struct ace6_ufcs_monitor_sample sample = monitor_sample(1000);
+    const struct ace6_ufcs_curve_row *vote;
+    uint32_t ceiling;
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+    assert(ace6_ufcs_curve_begin(&curve, monitor.session, &start, 1000));
+    assert(ace6_ufcs_curve_step(&curve, monitor.session, 4000, ACE6_UFCS_TAIL_NORMAL, 1000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    sample.strategy_ma = vote->ibus_ma;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, vote->vbus_mv, 1000, &ceiling) == ACE6_UFCS_MONITOR_LIMIT);
+    assert(ceiling > 0 && ceiling <= vote->ibus_ma);
+    sample.connector_safe = false;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, vote->vbus_mv, 1000, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+    assert(!ceiling);
+    assert(ace6_ufcs_monitor_finish_stop(&monitor, true, true, true));
+    assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED, 1000, &sample.btb));
+    sample.connector_safe = true;
+    start.shell_decic = 440;
+    start.highest_cell_mv = 4131;
+    assert(ace6_ufcs_curve_begin(&curve, monitor.session, &start, 1000));
+    assert(ace6_ufcs_curve_step(&curve, monitor.session, 4131, ACE6_UFCS_TAIL_NORMAL, 1000, &vote) == ACE6_UFCS_CURVE_ACTIVE);
+    assert(ace6_ufcs_curve_step(&curve, monitor.session, 4131, ACE6_UFCS_TAIL_NORMAL, 3504, &vote) == ACE6_UFCS_CURVE_EXIT);
+    sample = monitor_sample(3504);
+    sample.strategy_ma = vote ? vote->ibus_ma : 0;
+    assert(ace6_ufcs_monitor_poll(&monitor, &monitor_caps, &sample, 11000, 3504, &ceiling) == ACE6_UFCS_MONITOR_STOP);
+    assert(!ceiling);
+    puts("UFCS curve: 42 stock profiles, gear timing, tail hold and independent stop passed");
+}
