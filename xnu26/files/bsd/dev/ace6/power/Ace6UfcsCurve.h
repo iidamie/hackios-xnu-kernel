@@ -19,12 +19,6 @@ struct ace6_ufcs_curve_profile {
 
 #include "Ace6UfcsCurveData.inc"
 
-enum ace6_ufcs_curve_tail {
-	ACE6_UFCS_TAIL_NORMAL,
-	ACE6_UFCS_TAIL_CLIENT_HOLD,
-	ACE6_UFCS_TAIL_CLIENT_PAUSE,
-};
-
 enum ace6_ufcs_curve_result {
 	ACE6_UFCS_CURVE_INVALID, ACE6_UFCS_CURVE_ACTIVE, ACE6_UFCS_CURVE_EXIT,
 };
@@ -40,8 +34,7 @@ struct ace6_ufcs_curve {
 	struct ace6_ufcs_session_id session;
 	const struct ace6_ufcs_curve_profile *profile;
 	unsigned gear;
-	uint64_t sample_ms, deadline, over_deadline, remaining;
-	bool paused;
+	uint64_t sample_ms, deadline, over_deadline;
 };
 
 enum { ACE6_UFCS_CURVE_TICK_MS = 4, ACE6_UFCS_CURVE_OVER_TICKS = 625 };
@@ -92,19 +85,17 @@ ace6_ufcs_curve_begin(struct ace6_ufcs_curve *curve, struct ace6_ufcs_session_id
 	return true;
 }
 
-/* Tail state is one coherent observation of the stock charging client. The
- * pause predicate includes ownership of the current vote. Keep the curve
- * vote separate from hardware protection and source limits. */
+/* All PLQ110 rows lack the stock CV flag. Last gear is reported until
+ * it advances past the table using the same conditions as any other gear. */
 static inline enum ace6_ufcs_curve_result
 ace6_ufcs_curve_step(struct ace6_ufcs_curve *curve, struct ace6_ufcs_session_id session,
-    int32_t highest_cell_mv, enum ace6_ufcs_curve_tail tail, uint64_t now_ms,
+    int32_t highest_cell_mv, uint64_t now_ms,
     const struct ace6_ufcs_curve_row **vote)
 {
 	*vote = 0;
 	if (!curve->profile || !ace6_ufcs_same_session(curve->session, session) ||
 	    now_ms < curve->sample_ms || highest_cell_mv <= 0 ||
-	    highest_cell_mv > ACE6_UFCS_TARGET_MV / 2 ||
-	    (unsigned)tail > ACE6_UFCS_TAIL_CLIENT_PAUSE) {
+	    highest_cell_mv > ACE6_UFCS_TARGET_MV / 2) {
 		*curve = (struct ace6_ufcs_curve){ 0 };
 		return ACE6_UFCS_CURVE_INVALID;
 	}
@@ -112,23 +103,13 @@ ace6_ufcs_curve_step(struct ace6_ufcs_curve *curve, struct ace6_ufcs_session_id 
 	if (curve->gear == curve->profile->count) return ACE6_UFCS_CURVE_EXIT;
 	const struct ace6_ufcs_curve_row *row = &curve->profile->rows[curve->gear];
 	uint64_t tick = now_ms / ACE6_UFCS_CURVE_TICK_MS;
-	bool pause = row->last_gear && tail == ACE6_UFCS_TAIL_CLIENT_PAUSE;
-	if (pause && !curve->paused) {
-		curve->remaining = curve->deadline > tick ? curve->deadline - tick : 0;
-		curve->deadline = 0;
-	}
-	if (!pause && curve->paused)
-		curve->deadline = curve->remaining ? tick + curve->remaining : 0;
-	curve->paused = pause;
-
-	if ((row->last_gear && tail != ACE6_UFCS_TAIL_NORMAL) || highest_cell_mv <= row->cell_mv) {
+	if (highest_cell_mv <= row->cell_mv) {
 		curve->over_deadline = 0;
 	} else if (!curve->over_deadline) {
 		curve->over_deadline = tick + ACE6_UFCS_CURVE_OVER_TICKS;
 	}
-	if ((!row->last_gear || tail == ACE6_UFCS_TAIL_NORMAL) &&
-	    ((curve->deadline && tick > curve->deadline) ||
-	    (curve->over_deadline && tick > curve->over_deadline))) {
+	if ((curve->deadline && tick > curve->deadline) ||
+	    (curve->over_deadline && tick > curve->over_deadline)) {
 		curve->gear++;
 		if (curve->gear == curve->profile->count) return ACE6_UFCS_CURVE_EXIT;
 		ace6_ufcs_curve_arm(curve, tick);

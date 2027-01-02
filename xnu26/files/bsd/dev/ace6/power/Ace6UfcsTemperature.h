@@ -4,6 +4,39 @@
 
 #include "Ace6UfcsLimits.h"
 
+struct ace6_ufcs_temperature_inputs {
+	int32_t gauge_decic, shell_back_mc;
+	int32_t stock_hot_decic, dynamic_warm_decic, bms_heat_compensation_decic;
+	bool gauge_valid, shell_back_valid;
+	bool wired_online, wireless_online, power_off_charging, high_reverse_charging;
+};
+
+/* OnePlus oplus_comm_check_shell_temp() for the PLQ110 series pack. The
+ * worker must supply physical readings and the current public thresholds
+ * from the same sample. This selection is independent of safety votes. */
+static inline bool
+ace6_ufcs_charge_temperature(const struct ace6_ufcs_temperature_inputs *inputs, int32_t *decic)
+{
+	*decic = 0;
+	if (!inputs->gauge_valid) return false;
+	int32_t gauge = inputs->gauge_decic;
+	int32_t shell = inputs->shell_back_mc / 100;
+	int64_t difference = (int64_t)shell - gauge;
+	int32_t temp = gauge;
+	if (inputs->shell_back_valid && !inputs->wireless_online && !inputs->power_off_charging &&
+	    (inputs->wired_online || inputs->high_reverse_charging) &&
+	    gauge > 320 && gauge < 600 && gauge < inputs->stock_hot_decic &&
+	    gauge <= inputs->dynamic_warm_decic && difference > -150 && difference < 150)
+		temp = shell;
+	if (temp < 250) {
+		int32_t adjusted;
+		if (__builtin_sub_overflow(temp, inputs->bms_heat_compensation_decic, &adjusted)) return false;
+		temp = adjusted;
+	}
+	*decic = temp;
+	return true;
+}
+
 struct ace6_ufcs_temperature {
 	int32_t last_decic;
 	unsigned band;

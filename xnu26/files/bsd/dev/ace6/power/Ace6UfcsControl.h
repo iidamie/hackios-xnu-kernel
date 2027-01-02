@@ -75,7 +75,8 @@ ace6_ufcs_bypass_track(const struct ace6_ufcs_caps *caps, int32_t highest_cell_m
 
 /* The stock non-PLC OnePlus path requests the board target after BYPASS
  * startup. Current follows the acknowledged PDO in 200 ms steps. The
- * independent hardware/protection ceiling still bounds every request. */
+ * stock LIMIT_FCL_VOTER permits leaving the 4 A preliminary impedance
+ * hold. The hardware/protection ceiling still bounds every request. */
 static inline uint32_t
 ace6_ufcs_oplus_next_current(uint32_t applied_ma, uint32_t target_ma,
     bool preliminary_impedance, bool fcl_active)

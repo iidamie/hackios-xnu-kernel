@@ -1042,6 +1042,7 @@ test_ufcs_current_work(void)
     assert(ace6_ufcs_monitor_begin(&monitor, monitor_session, monitor_session, ACE6_UFCS_VERIFIED,
         1000, &sample.btb));
     struct ace6_ufcs_request applied = { 11000, 800 }, request;
+    /* PLQ110 Android capture, with the fopbatt state at capture time unknown. */
     const struct { uint32_t target_ma, next_ma; } trace[] = {
         { 4000, 1000 }, { 4000, 1200 }, { 4000, 1400 }, { 4000, 1600 },
         { 500, 600 }, { 500, 500 }, { 750, 700 }, { 750, 750 }, { 750, 750 },
@@ -1088,11 +1089,13 @@ test_ufcs_current_work(void)
     assert(ace6_ufcs_oplus_next_current(6000, 3000, false, false) == 3500);
     assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 5000, 3279, true, false,
         &request) == ACE6_UFCS_CURRENT_ADJUST && request.ma == 3250);
+    assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 5000, 3279, true, true,
+        &request) == ACE6_UFCS_CURRENT_ADJUST && request.ma == 3250);
     assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 5000, 499, false, false,
         &request) == ACE6_UFCS_CURRENT_STOP);
     assert(ace6_ufcs_oplus_current_request(&monitor_caps, applied, 0, 10950, false, false,
         &request) == ACE6_UFCS_CURRENT_STOP);
-    puts("UFCS current work: stock PDO replay, curve stepping, hard derating and revoked session passed");
+    puts("UFCS current work: PLQ110 PDO replay, curve stepping, hard derating and revoked session passed");
 }
 
 static void
@@ -1276,6 +1279,7 @@ main(void)
     test_ufcs_curve_selection();
     test_ufcs_curve_progression();
     test_ufcs_curve_tail();
+    test_ufcs_charge_temperature();
     test_ufcs_curve_monitor_vote();
     test_ufcs_monitor();
     test_ufcs_monitor_faults();
