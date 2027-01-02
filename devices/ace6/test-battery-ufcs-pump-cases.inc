@@ -56,7 +56,7 @@ static void
 test_ufcs_loaded_probe(void)
 {
     enum { COMPLETE, ENTRY_TEMP, ENTRY_REVOKED, DENIED, GAUGE_LOST, HOT,
-        BUCK_LOST, ADSP_MOS, PHYSICAL_MOS, LOW_RAIL, OVER_CURRENT, MISSING_REPLY,
+        BUCK_LOST, ADSP_MOS, PHYSICAL_MOS, LOW_RAIL, OVERSHOOT, OVER_CURRENT, MISSING_REPLY,
         REPLACEMENT, SHUTDOWN_RETRY, CONNECTOR_TRIP };
     for (unsigned scenario = COMPLETE; scenario <= CONNECTOR_TRIP; scenario++) {
         if (scenario == DENIED) {
@@ -91,9 +91,15 @@ test_ufcs_loaded_probe(void)
             uint64_t deadline = battery.ufcs.pump_monitor.armed_ms + UFCS_PUMP_PROBE_MS;
             while (battery.ufcs.due_ms < deadline) {
                 ufcs_pump_sample_begin();
-                ufcs_pump_reply_source(8090, 800);
-                ufcs_reply(8010000);
+                /* battery-105 saw loaded PMIC VIN below the sum of the
+                 * two asynchronously sampled cells at positive IBAT. */
+                mock_gauge.cell_min_mv = 3967;
+                mock_gauge.cell_max_mv = 3970;
+                mock_gauge.current_ua = 307000;
+                ufcs_pump_reply_source(7830, 640);
+                ufcs_reply(7862000);
                 ufcs_reply(0);
+                assert(battery.ufcs.owns_pump && battery.ufcs.pump_monitor.sampled);
             }
             now = deadline;
             mock_btb.started_ms = mock_btb.sampled_ms = now;
@@ -122,9 +128,13 @@ test_ufcs_loaded_probe(void)
             if (scenario == OVER_CURRENT) {
                 ufcs_pump_reply_source(8090, 810);
                 assert(!pending && !set_pending);
-            } else if (scenario == ADSP_MOS || scenario == PHYSICAL_MOS || scenario == LOW_RAIL) {
+            } else if (scenario == ADSP_MOS || scenario == PHYSICAL_MOS ||
+                scenario == LOW_RAIL || scenario == OVERSHOOT) {
                 ufcs_pump_reply_source(8090, 800);
-                ufcs_reply(scenario == LOW_RAIL ? 7600000 : 8010000);
+                int32_t rail_uv = 8010000;
+                if (scenario == LOW_RAIL) rail_uv = 5500000;
+                if (scenario == OVERSHOOT) rail_uv = 8500001;
+                ufcs_reply(rail_uv);
                 if (scenario == PHYSICAL_MOS) mock_pump_active = false;
                 ufcs_reply(scenario == ADSP_MOS ? 1 : 0);
             } else {

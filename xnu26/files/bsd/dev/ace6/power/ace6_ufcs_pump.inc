@@ -115,14 +115,17 @@ battery_ufcs_sample_pump(void)
 	sample.temperature_valid = battery_ufcs_pump_temperature(&sample.gauge, &sample.shell_temp_decic);
 	sample.temperature_sampled_ms = sample.gauge.sampled_ms;
 	sample.gauge_safe = battery_ufcs_pump_gauge_safe(&sample.gauge);
-	/* In BYPASS, the load can pull VIN below the unloaded entry window.
-	 * A live rail must still exceed the dual-cell pack and stay near the
-	 * acknowledged setpoint. This tighter bound applies only to the
-	 * fixed-current qualification. */
-	if (sample.gauge_safe && (ufcs->pdo_vbus_uv / 1000 <=
-	    sample.gauge.cell_min_mv + sample.gauge.cell_max_mv ||
-	    ufcs->pdo_vbus_uv / 1000 > (int32_t)ufcs->pdo.acknowledged.mv + ACE6_UFCS_START_WINDOW_MV))
+	/* CP VIN is the PMIC wired VBUS reading. Once loaded, stock's MOS
+	 * impedance uses adapter voltage/current and the minimum cell, not
+	 * a comparison of independently sampled PMIC VIN and summed cells.
+	 * Keep the PMIC check for loss of the elevated rail and overshoot. */
+	if (ufcs->pdo_vbus_uv <= ACE6_UFCS_START_MAX_MV * 1000 ||
+	    ufcs->pdo_vbus_uv > (int32_t)(ufcs->pdo.acknowledged.mv + ACE6_UFCS_START_WINDOW_MV) * 1000) {
+		hakios_tl("ace6-battery: UFCS loaded rail outside bounds VBUS_uV=%d PDO_mV=%u "
+		    "cell_min_mV=%d cell_max_mV=%d\n", ufcs->pdo_vbus_uv, ufcs->pdo.acknowledged.mv,
+		    sample.gauge.cell_min_mv, sample.gauge.cell_max_mv);
 		return battery_ufcs_end(battery_now_ms(), ERANGE);
+	}
 	sample.connector_safe = battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe();
 	sample.btb = ace6_usbtemp_btb_snapshot();
 	if (!battery_ufcs_attachment_ok() || (ufcs->notices & ACE6_UFCS_STOP_PUMP) ||
@@ -134,8 +137,9 @@ battery_ufcs_sample_pump(void)
 	    ace6_ufcs_monitor_protection(&ufcs->pump_monitor, &sample, now, &ceiling) != ACE6_UFCS_MONITOR_LIMIT ||
 	    ceiling < ACE6_UFCS_START_MA) return battery_ufcs_end(now, EPERM);
 	hakios_tl("ace6-battery: UFCS SC8517 working VBUS_uV=%d source_mV=%u source_mA=%u "
-	    "pack_uA=%d gauge_centi=%d\n", ufcs->pdo_vbus_uv, sample.source.mv, sample.source.ma,
-	    sample.gauge.current_ua, sample.gauge.temperature_centi);
+	    "pack_uA=%d gauge_centi=%d cell_min_mV=%d cell_max_mV=%d limit_mA=%u\n",
+	    ufcs->pdo_vbus_uv, sample.source.mv, sample.source.ma, sample.gauge.current_ua,
+	    sample.gauge.temperature_centi, sample.gauge.cell_min_mv, sample.gauge.cell_max_mv, ceiling);
 	battery_ufcs_begin_source(ufcs->source_started_ms + ACE6_UFCS_MONITOR_MS);
 	return 10;
 }
