@@ -13,7 +13,7 @@ enum ace6_ufcs_pdo_phase {
 
 struct ace6_ufcs_pdo_transaction {
 	struct ace6_ufcs_session_id session;
-	struct ace6_ufcs_request request;
+	struct ace6_ufcs_request request, acknowledged;
 	uint64_t send_deadline;
 	enum ace6_ufcs_pdo_phase phase;
 	bool cancelled;
@@ -49,9 +49,11 @@ unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session);
 /* Read the current session's 0x70 latch without consuming it. */
 bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session);
 /* Only the battery worker owns the transaction. It must confirm buck input
- * suspend before starting and drain a pending ACK even when revoking access. */
-bool ace6_adsp_pmic_ufcs_start_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    const struct ace6_ufcs_caps *caps, uint32_t mv);
+ * suspend and, for loaded requests, physical pump ownership and protections.
+ * Drain a pending ACK on cancellation. The acknowledged pair describes the
+ * last complete SET pair; rail and pump state require independent reads. */
+bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request);
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     uint32_t protection_ma);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */

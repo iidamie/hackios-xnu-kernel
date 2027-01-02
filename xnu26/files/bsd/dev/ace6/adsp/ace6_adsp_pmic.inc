@@ -218,6 +218,10 @@ pmic_receive(uint16_t command, uint32_t id, uint32_t position, uint32_t chunk, u
 				    ace6_battery_decode(pmic.pending_id, frame->data, total, &pmic.sample);
 			} else if (now_us() < pmic.set_deadline) {
 				pmic.reply = ace6_pmic_decode_control(pmic.pending_id, frame->data, total);
+				/* End the pair's ready window at the wire ACK. Later
+				 * notices in the RX queue belong to the next pair. */
+				if (pmic.reply == ACE6_BATT_VALUE && pmic.pending_id == ACE6_PMIC_UFCS_PDO_MA)
+					pmic.ufcs_notices &= ~ACE6_UFCS_POWER_READY;
 			}
 		}
 		total = 0;

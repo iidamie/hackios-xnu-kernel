@@ -54,12 +54,12 @@ static const struct ace6_ufcs_caps ufcs_pdo_test_caps = {
 	.emark = UINT64_C(2) << 40 | UINT64_C(6) << 32 | UINT64_C(1100) << 16 | UINT64_C(1200),
 };
 
-static const struct ace6_ufcs_request ufcs_pdo_test_pair = { 8200, 800 };
+static const struct ace6_ufcs_request ufcs_pdo_test_initial = { 5000, 800 };
 
 static int
 ufcs_pdo_test_poll(struct ace6_ufcs_pdo_transaction *pdo, uint32_t protection_ma)
 {
-	return ufcs_pdo_poll(pdo, pdo->session, ACE6_UFCS_VERIFIED, protection_ma);
+	return ace6_adsp_pmic_ufcs_poll_pdo(pdo, pdo->session, protection_ma);
 }
 
 static void
@@ -68,15 +68,14 @@ test_ufcs_pdo_transaction(void)
 	ufcs_pdo_test_open();
 	struct ace6_ufcs_pdo_transaction pdo = { 0 };
 	struct ace6_ufcs_session_id session = pmic_ufcs_session;
-	assert(!ace6_adsp_pmic_ufcs_start_pdo(&pdo, session, &ufcs_pdo_test_caps, 8200));
-	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_DENIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
-	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps,
-	    (struct ace6_ufcs_request){ 8210, 800 }));
-	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps,
-	    (struct ace6_ufcs_request){ 8200, 801 }));
+	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps,
+	    (struct ace6_ufcs_request){ 8200, 800 }));
+	pmic.verified_session = (struct ace6_ufcs_session_id){ 0 };
+	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, ufcs_pdo_test_initial));
+	pmic.verified_session = session;
 	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_PDO_MV, 8200) == EOPNOTSUPP);
 	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_PDO_MA, 800, &session) == EOPNOTSUPP);
-	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, ufcs_pdo_test_initial));
 	ufcs_pdo_notice(0x74);
 	ufcs_pdo_notice(0x75);
 	assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
@@ -94,7 +93,7 @@ test_ufcs_pdo_transaction(void)
 	assert(!ace6_adsp_pmic_result_in_session(&sample, &session) && sample.value == 1);
 	available = true;
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
-	ufcs_pdo_check_write(0x37, 8200);
+	ufcs_pdo_check_write(0x37, 5000);
 	ufcs_pdo_reply(0x38, 0);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
 	ufcs_pdo_reply(0x37, 0);
@@ -105,14 +104,86 @@ test_ufcs_pdo_transaction(void)
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_CURRENT_ACK);
 	ufcs_pdo_reply(0x38, 0);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == 0 && !pmic.pending);
+	assert(pdo.acknowledged.mv == 5000 && pdo.acknowledged.ma == 800);
 	assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
 
-	assert(ace6_adsp_pmic_ufcs_start_pdo(&pdo, session, &ufcs_pdo_test_caps, 8300));
+	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps,
+	    (struct ace6_ufcs_request){ 8210, 800 }));
+	assert(pdo.phase == UFCS_PDO_FINISHED && pdo.acknowledged.mv == 5000);
+	assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps,
+	    (struct ace6_ufcs_request){ 8300, 800 }));
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
 	ufcs_pdo_notice(0x70);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
 	ufcs_pdo_check_write(0x37, 8300);
 	puts("UFCS PDO: fresh power-ready, serialized voltage/current and independent ACKs passed");
+}
+
+static void
+test_ufcs_pdo_loaded(void)
+{
+	static const struct ace6_ufcs_request stock[] = {
+		{ 5000, 800 }, { 7000, 800 }, { 8000, 800 }, { 8100, 800 }, { 8200, 800 },
+		{ 11000, 800 }, { 11000, 1000 }, { 11000, 1200 }, { 11000, 1400 }, { 11000, 1600 },
+		{ 11000, 600 }, { 11000, 500 },
+	};
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_pdo_transaction pdo = { 0 };
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	for (unsigned i = 0; i < sizeof(stock) / sizeof(stock[0]); i++) {
+		struct ace6_ufcs_request previous = pdo.acknowledged;
+		if (previous.mv != 11000) {
+			assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps,
+			    (struct ace6_ufcs_request){ 11000, 1000 }));
+		}
+		assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, stock[i]));
+		if (i != 7) {
+			assert(ufcs_pdo_test_poll(&pdo, stock[i].ma) == EAGAIN && !pmic.pending);
+			ufcs_pdo_notice(0x70);
+		} else {
+			assert(ace6_adsp_pmic_ufcs_power_ready(&session));
+		}
+		assert(ufcs_pdo_test_poll(&pdo, stock[i].ma) == EAGAIN);
+		ufcs_pdo_check_write(0x37, stock[i].mv);
+		ufcs_pdo_reply(0x37, 0);
+		assert(ufcs_pdo_test_poll(&pdo, stock[i].ma) == EAGAIN);
+		ufcs_pdo_check_write(0x38, stock[i].ma);
+		assert(pdo.acknowledged.mv == previous.mv && pdo.acknowledged.ma == previous.ma);
+		if (i == 6) ufcs_pdo_notice(0x57);
+		ufcs_pdo_reply(0x38, 0);
+		if (i == 6) {
+			/* The next ready can be queued behind the ACK before the
+			 * worker consumes it or confirms the refreshed port. */
+			assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
+			ufcs_pdo_notice(0x70);
+			assert(ufcs_pdo_test_poll(&pdo, stock[i].ma) == EAGAIN && !pmic.pending);
+			assert(pdo.phase == UFCS_PDO_CONFIRM_CURRENT && pdo.acknowledged.ma == previous.ma);
+			assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+			available = true;
+		}
+		assert(ufcs_pdo_test_poll(&pdo, stock[i].ma) == 0);
+		assert(pdo.acknowledged.mv == stock[i].mv && pdo.acknowledged.ma == stock[i].ma);
+	}
+
+	static const struct ace6_ufcs_request invalid[] = {
+		{ 8300, 800 }, { 11000, 499 }, { 11000, 801 }, { 11000, 11000 }, { 11020, 800 },
+	};
+	for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, invalid[i]));
+		assert(pdo.phase == UFCS_PDO_FINISHED && pdo.acknowledged.mv == 11000 && pdo.acknowledged.ma == 500);
+	}
+	struct ace6_ufcs_request next = { 11000, 700 };
+	assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, next));
+	ufcs_pdo_notice(0x70);
+	assert(ufcs_pdo_test_poll(&pdo, 700) == EAGAIN);
+	ufcs_pdo_check_write(0x37, 11000);
+	assert(ufcs_pdo_test_poll(&pdo, 600) == EAGAIN && pdo.cancelled);
+	ufcs_pdo_reply(0x37, 0);
+	assert(ufcs_pdo_test_poll(&pdo, 700) == ECANCELED && !pmic.pending);
+	assert(!pdo.acknowledged.mv && !pdo.acknowledged.ma);
+	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, next));
+	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, ufcs_pdo_test_initial));
+	puts("UFCS loaded PDO: stock current sequence, readback boundary, rejected requests and protection revocation passed");
 }
 
 static void
@@ -125,8 +196,7 @@ test_ufcs_pdo_failures(void)
 			if (stage == WAIT_READY && scenario == REJECT) continue;
 			ufcs_pdo_test_open();
 			struct ace6_ufcs_pdo_transaction pdo = { 0 };
-			assert(ufcs_pdo_begin(&pdo, pmic_ufcs_session, ACE6_UFCS_VERIFIED,
-			    &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+			assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, pmic_ufcs_session, &ufcs_pdo_test_caps, ufcs_pdo_test_initial));
 			uint32_t property = 0x37;
 			if (stage != WAIT_READY) {
 				ufcs_pdo_notice(0x70);
@@ -139,7 +209,6 @@ test_ufcs_pdo_failures(void)
 			}
 			int expected = ECANCELED;
 			uint32_t ceiling_ma = 800;
-			enum ace6_ufcs_verdict verdict = ACE6_UFCS_VERIFIED;
 			if (scenario == TIMEOUT) {
 				clock_us += stage == WAIT_READY ? UFCS_PDO_READY_TIMEOUT_US : PMIC_SET_TIMEOUT_US;
 				expected = ETIMEDOUT;
@@ -163,7 +232,7 @@ test_ufcs_pdo_failures(void)
 				assert(pmic.pending_id == ACE6_PMIC_SET_ICL_UA);
 				continue;
 			} else if (scenario == REVOKE) {
-				verdict = ACE6_UFCS_NO_VERDICT;
+				pmic.verified_session = (struct ace6_ufcs_session_id){ 0 };
 				if (stage != WAIT_READY) ufcs_pdo_reply(property, 0);
 			} else if (stage != WAIT_READY) {
 				/* A recovered ceiling cannot reauthorize this pair. */
@@ -172,7 +241,7 @@ test_ufcs_pdo_failures(void)
 			} else {
 				ceiling_ma = 799;
 			}
-			assert(ufcs_pdo_poll(&pdo, pdo.session, verdict, ceiling_ma) == expected);
+			assert(ufcs_pdo_test_poll(&pdo, ceiling_ma) == expected);
 			assert(ufcs_pdo_test_poll(&pdo, 800) == expected && !pmic.pending);
 			assert(pmic.closing == (scenario == TIMEOUT && stage != WAIT_READY));
 		}
@@ -182,7 +251,7 @@ test_ufcs_pdo_failures(void)
 	 * The terminal failure allows the owner to issue EXIT on this session. */
 	ufcs_pdo_test_open();
 	struct ace6_ufcs_pdo_transaction pdo = { 0 };
-	assert(ufcs_pdo_begin(&pdo, pmic_ufcs_session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, pmic_ufcs_session, &ufcs_pdo_test_caps, ufcs_pdo_test_initial));
 	ufcs_pdo_notice(0x70);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN);
 	ufcs_pdo_reply(0x37, 0);
