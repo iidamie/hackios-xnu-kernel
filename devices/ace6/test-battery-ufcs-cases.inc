@@ -311,6 +311,11 @@ ufcs_complete_exit(bool owns_attachment)
     assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
     ufcs_reply(0);
     ufcs_reply_exit_input(1, 5000000);
+    if (battery.ufcs.sm_period_owned) {
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_SM_PERIOD && set_value == ACE6_UFCS_SM_DEFAULT_MS);
+        ufcs_reply(0);
+        ufcs_reply_exit_input(1, 5000000);
+    }
     assert(!set_pending);
     assert(!battery.ufcs.owns_session && battery.ufcs.phase == BATT_UFCS_IDLE && battery.ufcs.attempted == attempted);
 }
@@ -1287,6 +1292,7 @@ main(void)
     test_ufcs_bypass_probe();
     test_ufcs_loaded_probe();
     test_ufcs_loaded_current_probe();
+    test_ufcs_impedance_probe();
     test_ufcs_bypass_gauge();
     test_ufcs_bypass_before_voltage_write();
     test_ufcs_bypass_after_voltage_write();

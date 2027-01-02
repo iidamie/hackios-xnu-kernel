@@ -383,7 +383,9 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 			cancelled_by = ACE6_UFCS_SESSION_ABORT;
 		bool ufcs_suspend = session && set && id == ACE6_PMIC_SET_ICL_UA;
 		bool ufcs_source = session && !set && (id == ACE6_UFCS_SOURCE_LOW || id == ACE6_UFCS_SOURCE_HIGH);
-		if (ufcs_suspend || ufcs_source)
+		bool ufcs_period = set && id == ACE6_PMIC_UFCS_SM_PERIOD;
+		bool ufcs_fast = ufcs_period && ace6_battery_word(data + 20) == ACE6_UFCS_SM_FAST_MS;
+		if (ufcs_suspend || ufcs_source || ufcs_fast)
 			cancelled_by = ACE6_UFCS_SESSION_ABORT | ACE6_UFCS_STOP_PUMP;
 		/* A read with no live snapshot can open the channel. Once
 		 * ready, wait for the caller to supply its new session ID. */
@@ -392,14 +394,14 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 			return EAGAIN;
 		}
 		if ((session && !ace6_ufcs_same_session(*session, pmic_ufcs_session)) ||
-		    (ufcs_suspend && !ace6_ufcs_same_session(*session, pmic.verified_session)) ||
+		    ((ufcs_suspend || ufcs_fast) && !ace6_ufcs_same_session(*session, pmic.verified_session)) ||
 		    (pmic.ufcs_notices & cancelled_by)) {
 			lck_mtx_unlock(&glink_rx_lock);
 			return ECANCELED;
 		}
 		/* A refresh can race the worker after it checked the current sink. */
 		error = session && cancelled_by ? pmic_ufcs_input_locked(true, NULL) : 0;
-		if (!error && session && set && id == ACE6_PMIC_UFCS_EXIT)
+		if (!error && ((session && set && id == ACE6_PMIC_UFCS_EXIT) || (ufcs_period && !ufcs_fast)))
 			error = pmic_ufcs_input_locked(false, NULL);
 		if (!error && session && !set && id == ACE6_USB_VOLTAGE)
 			error = pmic_ufcs_input_locked(false, NULL);
@@ -447,6 +449,7 @@ ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
 	/* Only the serialized UFCS transaction may submit the PDO pair. */
 	if (control == ACE6_PMIC_UFCS_PDO_MV || control == ACE6_PMIC_UFCS_PDO_MA) return EOPNOTSUPP;
 	if (session && control == ACE6_PMIC_SET_ICL_UA && value != 0) return EINVAL;
+	if (!session && control == ACE6_PMIC_UFCS_SM_PERIOD) return EINVAL;
 	uint8_t data[ACE6_BATT_BYTES];
 	if (!ace6_pmic_encode_control(control, value, data)) return EINVAL;
 	return pmic_send_request(control, data, sizeof(data), true, session);

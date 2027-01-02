@@ -295,3 +295,91 @@ test_ufcs_loaded_current_probe(void)
     }
     puts("UFCS mode 16: loaded 11 V, current steps and derating, readiness, interlocks and verified handoff passed");
 }
+
+static void
+ufcs_apply_loaded_current(unsigned ma)
+{
+    assert(battery.ufcs.pdo.request.mv == ACE6_UFCS_TARGET_MV && battery.ufcs.pdo.request.ma == ma);
+    ufcs_notices |= ACE6_UFCS_POWER_READY;
+    assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV);
+    ufcs_reply(0);
+    assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MA && set_value == ma);
+    ufcs_reply(0);
+}
+
+static void
+test_ufcs_impedance_probe(void)
+{
+    enum { COMPLETE, FAST_TIMEOUT, RESTORE_TIMEOUT, STOP_WHILE_WAITING, HIGH_IMPEDANCE, FCL_REGION, REPLACEMENT };
+    for (unsigned scenario = COMPLETE; scenario <= REPLACEMENT; scenario++) {
+        ufcs_pump_preflight(ACE6_BATTERY_SN28_UFCS_IMPEDANCE_PROBE);
+        mock_gauge.soc = 45;
+        mock_gauge.temperature_centi = 2700;
+        ufcs_reply(0);
+        assert(battery.ufcs_impedance_probe && mock_pump_active && mock_watchdog_armed);
+        ufcs_pump_loaded_readback(8050, 650, 8000000);
+        for (unsigned ma = 800; ma <= ACE6_UFCS_IMPEDANCE_CHECK_MA; ma += 200) {
+            ufcs_apply_loaded_current(ma);
+            ufcs_pump_loaded_readback(8200, ma - 100, 8080000);
+        }
+        assert(battery.ufcs.impedance_samples == 1 && !set_pending);
+        assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_SM_PERIOD &&
+            set_value == ACE6_UFCS_SM_FAST_MS && battery.ufcs.sm_period_owned);
+        if (scenario == FAST_TIMEOUT) {
+            now = battery.ufcs.deadline_ms;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            assert(battery_poll());
+        } else if (scenario == STOP_WHILE_WAITING) {
+            ufcs_notices |= ACE6_UFCS_STOP_PUMP;
+            assert(battery_poll() && set_pending && !mock_pump_active);
+            ufcs_reply(0);
+        } else {
+            ufcs_reply(0);
+            assert(!set_pending && battery.ufcs.due_ms - now == ACE6_UFCS_IMPEDANCE_CHECK_MS);
+            if (scenario == FCL_REGION) {
+                mock_gauge.cell_max_mv = 4511;
+                assert(battery_poll() && !pending && !set_pending);
+            }
+            if (scenario == REPLACEMENT) {
+                mock_ufcs_session.attachment++;
+                ufcs_notices |= ACE6_UFCS_ATTACHMENT_CHANGED;
+                assert(battery_poll() && !pending && !set_pending);
+            }
+            for (unsigned seen = 2; mock_pump_active && seen <= ACE6_UFCS_IMPEDANCE_CHECK_SAMPLES; seen++) {
+                if (scenario == HIGH_IMPEDANCE) {
+                    ufcs_pump_loaded_readback(10800, 3900, 8200000);
+                    if (!mock_pump_active) break;
+                } else {
+                    ufcs_pump_loaded_readback(8200, 3900, 8080000);
+                    assert(battery.ufcs.impedance_samples == seen && !set_pending);
+                }
+            }
+            if (scenario == COMPLETE || scenario == RESTORE_TIMEOUT) {
+                assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_SM_PERIOD &&
+                    set_value == ACE6_UFCS_SM_DEFAULT_MS);
+                if (scenario == RESTORE_TIMEOUT) {
+                    now = battery.ufcs.deadline_ms;
+                    mock_btb.started_ms = mock_btb.sampled_ms = now;
+                    assert(battery_poll());
+                } else {
+                    ufcs_reply(0);
+                    assert(battery.ufcs.impedance_complete && !battery.ufcs.sm_period_owned);
+                    assert(battery.ufcs.due_ms - now == ACE6_UFCS_MONITOR_MS);
+                    const uint64_t deadline = battery.ufcs.pump_monitor.armed_ms + UFCS_PUMP_PROBE_MS;
+                    while (battery.ufcs.due_ms < deadline) {
+                        ufcs_pump_loaded_readback(8200, 3900, 8080000);
+                        assert(!set_pending && mock_pump_active);
+                    }
+                    now = deadline;
+                    mock_btb.started_ms = mock_btb.sampled_ms = now;
+                    assert(battery_poll());
+                }
+            }
+        }
+        assert(!pending && !set_pending && !mock_pump_active && !mock_watchdog_armed);
+        assert(battery.ufcs.sm_period_owned == (scenario != COMPLETE));
+        ufcs_complete_exit(scenario != REPLACEMENT);
+        assert(!battery.ufcs.sm_period_owned);
+    }
+    puts("UFCS mode 17: bounded 4 A hold, period restoration, derating, stop, replacement and lost replies passed");
+}

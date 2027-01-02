@@ -18,8 +18,11 @@ enum ace6_pmic_control {
 	ACE6_PMIC_UFCS_EXIT,
 	ACE6_PMIC_UFCS_PDO_MV,
 	ACE6_PMIC_UFCS_PDO_MA,
+	ACE6_PMIC_UFCS_SM_PERIOD,
 	ACE6_PMIC_CONTROL_COUNT,
 };
+
+enum { ACE6_UFCS_SM_DEFAULT_MS = 0, ACE6_UFCS_SM_FAST_MS = 100 };
 
 static const struct { uint32_t opcode, property; } ace6_pmic_controls[] = {
 	[ACE6_PMIC_SET_ICL_UA] = { 0x33, 5 },
@@ -34,6 +37,7 @@ static const struct { uint32_t opcode, property; } ace6_pmic_controls[] = {
 	[ACE6_PMIC_UFCS_EXIT] = { 0x33, 0x3d }, /* USB_SET_EXIT */
 	[ACE6_PMIC_UFCS_PDO_MV] = { 0x33, 0x37 }, /* USB_SET_UFCS_VOLT */
 	[ACE6_PMIC_UFCS_PDO_MA] = { 0x33, 0x38 }, /* USB_SET_UFCS_CURRENT */
+	[ACE6_PMIC_UFCS_SM_PERIOD] = { 0x33, 0x42 }, /* USB_SET_UFCS_SM_PERIOD */
 };
 
 static inline bool
@@ -44,6 +48,7 @@ ace6_pmic_encode_control(unsigned control, uint32_t value, uint8_t out[ACE6_BATT
 	    (control == ACE6_PMIC_SET_TYPEC_MODE && value > 4) ||
 	    ((control == ACE6_PMIC_UFCS_START || control == ACE6_PMIC_UFCS_EXIT) && value != 1) ||
 	    ((control == ACE6_PMIC_UFCS_PDO_MV || control == ACE6_PMIC_UFCS_PDO_MA) && !value) ||
+	    (control == ACE6_PMIC_UFCS_SM_PERIOD && value != ACE6_UFCS_SM_DEFAULT_MS && value != ACE6_UFCS_SM_FAST_MS) ||
 	    (control == ACE6_PMIC_SET_QC_MV && value != 0 && value != 5000 && value != 9000)) return false;
 	ace6_battery_put(out, ACE6_BATT_OWNER);
 	ace6_battery_put(out + 4, ACE6_BATT_REQ_RESP);

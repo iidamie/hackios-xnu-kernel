@@ -47,7 +47,7 @@ struct ace6_ufcs_monitor {
 	uint64_t armed_ms, source_ms, ibus_sample_ms, gauge_ms, ibat_check_ms, temperature_ms;
 	uint32_t impedance_ma, temperature_ma;
 	unsigned ibus_over_samples, ibat_over_samples, ibat_discharge_samples;
-	bool active, sampled, stopping;
+	bool active, sampled, stopping, fast_impedance;
 	bool ibus_seen, ibus_limited, ibat_seen;
 };
 
@@ -139,7 +139,8 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 	} else if (sample->shell_temp_decic != monitor->temperature.last_decic) {
 		return ace6_ufcs_monitor_stop(monitor);
 	}
-	if (!monitor->sampled || sample->sampled_ms - monitor->source_ms >= ACE6_UFCS_MONITOR_MS) {
+	unsigned impedance_ms = monitor->fast_impedance ? ACE6_UFCS_IMPEDANCE_CHECK_MS : ACE6_UFCS_MONITOR_MS;
+	if (!monitor->sampled || sample->sampled_ms - monitor->source_ms >= impedance_ms) {
 		if (!ace6_ufcs_mos_vote(&monitor->impedance, &sample->source, sample->gauge.cell_min_mv,
 		    &monitor->impedance_ma)) return ace6_ufcs_monitor_stop(monitor);
 		monitor->source_ms = sample->sampled_ms;

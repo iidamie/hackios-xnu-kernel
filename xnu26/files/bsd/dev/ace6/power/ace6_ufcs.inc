@@ -434,7 +434,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	    (abort_probe || ace6_ufcs_pdo_ack_pending(&ufcs->pdo)))
 		return battery_ufcs_poll_pdo(now, abort_probe);
 	bool set = ufcs->phase == BATT_UFCS_START || ufcs->phase == BATT_UFCS_EXIT ||
-	    ufcs->phase == BATT_UFCS_PDO_SUSPEND_BUCK;
+	    ufcs->phase == BATT_UFCS_PDO_SUSPEND_BUCK || ufcs->phase == BATT_UFCS_PUMP_SM_PERIOD ||
+	    ufcs->phase == BATT_UFCS_EXIT_SM_PERIOD;
 	if (ufcs->waiting) {
 		int error;
 		ufcs->response = (struct ace6_pmic_sample){ 0 };
@@ -771,6 +772,19 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			hakios_tl("ace6-battery: UFCS initial PDO readback verified with MOS off\n");
 			return battery_ufcs_end(now, 0);
 		}
+		case BATT_UFCS_PUMP_SM_PERIOD:
+			if (ufcs->impedance_samples == ACE6_UFCS_IMPEDANCE_CHECK_SAMPLES) {
+				ufcs->sm_period_owned = false;
+				ufcs->impedance_complete = true;
+				ufcs->pump_monitor.fast_impedance = false;
+				hakios_tl("ace6-battery: UFCS 4 A impedance qualification samples=%u limit_mA=%u; ADSP period restored\n",
+				    ufcs->impedance_samples, ufcs->pump_monitor.impedance_ma);
+				battery_ufcs_begin_source(now + ACE6_UFCS_MONITOR_MS);
+			} else {
+				hakios_tl("ace6-battery: UFCS ADSP state machine period 100 ms acknowledged\n");
+				battery_ufcs_advance(BATT_UFCS_PUMP_SETTLE, now + ACE6_UFCS_IMPEDANCE_CHECK_MS);
+			}
+			break;
 		case BATT_UFCS_EXIT_CHECK:
 			ufcs->idle_session = live;
 			if (sample.value == 0) {
@@ -808,12 +822,21 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    (unsigned)ufcs->exit_input_present, sample.value);
 				return battery_ufcs_end(now, EBUSY);
 			}
+			if (ufcs->sm_period_owned) {
+				battery_ufcs_advance(BATT_UFCS_EXIT_SM_PERIOD, now);
+				break;
+			}
 			if (ufcs->owns_session) hakios_tl("ace6-battery: UFCS exit confirmed by ADSP\n");
 			if (ufcs->pump_monitor.active && !ace6_ufcs_monitor_finish_stop(&ufcs->pump_monitor,
 			    true, !ufcs->owns_pump, true)) return battery_ufcs_end(now, EBUSY);
 			ufcs->owns_session = false;
 			ufcs->foreign_session = false;
 			return battery_ufcs_end(now, 0);
+		case BATT_UFCS_EXIT_SM_PERIOD:
+			ufcs->sm_period_owned = false;
+			hakios_tl("ace6-battery: UFCS ADSP state machine period restored after shutdown\n");
+			battery_ufcs_read_exit_input(now);
+			break;
 		default:
 			return battery_ufcs_end(now, EPROTO);
 		}
@@ -1015,6 +1038,23 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	case BATT_UFCS_PDO_SUSPEND_BUCK:
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_SET_ICL_UA, 0, &live);
 		if (!error) ufcs->buck_suspend_queued = true;
+		break;
+	case BATT_UFCS_PUMP_SM_PERIOD: {
+		if (battery_ufcs_confirm_buck(false) || !battery_ufcs_source_port_current(ufcs))
+			return battery_ufcs_end(now, ECANCELED);
+		uint32_t period = ufcs->impedance_samples == 1 ? ACE6_UFCS_SM_FAST_MS : ACE6_UFCS_SM_DEFAULT_MS;
+		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, period, &live);
+		/* The firmware may apply a request whose response is lost. */
+		if (!error && period == ACE6_UFCS_SM_FAST_MS) ufcs->sm_period_owned = true;
+		break;
+	}
+	case BATT_UFCS_EXIT_SM_PERIOD:
+		error = battery_ufcs_check_input(now, &live, false);
+		if (error == EAGAIN) {
+			battery_ufcs_read_exit_input(now);
+			return 10;
+		}
+		if (!error) error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, ACE6_UFCS_SM_DEFAULT_MS, &live);
 		break;
 	case BATT_UFCS_PDO_SOURCE_LOW:
 		error = ace6_adsp_pmic_ufcs_input_epoch(&live, &ufcs->source_epoch);

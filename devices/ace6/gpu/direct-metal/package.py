@@ -801,6 +801,8 @@ def main():
                          help='Qualify the PLQ110 UFCS pump at 800 mA for up to 12 seconds')
     battery.add_argument('--battery-ufcs-current-probe', action='store_true',
                          help='Qualify the PLQ110 UFCS loaded 11 V request and current steps up to 1.6 A')
+    battery.add_argument('--battery-ufcs-impedance-probe', action='store_true',
+                         help='Qualify the PLQ110 UFCS 4 A preliminary impedance hold for up to 12 seconds')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
@@ -866,7 +868,8 @@ def main():
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     battery_qc = args.battery_qc2_policy or args.battery_qc3_compat
-    battery_bypass = args.battery_ufcs_bypass_probe or args.battery_ufcs_pump_probe or args.battery_ufcs_current_probe
+    battery_bypass = (args.battery_ufcs_bypass_probe or args.battery_ufcs_pump_probe or
+                      args.battery_ufcs_current_probe or args.battery_ufcs_impedance_probe)
     battery_pdo = args.battery_ufcs_initial_pdo or battery_bypass
     battery_dcp = args.battery_dcp_policy or battery_qc or args.battery_ufcs_probe or args.battery_ufcs_auth or battery_pdo
     battery_policy = args.battery_sdp_policy or battery_dcp
@@ -1131,6 +1134,10 @@ def main():
             require(b'ace6-battery: UFCS loaded current qualification' in raw,
                     'kernel lacks the PLQ110 UFCS loaded current probe')
             mode = 16
+        if args.battery_ufcs_impedance_probe:
+            require(b'ace6-battery: UFCS preliminary impedance qualification' in raw,
+                    'kernel lacks the PLQ110 UFCS preliminary impedance probe')
+            mode = 17
         cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)

@@ -738,6 +738,13 @@ test_ufcs_wire(void)
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 0, wire));
 	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_EXIT, 0, wire));
 	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_START, 1, wire) && ace6_battery_word(wire + 16) == 0x36);
+	assert(!ace6_pmic_encode_control(ACE6_PMIC_UFCS_SM_PERIOD, 200, wire));
+	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_SM_PERIOD, ACE6_UFCS_SM_FAST_MS, wire));
+	assert(ace6_battery_word(wire + 8) == 0x33 && ace6_battery_word(wire + 16) == 0x42 &&
+	    ace6_battery_word(wire + 20) == 100);
+	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_SM_PERIOD, ACE6_UFCS_SM_DEFAULT_MS, wire));
+	assert(ace6_battery_word(wire + 20) == 0);
+	assert(ace6_adsp_pmic_set(ACE6_PMIC_UFCS_SM_PERIOD, 0) == EINVAL);
 	assert(ace6_pmic_encode_control(ACE6_PMIC_UFCS_EXIT, 1, wire) && ace6_battery_word(wire + 16) == 0x3d);
 	make_reply(ACE6_BATT_UFCS_RUNNING, 1, 0, wire);
 	assert(ace6_battery_word(wire + 8) == 0x30 && ace6_battery_word(wire + 12) == 0x38);
@@ -787,6 +794,38 @@ test_ufcs_source_input(void)
 	assert(ace6_adsp_pmic_send_in_session(ACE6_UFCS_SOURCE_LOW, &session) == ECANCELED);
 	assert(!pmic.pending && available);
 	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_STOP_PUMP);
+}
+
+static void
+test_ufcs_sm_period(void)
+{
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	struct ace6_ufcs_session_id verified = pmic.verified_session;
+	pmic.verified_session = (struct ace6_ufcs_session_id){ 0 };
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, 100, &session) == ECANCELED);
+	pmic.verified_session = verified;
+	ufcs_pdo_notice(0x57);
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, 100, &session) == EAGAIN);
+	assert(!pmic.pending && available && !ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	available = true;
+	assert(!ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, 100, &session));
+	ufcs_pdo_check_write(0x42, 100);
+	make_set_reply(incoming + 16, 0x33, 0x38, 0);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(ace6_adsp_pmic_result_in_session(NULL, &session) == EAGAIN);
+	make_set_reply(incoming + 16, 0x33, 0x42, 0);
+	assert(pmic_receive(GLINK_TX_DATA, 2, 0, ACE6_BATT_BYTES, 0));
+	assert(!ace6_adsp_pmic_result_in_session(NULL, &session));
+	available = true;
+	ufcs_pdo_notice(0x73);
+	assert(ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, 100, &session) == ECANCELED);
+	assert(!ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, 0, &session));
+	ufcs_pdo_check_write(0x42, 0);
+	make_set_reply(incoming + 16, 0x33, 0x42, 0);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(!ace6_adsp_pmic_result_in_session(NULL, &session));
+	puts("UFCS ADSP period: same-session authorization, port refresh, exact ACK and stop restore passed");
 }
 
 static void
@@ -901,6 +940,7 @@ main(void)
 	test_ufcs_session_results();
 	test_ufcs_input_confirmation();
 	test_ufcs_source_input();
+	test_ufcs_sm_period();
 	test_ufcs_auth_slot();
 	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;

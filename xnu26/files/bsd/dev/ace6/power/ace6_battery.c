@@ -103,9 +103,10 @@ enum battery_ufcs_phase {
 	BATT_UFCS_WAIT_PDO_POWER,
 	BATT_UFCS_PDO_REQUEST, BATT_UFCS_PDO_SOURCE_LOW, BATT_UFCS_PDO_SOURCE_HIGH,
 	BATT_UFCS_PDO_VERIFY_VBUS, BATT_UFCS_PDO_VERIFY_MOS, BATT_UFCS_BYPASS_WAIT_GAUGE, BATT_UFCS_PUMP_SETTLE,
+	BATT_UFCS_PUMP_SM_PERIOD,
 	BATT_UFCS_EXIT_STOP_PUMP,
 	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP,
-	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS,
+	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS, BATT_UFCS_EXIT_SM_PERIOD,
 };
 
 struct battery_ufcs {
@@ -122,7 +123,7 @@ struct battery_ufcs {
 	struct ace6_pmic_sample response;
 	enum ace6_ufcs_verdict verdict;
 	struct ace6_ufcs_session_id verified_session;
-	unsigned notices, exit_polls;
+	unsigned notices, exit_polls, impedance_samples;
 	uint32_t info_low, source_low, last_pdo_mv;
 	uint64_t due_ms, deadline_ms, pump_retry_ms, input_deadline_ms;
 	uint64_t ramp_deadline_ms, gauge_request, gauge_deadline_ms;
@@ -130,7 +131,7 @@ struct battery_ufcs {
 	int32_t pdo_vbus_uv, last_pdo_vbus_uv;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested, input_waiting, response_ready;
-	bool pump_adjustment_sampled;
+	bool pump_adjustment_sampled, impedance_complete, sm_period_owned;
 	bool verified_adapter, buck_suspend_queued;
 };
 
@@ -169,7 +170,7 @@ static struct {
 	bool qc2_policy;
 	bool qc3_compat;
 	bool ufcs_probe, ufcs_auth, ufcs_initial_pdo, ufcs_bypass_probe, ufcs_pump_probe;
-	bool ufcs_current_probe;
+	bool ufcs_current_probe, ufcs_impedance_probe;
 	struct battery_ufcs ufcs;
 	struct {
 		enum battery_qc2_phase phase;
@@ -234,7 +235,8 @@ battery_start(void)
 	if (battery.qc3_compat) hakios_tl("ace6-battery: QC3 fixed-voltage qualification\n");
 	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY || battery.qc3_compat;
 	battery.ufcs_auth = false;
-	battery.ufcs_current_probe = mode == ACE6_BATTERY_SN28_UFCS_CURRENT_PROBE;
+	battery.ufcs_impedance_probe = mode == ACE6_BATTERY_SN28_UFCS_IMPEDANCE_PROBE;
+	battery.ufcs_current_probe = mode == ACE6_BATTERY_SN28_UFCS_CURRENT_PROBE || battery.ufcs_impedance_probe;
 	battery.ufcs_pump_probe = mode == ACE6_BATTERY_SN28_UFCS_PUMP_PROBE || battery.ufcs_current_probe;
 	battery.ufcs_bypass_probe = mode == ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE || battery.ufcs_pump_probe;
 	battery.ufcs_initial_pdo = mode == ACE6_BATTERY_SN28_UFCS_INITIAL_PDO || battery.ufcs_bypass_probe;
@@ -276,6 +278,7 @@ battery_start(void)
 		if (battery.ufcs_bypass_probe) hakios_tl("ace6-battery: UFCS BYPASS voltage qualification\n");
 		if (battery.ufcs_current_probe) hakios_tl("ace6-battery: UFCS loaded current qualification\n");
 		else if (battery.ufcs_pump_probe) hakios_tl("ace6-battery: UFCS 800 mA physical pump qualification\n");
+		if (battery.ufcs_impedance_probe) hakios_tl("ace6-battery: UFCS preliminary impedance qualification\n");
 	}
 	if (battery.sdp_qualify && !ace6_usbdischg_start(battery.native_policy))
 		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO not ready\n");
