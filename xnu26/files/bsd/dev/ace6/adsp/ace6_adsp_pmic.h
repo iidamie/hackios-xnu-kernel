@@ -50,8 +50,8 @@ unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session);
 bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session);
 /* Only the battery worker owns the transaction. It must confirm buck input
  * suspend before starting and drain a pending ACK even when revoking access. */
-bool ace6_adsp_pmic_ufcs_initial_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    const struct ace6_ufcs_caps *caps);
+bool ace6_adsp_pmic_ufcs_start_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps, uint32_t mv);
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     uint32_t protection_ma);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */

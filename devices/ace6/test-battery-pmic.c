@@ -836,7 +836,7 @@ test_ufcs_auth_slot(void)
 		    verdict == verification[check].verdict);
 		assert(!pmic.pending);
 		struct ace6_ufcs_pdo_transaction pdo = { 0 };
-		assert(ace6_adsp_pmic_ufcs_initial_pdo(&pdo, session, &ufcs_pdo_test_caps) ==
+		assert(ace6_adsp_pmic_ufcs_start_pdo(&pdo, session, &ufcs_pdo_test_caps, 5000) ==
 		    (verification[check].verdict == ACE6_UFCS_VERIFIED));
 		if (pdo.phase == UFCS_PDO_WAIT_READY) {
 			available = true;

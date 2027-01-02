@@ -68,6 +68,7 @@ test_ufcs_pdo_transaction(void)
 	ufcs_pdo_test_open();
 	struct ace6_ufcs_pdo_transaction pdo = { 0 };
 	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	assert(!ace6_adsp_pmic_ufcs_start_pdo(&pdo, session, &ufcs_pdo_test_caps, 8200));
 	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_DENIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
 	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps,
 	    (struct ace6_ufcs_request){ 8210, 800 }));
@@ -106,11 +107,11 @@ test_ufcs_pdo_transaction(void)
 	assert(ufcs_pdo_test_poll(&pdo, 800) == 0 && !pmic.pending);
 	assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
 
-	pdo = (struct ace6_ufcs_pdo_transaction){ 0 };
-	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
+	assert(ace6_adsp_pmic_ufcs_start_pdo(&pdo, session, &ufcs_pdo_test_caps, 8300));
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
 	ufcs_pdo_notice(0x70);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
+	ufcs_pdo_check_write(0x37, 8300);
 	puts("UFCS PDO: fresh power-ready, serialized voltage/current and independent ACKs passed");
 }
 

@@ -1253,6 +1253,7 @@ main(void)
     test_ufcs_auth_bridge();
     test_ufcs_verified_capabilities();
     test_ufcs_initial_pdo();
+    test_ufcs_bypass_probe();
     test_ufcs_usb_handoff();
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();

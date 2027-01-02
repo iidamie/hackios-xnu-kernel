@@ -339,14 +339,17 @@ int ace6_adsp_pmic_ufcs_auth_result(enum ace6_ufcs_verdict *verdict, const struc
     if (verdict) *verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
     return error;
 }
-bool ace6_adsp_pmic_ufcs_initial_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    const struct ace6_ufcs_caps *caps)
+bool ace6_adsp_pmic_ufcs_start_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps, uint32_t mv)
 {
-    assert(!pending && !set_pending && mock_ufcs_power_ready);
+    assert(!pending && !set_pending);
+    struct ace6_ufcs_request request;
     if (!ace6_ufcs_same_session(verified, mock_ufcs_session) ||
-        !ace6_ufcs_start_request(caps, 5000, 800, &pdo->request)) return false;
-    pdo->session = verified;
-    pdo->phase = UFCS_PDO_WAIT_READY;
+        !ace6_ufcs_start_request(caps, mv, ACE6_UFCS_START_MA, &request)) return false;
+    *pdo = (struct ace6_ufcs_pdo_transaction){
+        .session = verified, .request = request, .phase = UFCS_PDO_WAIT_READY,
+        .send_deadline = now + ACE6_UFCS_POWER_READY_MS,
+    };
     return true;
 }
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
@@ -369,6 +372,8 @@ int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct a
     int error = ace6_adsp_pmic_ufcs_input(&verified, true, NULL);
     if (error) return error;
     bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
+    if (voltage && !mock_ufcs_power_ready)
+        return now < pdo->send_deadline ? EAGAIN : ETIMEDOUT;
     error = ace6_adsp_pmic_set(voltage ? ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA,
         voltage ? pdo->request.mv : pdo->request.ma);
     if (error) return error;

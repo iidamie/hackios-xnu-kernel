@@ -795,6 +795,8 @@ def main():
                          help='Qualify stock PLQ110 UFCS authentication at 5 V with a local provider job')
     battery.add_argument('--battery-ufcs-initial-pdo', action='store_true',
                          help='Qualify the first authenticated PLQ110 UFCS 5 V / 800 mA request')
+    battery.add_argument('--battery-ufcs-bypass-probe', action='store_true',
+                         help='Qualify the PLQ110 UFCS BYPASS voltage ramp with the pump off')
     parser.add_argument('--battery-usage', action='store_true',
                         help='Qualify the 23G90 PowerLog producer on an existing UFS System')
     parser.add_argument('--ssc-registry', type=Path,
@@ -860,8 +862,8 @@ def main():
     require(not args.ufs_nvram or args.ufs_data, '--ufs-nvram requires --ufs-data')
     require(not args.speaker_firmware or args.wifi_firmware, '--speaker-firmware requires the Wi-Fi SMMU startup profile')
     battery_qc = args.battery_qc2_policy or args.battery_qc3_compat
-    battery_dcp = (args.battery_dcp_policy or battery_qc or args.battery_ufcs_probe or args.battery_ufcs_auth or
-                   args.battery_ufcs_initial_pdo)
+    battery_pdo = args.battery_ufcs_initial_pdo or args.battery_ufcs_bypass_probe
+    battery_dcp = args.battery_dcp_policy or battery_qc or args.battery_ufcs_probe or args.battery_ufcs_auth or battery_pdo
     battery_policy = args.battery_sdp_policy or battery_dcp
     battery_geni = args.battery_telemetry or args.battery_sdp_qualify or battery_policy
     require(not battery_policy or args.ufs_root, 'PLQ110 charge policy requires the UFS System root')
@@ -1104,14 +1106,18 @@ def main():
         if args.battery_ufcs_probe:
             require(b'ace6-battery: UFCS capability qualification' in raw, 'kernel lacks the PLQ110 UFCS probe')
             mode = 11
-        if args.battery_ufcs_auth or args.battery_ufcs_initial_pdo:
+        if args.battery_ufcs_auth or battery_pdo:
             require(b'ace6-battery: UFCS 5V authorization endpoint ready' in raw,
                     'kernel lacks the PLQ110 UFCS provider bridge')
             mode = 12
-        if args.battery_ufcs_initial_pdo:
+        if battery_pdo:
             require(b'ace6-battery: UFCS initial PDO qualification' in raw,
                     'kernel lacks the PLQ110 initial UFCS PDO profile')
             mode = 13
+        if args.battery_ufcs_bypass_probe:
+            require(b'ace6-battery: UFCS BYPASS voltage qualification' in raw,
+                    'kernel lacks the PLQ110 UFCS BYPASS voltage probe')
+            mode = 14
         cmd += f' ace6_battmgr={mode}'
     cmd = dpu_arguments(cmd, args.dpu, raw)
     cmd = touch_arguments(cmd, args.fast_touch, raw)

@@ -323,6 +323,17 @@ PMIC slot with separate acknowledgements. The worker then reads adapter
 policy can restore input, after exit and fresh attachment qualification.
 Mode 13 keeps the SC8517 MOS and watchdog off throughout qualification.
 
+`--battery-ufcs-bypass-probe` selects development mode 14. It starts at
+5000 mV / 800 mA with the buck suspended. After each pair of acknowledgements
+it waits 100 ms, reads PMIC VBUS and verifies that the ADSP MOS and physical
+SC8517 are off. It uses the highest cell voltage and the PLQ110 BYPASS
+window to calculate the next step. Each pair requires a new power-ready
+notification on the authenticated attachment. The unloaded probe has a
+10-second deadline and exits on unexpected voltage, loss of suspend or
+failure of any existing interlock. DCP resumes only after firmware exit,
+both MOS checks and independent VBUS readback. This profile qualifies the
+voltage ramp up to the pump-entry window.
+
 On PLQ110 the physical SC8517 is the main pump and the ADSP MOS child
 exports MOS temperature. The device tree omits ADSP work-start and
 watchdog-reset operations for that child. Host coverage includes physical

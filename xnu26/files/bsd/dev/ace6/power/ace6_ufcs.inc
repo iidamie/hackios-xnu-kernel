@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-/* The capability probe retains the initial buck limit. The separate PDO
- * profile suspends buck input before requesting the first 5 V pair. */
+/* PDO qualification suspends the buck. The BYPASS probe ends at the
+ * stock pump-entry voltage with both pumps still off. */
 enum {
 	UFCS_EVENT_MS = 120, UFCS_REPLY_MS = 2500,
 	UFCS_EMARK_EVENT_MS = 600, UFCS_POWER_EVENT_MS = 200,
 	UFCS_PROVIDER_MS = 20000, UFCS_PROVIDER_POLL_MS = 50,
 	UFCS_EXIT_POLLS = 30, UFCS_EXIT_POLL_MS = 20, UFCS_EXIT_SETTLE_MS = 300,
+	UFCS_ADSP_PDO_SETTLE_MS = 100, UFCS_BYPASS_PROBE_MS = 10000,
 };
 
 static void
@@ -165,28 +166,65 @@ battery_ufcs_check_input(uint64_t now, const struct ace6_ufcs_session_id *live, 
 }
 
 static unsigned
+battery_ufcs_bypass_step(uint64_t now)
+{
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	struct ace6_charge_gauge gauge;
+	if (!ace6_sn28_charge_snapshot(&gauge, now) || !gauge.pack_verified)
+		return battery_ufcs_end(now, EPERM);
+	uint32_t target_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);
+	struct ace6_ufcs_request next;
+	enum ace6_ufcs_start_action action = ace6_ufcs_bypass_track(&ufcs->caps,
+	    gauge.cell_max_mv, ufcs->pdo_vbus_uv / 1000, ufcs->pdo.request.mv, ACE6_UFCS_START_MA, &next);
+	hakios_tl("ace6-battery: UFCS BYPASS PDO_mV=%u VBUS_uV=%d target_mV=%u next_mV=%u\n",
+	    ufcs->pdo.request.mv, ufcs->pdo_vbus_uv, target_mv, next.mv);
+	if (action == ACE6_UFCS_START_ENABLE_PUMP) {
+		hakios_tl("ace6-battery: UFCS BYPASS voltage verified with MOS off\n");
+		return battery_ufcs_end(now, 0);
+	}
+	if (action != ACE6_UFCS_START_ADJUST) return battery_ufcs_end(now, ERANGE);
+	ufcs->last_pdo_mv = ufcs->pdo.request.mv;
+	ufcs->last_pdo_vbus_uv = ufcs->pdo_vbus_uv;
+	if (!ace6_adsp_pmic_ufcs_start_pdo(&ufcs->pdo, ufcs->session, &ufcs->caps, next.mv))
+		return battery_ufcs_end(now, EACCES);
+	battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
+	return 10;
+}
+
+static int
+battery_ufcs_confirm_buck(bool trace)
+{
+	uint8_t control;
+	int error = ace6_buck_input_control(&control);
+	if (error) {
+		hakios_tl("ace6-battery: UFCS buck input PMIH010X read error=%d\n", error);
+		return error;
+	}
+	bool suspended = (control & ACE6_BUCK_USB_SUSPEND) != 0;
+	if (trace || !suspended)
+		hakios_tl("ace6-battery: UFCS buck input PMIH010X 0x2564=%#x\n", (unsigned)control);
+	return suspended ? 0 : EBUSY;
+}
+
+static unsigned
 battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	int buck_error = 0;
 	/* A latched cancellation only needs to drain the outstanding ACK. */
-	if (!abort_probe && !ufcs->pdo.cancelled && ufcs->pdo.phase != UFCS_PDO_CONFIRM_CURRENT) {
-		uint8_t control;
-		buck_error = ace6_buck_input_control(&control);
-		if (!buck_error) {
-			if (ufcs->pdo.phase == UFCS_PDO_WAIT_READY || !(control & ACE6_BUCK_USB_SUSPEND))
-				hakios_tl("ace6-battery: UFCS buck input PMIH010X 0x2564=%#x\n", (unsigned)control);
-			if (!(control & ACE6_BUCK_USB_SUSPEND)) buck_error = EBUSY;
-		} else hakios_tl("ace6-battery: UFCS buck input PMIH010X read error=%d\n", buck_error);
-	}
+	if (!abort_probe && !ufcs->pdo.cancelled)
+		buck_error = battery_ufcs_confirm_buck(ufcs->pdo.phase == UFCS_PDO_WAIT_READY &&
+		    ace6_adsp_pmic_ufcs_power_ready(&ufcs->session));
 	int error = ace6_adsp_pmic_ufcs_poll_pdo(&ufcs->pdo, ufcs->session,
 	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA);
 	if (error == EAGAIN) return 10;
 	if (error == ECANCELED && buck_error) error = buck_error;
 	if (error) return battery_ufcs_end(now, error);
-	hakios_tl("ace6-battery: UFCS initial PDO voltage and current acknowledged mV=%u mA=%u\n",
+	hakios_tl("ace6-battery: UFCS PDO voltage and current acknowledged mV=%u mA=%u\n",
 	    ufcs->pdo.request.mv, ufcs->pdo.request.ma);
-	battery_ufcs_advance(BATT_UFCS_PDO_SOURCE_LOW, now);
+	if (battery.ufcs_bypass_probe)
+		battery_ufcs_advance(BATT_UFCS_PDO_VERIFY_VBUS, battery_now_ms() + UFCS_ADSP_PDO_SETTLE_MS);
+	else battery_ufcs_advance(BATT_UFCS_PDO_SOURCE_LOW, now);
 	return 10;
 }
 
@@ -216,9 +254,15 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		else if (battery.ufcs_initial_pdo && ufcs->phase >= BATT_UFCS_PDO_CHECK_MOISTURE &&
 		    battery_ufcs_verify_inputs())
 			abort_reason = "initial PDO protection";
+		else if (ufcs->ramp_deadline_ms && now >= ufcs->ramp_deadline_ms)
+			abort_reason = "BYPASS probe deadline";
+		else if (battery.ufcs_bypass_probe && ufcs->phase >= BATT_UFCS_PDO_VERIFY_VBUS &&
+		    battery_ufcs_confirm_buck(false))
+			abort_reason = "buck input no longer suspended";
 		abort_probe = abort_reason != NULL;
-		if (abort_probe && ufcs->phase == BATT_UFCS_PROVIDER)
-			hakios_tl("ace6-battery: UFCS provider cancelled by %s, notices=%#x\n", abort_reason, ufcs->notices);
+		if (abort_probe && (ufcs->phase == BATT_UFCS_PROVIDER || ufcs->ramp_deadline_ms))
+			hakios_tl("ace6-battery: UFCS phase=%u cancelled by %s, notices=%#x\n",
+			    ufcs->phase, abort_reason, ufcs->notices);
 	}
 	if (exiting || abort_probe) battery_ufcs_stop_owned(now, false);
 	if (ufcs->input_waiting) {
@@ -304,6 +348,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			 * Take a new sample after input requalification. */
 			if (ufcs->phase == BATT_UFCS_PROBE_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS)
 				ufcs->response_ready = false;
+			if (battery.ufcs_bypass_probe && ufcs->phase == BATT_UFCS_PDO_VERIFY_MOS) {
+				ufcs->response_ready = false;
+				battery_ufcs_advance(BATT_UFCS_PDO_VERIFY_VBUS, now);
+			}
 			return 10;
 		}
 		if (error) {
@@ -508,8 +556,18 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			break;
 		}
 		case BATT_UFCS_PDO_VERIFY_VBUS:
-			hakios_tl("ace6-battery: UFCS initial PDO independent VBUS_uV=%d\n", sample.value);
-			if (!ace6_wired_5v_rail(sample.value)) return battery_ufcs_end(now, ERANGE);
+			hakios_tl("ace6-battery: UFCS independent VBUS_uV=%d PDO_mV=%u\n",
+			    sample.value, ufcs->pdo.request.mv);
+			if (ufcs->pdo.request.mv == ACE6_UFCS_START_MIN_MV ? !ace6_wired_5v_rail(sample.value) :
+			    sample.value < 4300000 || sample.value > ACE6_UFCS_TARGET_MV * 1000)
+				return battery_ufcs_end(now, ERANGE);
+			/* A successful ACK alone cannot establish that the rail
+			 * moved. Abort the unloaded probe on a stale rail. */
+			if ((ufcs->last_pdo_mv && ufcs->pdo.request.mv > ufcs->last_pdo_mv &&
+			    sample.value <= ufcs->last_pdo_vbus_uv) ||
+			    (ufcs->pdo.request.mv < ufcs->last_pdo_mv && sample.value >= ufcs->last_pdo_vbus_uv))
+				return battery_ufcs_end(now, EIO);
+			ufcs->pdo_vbus_uv = sample.value;
 			battery_ufcs_advance(BATT_UFCS_PDO_VERIFY_MOS, now);
 			break;
 		case BATT_UFCS_PDO_VERIFY_MOS: {
@@ -518,6 +576,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			if (error || !idle || sample.value != 0) return battery_ufcs_end(now, error ? error : EBUSY);
 			if (!battery_ufcs_attachment_ok(battery_now_ms()) || (ufcs->notices & ACE6_UFCS_STOP_PUMP))
 				return battery_ufcs_end(now, ECANCELED);
+			if (battery.ufcs_bypass_probe) return battery_ufcs_bypass_step(battery_now_ms());
 			hakios_tl("ace6-battery: UFCS initial PDO readback verified with MOS off\n");
 			return battery_ufcs_end(now, 0);
 		}
@@ -651,8 +710,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		bool idle;
 		int error = battery_ufcs_pump_idle(&idle);
 		if (error || !idle) return battery_ufcs_end(now, error ? error : EBUSY);
-		if (!ace6_adsp_pmic_ufcs_initial_pdo(&ufcs->pdo, live, &ufcs->caps))
+		if (!ace6_adsp_pmic_ufcs_start_pdo(&ufcs->pdo, live, &ufcs->caps, ACE6_UFCS_START_MIN_MV))
 			return battery_ufcs_end(now, EACCES);
+		if (battery.ufcs_bypass_probe) ufcs->ramp_deadline_ms = now + UFCS_BYPASS_PROBE_MS;
 		battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
 	}
 	if (ufcs->phase == BATT_UFCS_PDO_REQUEST) return battery_ufcs_poll_pdo(now, false);

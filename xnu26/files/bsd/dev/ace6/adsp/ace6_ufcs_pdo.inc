@@ -17,14 +17,22 @@ ufcs_pdo_begin(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_i
 }
 
 bool
-ace6_adsp_pmic_ufcs_initial_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    const struct ace6_ufcs_caps *caps)
+ace6_adsp_pmic_ufcs_start_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps, uint32_t mv)
 {
+	struct ace6_ufcs_request request;
+	if (mv < ACE6_UFCS_START_MIN_MV || mv > ACE6_UFCS_TARGET_MV ||
+	    !ace6_ufcs_start_request(caps, mv, ACE6_UFCS_START_MA, &request))
+		return false;
 	lck_mtx_lock(&glink_rx_lock);
-	bool started = ace6_ufcs_same_session(verified, pmic_ufcs_session) &&
-	    ace6_ufcs_same_session(verified, pmic.verified_session) &&
-	    ufcs_pdo_begin(pdo, verified, ACE6_UFCS_VERIFIED, caps,
-	    (struct ace6_ufcs_request){ ACE6_UFCS_START_MIN_MV, ACE6_UFCS_START_MA });
+	bool verified_now = ace6_ufcs_same_session(verified, pmic_ufcs_session) &&
+	    ace6_ufcs_same_session(verified, pmic.verified_session);
+	bool followup = pdo->phase == UFCS_PDO_FINISHED && !pdo->result &&
+	    ace6_ufcs_same_session(pdo->session, verified);
+	if (verified_now && followup)
+		pdo->phase = UFCS_PDO_IDLE;
+	bool started = verified_now && (followup || mv == ACE6_UFCS_START_MIN_MV) &&
+	    ufcs_pdo_begin(pdo, verified, ACE6_UFCS_VERIFIED, caps, request);
 	lck_mtx_unlock(&glink_rx_lock);
 	return started;
 }

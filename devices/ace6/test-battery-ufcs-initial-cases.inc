@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 
 static void
-ufcs_initial_ready(uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict, bool early_power_ready)
+ufcs_initial_ready(unsigned profile, uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict, bool early_power_ready)
 {
     const unsigned ready = ACE6_UFCS_EMARK_READY | ACE6_UFCS_VENDOR_POWER_READY |
         ACE6_UFCS_PDO_READY | (early_power_ready ? ACE6_UFCS_POWER_READY : 0);
     mock_buck_control = 0;
     mock_buck_error = 0;
-    ufcs_auth_start_mode(ready, 0x22d90000, ACE6_BATTERY_SN28_UFCS_INITIAL_PDO);
+    ufcs_auth_start_mode(ready, 0x22d90000, profile);
     assert(battery.ufcs_initial_pdo);
     ufcs_auth_verify();
     ufcs_reply(verdict);
@@ -19,7 +19,8 @@ ufcs_initial_ready(uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict, bool
     mock_ufcs_word = UINT64_C(1) << 35 | UINT64_C(1100) << 16 | 1095;
     ufcs_reply(1);
     assert(pending && query == ACE6_UFCS_PDOS);
-    mock_pdo = (struct ace6_ufcs_pdo){ 3300, 5000, 500, 6000, 20, 50, 1 };
+    const unsigned max_mv = profile == ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE ? 11000 : 5000;
+    mock_pdo = (struct ace6_ufcs_pdo){ 3300, max_mv, 500, 6000, 20, 50, 1 };
     ufcs_reply(1);
     ufcs_read_probe_vbus();
     ufcs_reply(0);
@@ -34,7 +35,7 @@ test_ufcs_initial_pdo(void)
         ICL_TIMEOUT, SET_REJECT, TEMPERATURE, ROLE_CHANGE,
         UNPLUG, REPLACED, RETURN, MISSING_SOURCE, EXCESS_SOURCE, INVALID_VBUS, PUMP_ACTIVE };
     for (unsigned scenario = OK; scenario <= PUMP_ACTIVE; scenario++) {
-        ufcs_initial_ready(scenario == CABLE ? 700 : 12000,
+        ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_INITIAL_PDO, scenario == CABLE ? 700 : 12000,
             scenario == DENIED ? ACE6_UFCS_DENIED : ACE6_UFCS_VERIFIED,
             scenario != LATE_READY && scenario != NO_READY);
         if (scenario == DENIED || scenario == CABLE) {
@@ -148,4 +149,97 @@ test_ufcs_initial_pdo(void)
         }
     }
     puts("UFCS initial PDO: PMIH010X suspend, early/late readiness, ordered SETs, cancellation and handoff passed");
+}
+
+static void
+test_ufcs_bypass_probe(void)
+{
+    static const uint32_t request_mv[] = { 5000, 7000, 8000, 8100, 8200 };
+    static const int32_t readback_uv[] = { 4984000, 6998000, 7993000, 8098000, 8206000 };
+    enum { PASS, NO_READY, PARTIAL_ACK, SUSPEND_LOST, STALE_VBUS, STALLED_RAIL, NEW_CHANNEL, HOT, HIGH_EXIT };
+    for (unsigned scenario = PASS; scenario <= HIGH_EXIT; scenario++) {
+        ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
+        mock_gauge.cell_max_mv = 3887;
+        assert(battery.ufcs_bypass_probe && pending && query == ACE6_USB_MOISTURE);
+        ufcs_reply(0);
+        assert(set_pending && set_control == ACE6_PMIC_SET_ICL_UA && set_value == 0);
+        mock_buck_control = ACE6_BUCK_USB_SUSPEND;
+        ufcs_reply(0);
+        for (unsigned i = 0; i < sizeof(request_mv) / sizeof(request_mv[0]); i++) {
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            if (i) {
+                assert(!pending && !set_pending && battery.ufcs.pdo.phase == UFCS_PDO_WAIT_READY);
+                assert(battery_poll() && !pending && !set_pending);
+                if (scenario == NO_READY) {
+                    now = battery.ufcs.pdo.send_deadline;
+                    assert(battery_poll() && !pending && !set_pending);
+                    break;
+                }
+                ufcs_notices |= ACE6_UFCS_POWER_READY;
+                assert(battery_poll());
+            }
+            assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == request_mv[i]);
+            ufcs_reply(0);
+            assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MA && set_value == 800);
+            if (i && scenario == PARTIAL_ACK) {
+                reply_error = EPROTO;
+                assert(battery_poll() && !set_pending);
+                break;
+            }
+            if (i && scenario == SUSPEND_LOST) {
+                mock_buck_control = 0;
+                assert(battery_poll() && set_pending && battery.ufcs.pdo.cancelled);
+                ufcs_reply(0);
+                break;
+            }
+            if (i && scenario == NEW_CHANNEL) {
+                ufcs_replace_channel();
+                break;
+            }
+            if (i && scenario == HOT) {
+                mock_btb.mos_mc = ACE6_UFCS_BTB_LIMIT_MC;
+                ufcs_reply(0);
+                break;
+            }
+            ufcs_reply(0);
+            assert(battery.ufcs.phase == BATT_UFCS_PDO_VERIFY_VBUS && !pending && !set_pending);
+            assert(battery.ufcs.due_ms == now + UFCS_ADSP_PDO_SETTLE_MS);
+            now = battery.ufcs.due_ms - 1;
+            assert(battery_poll() && !pending && !set_pending);
+            ++now;
+            assert(battery_poll() && pending && query == ACE6_USB_VOLTAGE);
+            if (i && scenario == STALLED_RAIL) {
+                ufcs_reply(readback_uv[i - 1]);
+                break;
+            }
+            ufcs_reply(readback_uv[i]);
+            assert(pending && query == ACE6_UFCS_ADSP_MOS);
+            if (i && scenario == STALE_VBUS) {
+                ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+                ufcs_reply(0);
+                assert(pending && query == ACE6_USB_IN_STATUS && !set_pending);
+                ufcs_reply(1);
+                assert(pending && query == ACE6_USB_VOLTAGE);
+                ufcs_reply(readback_uv[i]);
+                assert(pending && query == ACE6_UFCS_ADSP_MOS);
+            }
+            ufcs_reply(0);
+        }
+        assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+        assert(!battery.ufcs.owns_pump && !mock_pump_active && !mock_watchdog_armed);
+        if (scenario == HIGH_EXIT) {
+            assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
+            ufcs_reply(0);
+            now = battery.ufcs.due_ms;
+            assert(battery_poll() && pending && query == ACE6_UFCS_ADSP_MOS);
+            ufcs_reply(0);
+            ufcs_reply_exit_input(1, 8206000);
+            assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && battery.ufcs.owns_session &&
+                battery.ufcs.buck_suspend_queued && !set_pending);
+            now = battery.ufcs.due_ms;
+        }
+        ufcs_complete_exit(scenario != NEW_CHANNEL);
+        assert(battery.policy_stopped && !battery.ufcs.buck_suspend_queued);
+    }
+    puts("UFCS BYPASS probe: fresh ready per pair, settled VBUS, interlocks, and verified 5 V handoff passed");
 }
