@@ -27,7 +27,7 @@ static struct {
 	bool input_known, input_valid, input_present, role_valid, role_reverse;
 	enum ace6_battery_reply reply;
 	struct ace6_pmic_sample sample;
-	struct ace6_ufcs_session_id auth_session;
+	struct ace6_ufcs_session_id auth_session, verified_session;
 } pmic;
 /* Kept outside pmic so a channel reset cannot reuse an old session ID. */
 static struct ace6_ufcs_session_id pmic_ufcs_session = { .attachment = 1, .transport = 1 };
@@ -329,6 +329,9 @@ pmic_queue_request(unsigned id, const uint8_t *data, unsigned bytes, bool set)
 		pmic.pending_id = id;
 		pmic.pending_epoch = id == ACE6_USB_POWER_ROLE ? pmic.role_epoch : pmic.input_epoch;
 		if (!set && pmic_ufcs_auth_slot(id)) pmic.auth_session = pmic_ufcs_session;
+		if ((!set && pmic_ufcs_auth_slot(id)) ||
+		    (set && (id == ACE6_PMIC_UFCS_START || id == ACE6_PMIC_UFCS_EXIT)))
+			pmic.verified_session = (struct ace6_ufcs_session_id){ 0 };
 		pmic.set_deadline = set ? now_us() + PMIC_SET_TIMEOUT_US : 0;
 		pmic.reply = ACE6_BATT_UNMATCHED;
 		if (set && id == ACE6_PMIC_UFCS_START) pmic.ufcs_notices &= ~ACE6_UFCS_SESSION_READY;
@@ -361,6 +364,9 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 		unsigned cancelled_by = 0;
 		if ((set && id == ACE6_PMIC_UFCS_START) || (!set && pmic_ufcs_auth_slot(id)))
 			cancelled_by = ACE6_UFCS_SESSION_ABORT;
+		bool ufcs_suspend = session && set && id == ACE6_PMIC_SET_ICL_UA;
+		if (ufcs_suspend)
+			cancelled_by = ACE6_UFCS_SESSION_ABORT | ACE6_UFCS_STOP_PUMP;
 		/* A read with no live snapshot can open the channel. Once
 		 * ready, wait for the caller to supply its new session ID. */
 		if (!set && session && !session->transport) {
@@ -368,6 +374,7 @@ pmic_send_request(unsigned id, const uint8_t *data, unsigned bytes, bool set,
 			return EAGAIN;
 		}
 		if ((session && !ace6_ufcs_same_session(*session, pmic_ufcs_session)) ||
+		    (ufcs_suspend && !ace6_ufcs_same_session(*session, pmic.verified_session)) ||
 		    (pmic.ufcs_notices & cancelled_by)) {
 			lck_mtx_unlock(&glink_rx_lock);
 			return ECANCELED;
@@ -419,8 +426,9 @@ int
 ace6_adsp_pmic_set_in_session(enum ace6_pmic_control control, uint32_t value,
     const struct ace6_ufcs_session_id *session)
 {
-	/* The capability probe has no PDO execution or authenticated pump owner. */
+	/* Only the serialized UFCS transaction may submit the PDO pair. */
 	if (control == ACE6_PMIC_UFCS_PDO_MV || control == ACE6_PMIC_UFCS_PDO_MA) return EOPNOTSUPP;
+	if (session && control == ACE6_PMIC_SET_ICL_UA && value != 0) return EINVAL;
 	uint8_t data[ACE6_BATT_BYTES];
 	if (!ace6_pmic_encode_control(control, value, data)) return EINVAL;
 	return pmic_send_request(control, data, sizeof(data), true, session);
@@ -462,6 +470,8 @@ pmic_result_locked(struct ace6_pmic_sample *sample, const struct ace6_ufcs_sessi
 	return EAGAIN;
 }
 
+#include "ace6_ufcs_pdo.inc"
+
 int
 ace6_adsp_pmic_result_in_session(struct ace6_pmic_sample *sample, const struct ace6_ufcs_session_id *session)
 {
@@ -478,7 +488,10 @@ ace6_adsp_pmic_ufcs_auth_result(enum ace6_ufcs_verdict *verdict, const struct ac
 	unsigned slot = verdict ? PMIC_UFCS_VERIFY_SLOT : PMIC_UFCS_PROVISION_SLOT;
 	lck_mtx_lock(&glink_rx_lock);
 	int error = pmic_result_locked(verdict ? &sample : NULL, session, slot);
-	if (verdict) *verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
+	if (verdict) {
+		*verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
+		if (*verdict == ACE6_UFCS_VERIFIED) pmic.verified_session = *session;
+	}
 	lck_mtx_unlock(&glink_rx_lock);
 	return error;
 }

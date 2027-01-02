@@ -97,7 +97,10 @@ enum battery_ufcs_phase {
 	BATT_UFCS_WAIT_VERIFY, BATT_UFCS_VERIFY,
 	BATT_UFCS_WAIT_PDO, BATT_UFCS_READ_PDO, BATT_UFCS_WAIT_EMARK, BATT_UFCS_READ_EMARK,
 	BATT_UFCS_WAIT_POWER, BATT_UFCS_READ_POWER, BATT_UFCS_PROBE_VBUS,
-	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_WAIT_PDO_POWER, BATT_UFCS_EXIT_STOP_PUMP,
+	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_WAIT_PDO_POWER,
+	BATT_UFCS_PDO_CHECK_MOISTURE, BATT_UFCS_PDO_SUSPEND_BUCK, BATT_UFCS_PDO_CHECK_ICL,
+	BATT_UFCS_PDO_REQUEST, BATT_UFCS_PDO_SOURCE_LOW, BATT_UFCS_PDO_SOURCE_HIGH,
+	BATT_UFCS_PDO_VERIFY_VBUS, BATT_UFCS_PDO_VERIFY_MOS, BATT_UFCS_EXIT_STOP_PUMP,
 	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP,
 	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS,
 };
@@ -105,17 +108,18 @@ enum battery_ufcs_phase {
 struct battery_ufcs {
 	enum battery_ufcs_phase phase;
 	struct ace6_ufcs_caps caps;
+	struct ace6_ufcs_pdo_transaction pdo;
 	struct ace6_ufcs_btb_window btb;
 	struct ace6_ufcs_session_id session, request_session, idle_session;
 	struct ace6_ufcs_provider_reply provider;
 	struct ace6_pmic_sample response;
 	enum ace6_ufcs_verdict verdict;
 	unsigned notices, exit_polls;
-	uint32_t info_low;
+	uint32_t info_low, source_low;
 	uint64_t due_ms, deadline_ms, pump_retry_ms, input_deadline_ms;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested, input_waiting, response_ready;
-	bool verified_adapter;
+	bool verified_adapter, buck_suspend_queued;
 };
 
 /* Only the ADSP worker accesses this state. The GLINK transport owns the reply slot. */
@@ -152,7 +156,7 @@ static struct {
 	int32_t active_type;
 	bool qc2_policy;
 	bool qc3_compat;
-	bool ufcs_probe, ufcs_auth;
+	bool ufcs_probe, ufcs_auth, ufcs_initial_pdo;
 	struct battery_ufcs ufcs;
 	struct {
 		enum battery_qc2_phase phase;
@@ -217,6 +221,7 @@ battery_start(void)
 	if (battery.qc3_compat) hakios_tl("ace6-battery: QC3 fixed-voltage qualification\n");
 	battery.qc2_policy = mode == ACE6_BATTERY_SN28_QC2_POLICY || battery.qc3_compat;
 	battery.ufcs_auth = false;
+	battery.ufcs_initial_pdo = mode == ACE6_BATTERY_SN28_UFCS_INITIAL_PDO;
 	battery.ufcs_probe = mode == ACE6_BATTERY_SN28_UFCS_PROBE;
 	if (battery.ufcs_probe) hakios_tl("ace6-battery: UFCS capability qualification\n");
 	battery.ufcs = (struct battery_ufcs){ 0 };
@@ -247,10 +252,11 @@ battery_start(void)
 	battery.sdp_gear.valid = false;
 	battery.charge_policy = mode == ACE6_BATTERY_SN28_CHARGE_POLICY || battery.sdp_qualify;
 	if (!ace6_adsp_pmic_start(battery.usb_only)) return false;
-	if (mode == ACE6_BATTERY_SN28_UFCS_AUTH) {
+	if (mode == ACE6_BATTERY_SN28_UFCS_AUTH || battery.ufcs_initial_pdo) {
 		battery.ufcs_probe = battery.ufcs_auth = battery_ufcs_provider_start();
 		battery.dcp_policy = true;
 		hakios_tl("ace6-battery: UFCS 5V authorization endpoint ready=%u\n", (unsigned)battery.ufcs_auth);
+		if (battery.ufcs_initial_pdo) hakios_tl("ace6-battery: UFCS initial PDO qualification\n");
 	}
 	if (battery.sdp_qualify && !ace6_usbdischg_start(battery.native_policy))
 		hakios_tl("ace6-battery: PM8550VS USB discharge GPIO not ready\n");

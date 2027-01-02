@@ -1,47 +1,38 @@
 /* SPDX-License-Identifier: MIT */
-/*
- * Candidate UFCS PDO executor, built by the host PMIC fixture. The 5 V
- * capability probe has no runtime caller for these writes. Before enabling
- * one, the battery worker must own the authenticated session, supply a fresh
- * protection ceiling, and own pump shutdown and verified handoff.
- */
-#include "../power/Ace6UfcsControl.h"
-
-enum ufcs_pdo_phase {
-	UFCS_PDO_IDLE, UFCS_PDO_WAIT_READY, UFCS_PDO_WAIT_VOLTAGE_ACK,
-	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_CONFIRM_CURRENT, UFCS_PDO_FINISHED,
-};
-
 enum { UFCS_PDO_READY_TIMEOUT_US = ACE6_UFCS_POWER_READY_MS * 1000 };
 
-struct ufcs_pdo_transaction {
-	struct ace6_ufcs_session_id session;
-	struct ace6_ufcs_request request;
-	uint64_t send_deadline;
-	enum ufcs_pdo_phase phase;
-	bool cancelled;
-	int result;
-};
-
 static bool
-ufcs_pdo_begin(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+ufcs_pdo_begin(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     enum ace6_ufcs_verdict verdict, const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request)
 {
 	if (pdo->phase != UFCS_PDO_IDLE || verdict != ACE6_UFCS_VERIFIED ||
 	    !verified.attachment || !verified.transport || !request.ma ||
 	    ace6_ufcs_source_ceiling_ma(caps, request.mv, request.ma) != request.ma)
 		return false;
-	*pdo = (struct ufcs_pdo_transaction){
+	*pdo = (struct ace6_ufcs_pdo_transaction){
 		.session = verified, .request = request, .phase = UFCS_PDO_WAIT_READY,
 		.send_deadline = now_us() + UFCS_PDO_READY_TIMEOUT_US,
 	};
 	return true;
 }
 
+bool
+ace6_adsp_pmic_ufcs_initial_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps)
+{
+	lck_mtx_lock(&glink_rx_lock);
+	bool started = ace6_ufcs_same_session(verified, pmic_ufcs_session) &&
+	    ace6_ufcs_same_session(verified, pmic.verified_session) &&
+	    ufcs_pdo_begin(pdo, verified, ACE6_UFCS_VERIFIED, caps,
+	    (struct ace6_ufcs_request){ ACE6_UFCS_START_MIN_MV, ACE6_UFCS_START_MA });
+	lck_mtx_unlock(&glink_rx_lock);
+	return started;
+}
+
 /* Caller holds glink_rx_lock. On cancellation drain an in-flight ACK on
  * its original channel, or let the PMIC timeout retire the slot. */
 static int
-ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     enum ace6_ufcs_verdict verdict, uint32_t protection_ma)
 {
 	if (!adsp_hw_up || !pmic.wanted || !pmic.opened || !pmic.remote || pmic.closing ||
@@ -49,11 +40,12 @@ ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_
 		return ECANCELED;
 
 	if (!ace6_ufcs_same_session(pdo->session, pmic_ufcs_session) ||
+	    !ace6_ufcs_same_session(pdo->session, pmic.verified_session) ||
 	    !ace6_ufcs_same_session(pdo->session, verified) || verdict != ACE6_UFCS_VERIFIED ||
 	    pdo->request.ma > protection_ma || (pmic.ufcs_notices & (ACE6_UFCS_SESSION_ABORT | ACE6_UFCS_STOP_PUMP)))
 		pdo->cancelled = true;
 
-	if (pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK || pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK) {
+	if (ace6_ufcs_pdo_ack_pending(pdo)) {
 		unsigned expected = pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK ?
 		    ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA;
 		if (!pmic.pending || pmic.pending_id != expected) return ECANCELED;
@@ -91,7 +83,7 @@ ufcs_pdo_step_locked(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_
  * exit, including a lost ACK after a write the firmware may have applied.
  * The owner must verify shutdown before handing power back to the buck path. */
 static int
-ufcs_pdo_poll(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+ufcs_pdo_poll(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     enum ace6_ufcs_verdict verdict, uint32_t protection_ma)
 {
 	if (pdo->phase == UFCS_PDO_IDLE) return EINVAL;
@@ -104,4 +96,11 @@ ufcs_pdo_poll(struct ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id veri
 		pdo->result = error;
 	}
 	return error;
+}
+
+int
+ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    uint32_t protection_ma)
+{
+	return ufcs_pdo_poll(pdo, verified, ACE6_UFCS_VERIFIED, protection_ma);
 }

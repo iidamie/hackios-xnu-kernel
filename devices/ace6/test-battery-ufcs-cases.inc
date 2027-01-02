@@ -33,10 +33,10 @@ ufcs_reply(int32_t value)
 }
 
 static void
-ufcs_auth_prepare(bool armed_watchdog)
+ufcs_auth_prepare_mode(bool armed_watchdog, unsigned battery_mode)
 {
     reset_dcp();
-    mode = ACE6_BATTERY_SN28_UFCS_AUTH;
+    mode = battery_mode;
     assert(battery_start() && battery.ufcs_auth && battery.cv_available);
     mock_ufcs_session = (struct ace6_ufcs_session_id){ 100, 200 };
     ufcs_notices = 0;
@@ -52,6 +52,12 @@ ufcs_auth_prepare(bool armed_watchdog)
     assert(battery_poll() && pending && query == ACE6_BATT_UFCS_RUNNING);
     ufcs_reply(0);
     assert(pending && query == ACE6_UFCS_ADSP_MOS);
+}
+
+static void
+ufcs_auth_prepare(bool armed_watchdog)
+{
+    ufcs_auth_prepare_mode(armed_watchdog, ACE6_BATTERY_SN28_UFCS_AUTH);
 }
 
 static void
@@ -87,11 +93,12 @@ test_ufcs_btb_admission(void)
 }
 
 static void
-ufcs_auth_start(unsigned ready, uint32_t vendor)
+ufcs_auth_start_mode(unsigned ready, uint32_t vendor, unsigned battery_mode)
 {
     const struct ace6_ufcs_provider_reply provider = { .bytes = { [0] = 0x5a, [15] = 0xa5 } };
     struct ace6_ufcs_provider_command command;
-    ufcs_auth_preflight(false);
+    ufcs_auth_prepare_mode(false, battery_mode);
+    ufcs_reply(0);
     assert(ace6_ufcs_provider_issue(&mock_provider, &command));
     ufcs_notices = ACE6_UFCS_STOP_PUMP;
     assert(battery_poll() && !pending && !set_pending && battery.ufcs.phase == BATT_UFCS_PROVIDER);
@@ -107,6 +114,12 @@ ufcs_auth_start(unsigned ready, uint32_t vendor)
     assert(pending && query == ACE6_UFCS_DEVICE_LOW);
     ufcs_reply(0x47822206);
     ufcs_reply(vendor);
+}
+
+static void
+ufcs_auth_start(unsigned ready, uint32_t vendor)
+{
+    ufcs_auth_start_mode(ready, vendor, ACE6_BATTERY_SN28_UFCS_AUTH);
 }
 
 static void
@@ -1232,11 +1245,14 @@ test_ufcs_monitor_btb(void)
     puts("UFCS BTB: admission, independent freshness, distinct hot groups, cooldown and verified stop passed");
 }
 
+#include "test-battery-ufcs-initial-cases.inc"
+
 int
 main(void)
 {
     test_ufcs_auth_bridge();
     test_ufcs_verified_capabilities();
+    test_ufcs_initial_pdo();
     test_ufcs_usb_handoff();
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();

@@ -835,6 +835,20 @@ test_ufcs_auth_slot(void)
 		assert(ace6_adsp_pmic_ufcs_auth_result(&verdict, &session) == verification[check].error &&
 		    verdict == verification[check].verdict);
 		assert(!pmic.pending);
+		struct ace6_ufcs_pdo_transaction pdo = { 0 };
+		assert(ace6_adsp_pmic_ufcs_initial_pdo(&pdo, session, &ufcs_pdo_test_caps) ==
+		    (verification[check].verdict == ACE6_UFCS_VERIFIED));
+		if (pdo.phase == UFCS_PDO_WAIT_READY) {
+			available = true;
+			ufcs_pdo_notice(0x70);
+			assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800) == EAGAIN);
+			ufcs_pdo_check_write(0x37, 5000);
+			ufcs_pdo_reply(0x37, 0);
+			assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800) == EAGAIN);
+			ufcs_pdo_check_write(0x38, 800);
+			ufcs_pdo_reply(0x38, 0);
+			assert(!ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800));
+		}
 		session = pmic_ufcs_session;
 	}
 	puts("UFCS GLINK authentication: separate provisioning and verdict, fragmented replies, malformed and stale replies passed");

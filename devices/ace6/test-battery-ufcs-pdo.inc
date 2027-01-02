@@ -1,5 +1,4 @@
 /* SPDX-License-Identifier: MIT */
-#include "../../xnu26/files/bsd/dev/ace6/adsp/ace6_ufcs_pdo.inc"
 
 static void
 ufcs_pdo_test_open(void)
@@ -13,6 +12,7 @@ ufcs_pdo_test_open(void)
 	pmic.intents.head = &peer;
 	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
 	assert(!ufcs_test_get(ACE6_USB_POWER_ROLE, ACE6_USB_NOT_REVERSE));
+	pmic.verified_session = pmic_ufcs_session;
 	available = true;
 }
 
@@ -57,7 +57,7 @@ static const struct ace6_ufcs_caps ufcs_pdo_test_caps = {
 static const struct ace6_ufcs_request ufcs_pdo_test_pair = { 8200, 800 };
 
 static int
-ufcs_pdo_test_poll(struct ufcs_pdo_transaction *pdo, uint32_t protection_ma)
+ufcs_pdo_test_poll(struct ace6_ufcs_pdo_transaction *pdo, uint32_t protection_ma)
 {
 	return ufcs_pdo_poll(pdo, pdo->session, ACE6_UFCS_VERIFIED, protection_ma);
 }
@@ -66,7 +66,7 @@ static void
 test_ufcs_pdo_transaction(void)
 {
 	ufcs_pdo_test_open();
-	struct ufcs_pdo_transaction pdo = { 0 };
+	struct ace6_ufcs_pdo_transaction pdo = { 0 };
 	struct ace6_ufcs_session_id session = pmic_ufcs_session;
 	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_DENIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
 	assert(!ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps,
@@ -106,7 +106,7 @@ test_ufcs_pdo_transaction(void)
 	assert(ufcs_pdo_test_poll(&pdo, 800) == 0 && !pmic.pending);
 	assert(!ace6_adsp_pmic_ufcs_power_ready(&session));
 
-	pdo = (struct ufcs_pdo_transaction){ 0 };
+	pdo = (struct ace6_ufcs_pdo_transaction){ 0 };
 	assert(ufcs_pdo_begin(&pdo, session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
 	ufcs_pdo_notice(0x70);
@@ -123,7 +123,7 @@ test_ufcs_pdo_failures(void)
 		for (unsigned scenario = TIMEOUT; scenario <= REVOKE; ++scenario) {
 			if (stage == WAIT_READY && scenario == REJECT) continue;
 			ufcs_pdo_test_open();
-			struct ufcs_pdo_transaction pdo = { 0 };
+			struct ace6_ufcs_pdo_transaction pdo = { 0 };
 			assert(ufcs_pdo_begin(&pdo, pmic_ufcs_session, ACE6_UFCS_VERIFIED,
 			    &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
 			uint32_t property = 0x37;
@@ -180,7 +180,7 @@ test_ufcs_pdo_failures(void)
 	/* The voltage took effect, but no TX intent is available for current.
 	 * The terminal failure allows the owner to issue EXIT on this session. */
 	ufcs_pdo_test_open();
-	struct ufcs_pdo_transaction pdo = { 0 };
+	struct ace6_ufcs_pdo_transaction pdo = { 0 };
 	assert(ufcs_pdo_begin(&pdo, pmic_ufcs_session, ACE6_UFCS_VERIFIED, &ufcs_pdo_test_caps, ufcs_pdo_test_pair));
 	ufcs_pdo_notice(0x70);
 	assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN);

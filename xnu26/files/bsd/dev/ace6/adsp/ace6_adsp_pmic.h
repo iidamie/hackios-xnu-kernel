@@ -4,6 +4,27 @@
 
 #include "Ace6PmicControl.h"
 #include "Ace6UfcsWire.h"
+#include "../power/Ace6UfcsControl.h"
+
+enum ace6_ufcs_pdo_phase {
+	UFCS_PDO_IDLE, UFCS_PDO_WAIT_READY, UFCS_PDO_WAIT_VOLTAGE_ACK,
+	UFCS_PDO_SEND_CURRENT, UFCS_PDO_WAIT_CURRENT_ACK, UFCS_PDO_CONFIRM_CURRENT, UFCS_PDO_FINISHED,
+};
+
+struct ace6_ufcs_pdo_transaction {
+	struct ace6_ufcs_session_id session;
+	struct ace6_ufcs_request request;
+	uint64_t send_deadline;
+	enum ace6_ufcs_pdo_phase phase;
+	bool cancelled;
+	int result;
+};
+
+static inline bool
+ace6_ufcs_pdo_ack_pending(const struct ace6_ufcs_pdo_transaction *pdo)
+{
+	return pdo->phase == UFCS_PDO_WAIT_VOLTAGE_ACK || pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK;
+}
 
 bool ace6_adsp_pmic_start(bool subscribe_usb);
 void ace6_adsp_pmic_stop(void);
@@ -27,6 +48,12 @@ bool ace6_adsp_pmic_take_usb_notice(bool *connected);
 unsigned ace6_adsp_pmic_take_ufcs_notices(struct ace6_ufcs_session_id *session);
 /* Read the current session's 0x70 latch without consuming it. */
 bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session);
+/* Only the battery worker owns the transaction. It must confirm buck input
+ * suspend before starting and drain a pending ACK even when revoking access. */
+bool ace6_adsp_pmic_ufcs_initial_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps);
+int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    uint32_t protection_ma);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */
 int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query);
 void ace6_adsp_pmic_reconnect(void);

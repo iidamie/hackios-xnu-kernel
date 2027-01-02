@@ -328,6 +328,42 @@ int ace6_adsp_pmic_ufcs_auth_result(enum ace6_ufcs_verdict *verdict, const struc
     if (verdict) *verdict = error ? ACE6_UFCS_NO_VERDICT : sample.value;
     return error;
 }
+bool ace6_adsp_pmic_ufcs_initial_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    const struct ace6_ufcs_caps *caps)
+{
+    assert(!pending && !set_pending && mock_ufcs_power_ready);
+    if (!ace6_ufcs_same_session(verified, mock_ufcs_session) ||
+        !ace6_ufcs_start_request(caps, 5000, 800, &pdo->request)) return false;
+    pdo->session = verified;
+    pdo->phase = UFCS_PDO_WAIT_READY;
+    return true;
+}
+int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
+    uint32_t protection_ma)
+{
+    if (!ace6_ufcs_same_transport(verified, mock_ufcs_session)) return ECANCELED;
+    if (!protection_ma || !ace6_ufcs_same_session(verified, mock_ufcs_session)) pdo->cancelled = true;
+    if (ace6_ufcs_pdo_ack_pending(pdo)) {
+        int error = ace6_adsp_pmic_result_in_session(NULL, &pdo->session);
+        if (error) return error;
+        if (pdo->cancelled) return ECANCELED;
+        if (pdo->phase == UFCS_PDO_WAIT_CURRENT_ACK) {
+            mock_ufcs_power_ready = false;
+            pdo->phase = UFCS_PDO_FINISHED;
+            return 0;
+        }
+        pdo->phase = UFCS_PDO_SEND_CURRENT;
+    }
+    if (pdo->cancelled) return ECANCELED;
+    int error = ace6_adsp_pmic_ufcs_input(&verified, true, NULL);
+    if (error) return error;
+    bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
+    error = ace6_adsp_pmic_set(voltage ? ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA,
+        voltage ? pdo->request.mv : pdo->request.ma);
+    if (error) return error;
+    pdo->phase = voltage ? UFCS_PDO_WAIT_VOLTAGE_ACK : UFCS_PDO_WAIT_CURRENT_ACK;
+    return EAGAIN;
+}
 '''
 
 test = Path(__file__).with_name('test-battery-pmic-cases.inc').read_text()
