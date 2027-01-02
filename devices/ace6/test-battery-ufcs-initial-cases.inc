@@ -27,7 +27,8 @@ ufcs_initial_ready(uint32_t cable_limit_ma, enum ace6_ufcs_verdict verdict)
 static void
 test_ufcs_initial_pdo(void)
 {
-    enum { OK, DENIED, CABLE, WATER, ICL_REFUSED, ICL_TIMEOUT, SET_REJECT, TEMPERATURE, ROLE_CHANGE,
+    enum { OK, DENIED, CABLE, WATER, SUSPEND_NOT_SET, SUSPEND_READ_ERROR, SUSPEND_REFRESH,
+        ICL_TIMEOUT, SET_REJECT, TEMPERATURE, ROLE_CHANGE,
         UNPLUG, REPLACED, RETURN, MISSING_SOURCE, EXCESS_SOURCE, INVALID_VBUS, PUMP_ACTIVE };
     for (unsigned scenario = OK; scenario <= PUMP_ACTIVE; scenario++) {
         ufcs_initial_ready(scenario == CABLE ? 700 : 12000,
@@ -52,10 +53,22 @@ test_ufcs_initial_pdo(void)
             continue;
         }
         ufcs_reply(0);
-        assert(pending && query == ACE6_USB_INPUT_LIMIT && !set_pending);
-        ufcs_reply(scenario == ICL_REFUSED ? 500000 : 0);
-        if (scenario == ICL_REFUSED) {
-            assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
+        assert(pending && query == ACE6_USB_SUSPEND_PMIC && !set_pending);
+        if (scenario == SUSPEND_READ_ERROR) {
+            reply_error = EPROTO;
+            assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending);
+            continue;
+        }
+        if (scenario == SUSPEND_REFRESH) {
+            ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+            ufcs_reply(1);
+            assert(!set_pending && pending && query == ACE6_USB_IN_STATUS);
+            ufcs_reply(1);
+            assert(!set_pending && pending && query == ACE6_USB_SUSPEND_PMIC);
+        }
+        ufcs_reply(scenario == SUSPEND_NOT_SET || scenario == SUSPEND_REFRESH ? 0 : 1);
+        if (scenario == SUSPEND_NOT_SET || scenario == SUSPEND_REFRESH) {
+            assert(battery.ufcs.phase == BATT_UFCS_EXIT_CHECK && !set_pending && battery.ufcs.pdo.phase == UFCS_PDO_IDLE);
             continue;
         }
         assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 5000);

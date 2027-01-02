@@ -313,7 +313,8 @@ The probe records the result, then verifies exit and hands off to DCP.
 
 `--battery-ufcs-initial-pdo` selects development mode 13. After the same
 authenticated readiness checks, it confirms dry USB input, suspends the buck
-with USB ICL and checks that the independent ICL GET reads zero. The only PDO
+with USB ICL SET 0 and independently requires `USB_SUSPEND_PMIC` to read 1.
+The ICL GET reports a separate current-limit setting. The only PDO
 pair in this profile is 5000 mV / 800 mA. Voltage and current use the shared
 PMIC slot with separate acknowledgements. The worker then reads adapter
 `SOURCE_INFO`, wired VBUS and both MOS states, and exits. Only the normal buck

@@ -286,9 +286,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	if (check_sink || ufcs->phase == BATT_UFCS_EXIT) {
 		int error = battery_ufcs_check_input(now, &live, check_sink);
 		if (error == EAGAIN) {
-			/* A notice during the voltage read supersedes the sink
-			 * snapshot. Read VBUS again after requalification. */
-			if (ufcs->phase == BATT_UFCS_PROBE_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS)
+			/* A notice can supersede suspend or voltage confirmation.
+			 * Take a new sample after input requalification. */
+			if (ufcs->phase == BATT_UFCS_PDO_CHECK_SUSPEND ||
+			    ufcs->phase == BATT_UFCS_PROBE_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS)
 				ufcs->response_ready = false;
 			return 10;
 		}
@@ -463,13 +464,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			battery_ufcs_advance(BATT_UFCS_PDO_SUSPEND_BUCK, now);
 			break;
 		case BATT_UFCS_PDO_SUSPEND_BUCK:
-			battery_ufcs_advance(BATT_UFCS_PDO_CHECK_ICL, now);
+			battery_ufcs_advance(BATT_UFCS_PDO_CHECK_SUSPEND, now);
 			break;
-		case BATT_UFCS_PDO_CHECK_ICL:
-			if (sample.value != 0) return battery_ufcs_end(now, EBUSY);
+		case BATT_UFCS_PDO_CHECK_SUSPEND:
+			hakios_tl("ace6-battery: UFCS buck input USB_SUSPEND_PMIC=%d\n", sample.value);
+			if (sample.value != 1) return battery_ufcs_end(now, EBUSY);
 			if (!ace6_adsp_pmic_ufcs_initial_pdo(&ufcs->pdo, live, &ufcs->caps))
 				return battery_ufcs_end(now, EACCES);
-			hakios_tl("ace6-battery: UFCS buck input suspended ICL_uA=%d\n", sample.value);
 			battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
 			break;
 		case BATT_UFCS_PDO_SOURCE_LOW:
@@ -725,8 +726,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_SET_ICL_UA, 0, &live);
 		if (!error) ufcs->buck_suspend_queued = true;
 		break;
-	case BATT_UFCS_PDO_CHECK_ICL:
-		error = ace6_adsp_pmic_send_in_session(ACE6_USB_INPUT_LIMIT, &live);
+	case BATT_UFCS_PDO_CHECK_SUSPEND:
+		error = ace6_adsp_pmic_send_in_session(ACE6_USB_SUSPEND_PMIC, &live);
 		break;
 	case BATT_UFCS_PDO_SOURCE_LOW:
 	case BATT_UFCS_PDO_SOURCE_HIGH:
