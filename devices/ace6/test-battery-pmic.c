@@ -763,6 +763,32 @@ test_ufcs_wire(void)
 #include "test-battery-ufcs-pdo.inc"
 
 static void
+test_ufcs_source_input(void)
+{
+	ufcs_pdo_test_open();
+	struct ace6_ufcs_session_id session = pmic_ufcs_session;
+	struct ace6_pmic_sample sample;
+	assert(!ace6_adsp_pmic_send_in_session(ACE6_UFCS_SOURCE_LOW, &session));
+	make_reply(ACE6_UFCS_SOURCE_LOW, (500 << 16) | 25, 0, incoming + 16);
+	assert(pmic_receive(GLINK_TX_DATA, 1, 0, ACE6_BATT_BYTES, 0));
+	assert(!ace6_adsp_pmic_result_in_session(&sample, &session));
+	assert(sample.value == ((500 << 16) | 25));
+
+	/* A plugin IRQ invalidates input even when the attachment ID stays. */
+	available = true;
+	ufcs_pdo_notice(0x57);
+	assert(ace6_adsp_pmic_send_in_session(ACE6_UFCS_SOURCE_HIGH, &session) == EAGAIN);
+	assert(!pmic.pending && available);
+	assert(!ufcs_test_get(ACE6_USB_IN_STATUS, 1));
+	available = true;
+	assert(ace6_ufcs_same_session(pmic_ufcs_session, session));
+	ufcs_pdo_notice(0x73);
+	assert(ace6_adsp_pmic_send_in_session(ACE6_UFCS_SOURCE_LOW, &session) == ECANCELED);
+	assert(!pmic.pending && available);
+	assert(ace6_adsp_pmic_take_ufcs_notices(NULL) == ACE6_UFCS_STOP_PUMP);
+}
+
+static void
 test_ufcs_auth_slot(void)
 {
 	memset(&pmic, 0, sizeof(pmic));
@@ -867,6 +893,7 @@ main(void)
 	test_ufcs_pdo_failures();
 	test_ufcs_session_results();
 	test_ufcs_input_confirmation();
+	test_ufcs_source_input();
 	test_ufcs_auth_slot();
 	puts("PLQ110 PMIC GET/SET, USB notifications, GLINK intents, fragmented replies, and channel close passed");
 	return 0;

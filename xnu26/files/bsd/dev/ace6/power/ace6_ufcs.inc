@@ -25,6 +25,12 @@ battery_ufcs_advance(enum battery_ufcs_phase phase, uint64_t due)
 }
 
 static bool
+battery_ufcs_reading_source(enum battery_ufcs_phase phase)
+{
+	return phase == BATT_UFCS_PDO_SOURCE_LOW || phase == BATT_UFCS_PDO_SOURCE_HIGH;
+}
+
+static bool
 battery_ufcs_qualify(const struct ace6_wired_input *input, const struct ace6_wired_limits *limits,
     uint64_t now)
 {
@@ -43,6 +49,7 @@ static unsigned
 battery_ufcs_end(uint64_t now, int error)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
+	ufcs->source_low = 0;
 	ufcs->response_ready = false;
 	ufcs->input_waiting = false;
 	ufcs->input_deadline_ms = 0;
@@ -224,7 +231,12 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 	    ufcs->pdo.request.mv, ufcs->pdo.request.ma);
 	if (battery.ufcs_bypass_probe)
 		battery_ufcs_advance(BATT_UFCS_PDO_VERIFY_VBUS, battery_now_ms() + UFCS_ADSP_PDO_SETTLE_MS);
-	else battery_ufcs_advance(BATT_UFCS_PDO_SOURCE_LOW, now);
+	else {
+		ufcs->source_low = 0;
+		ufcs->phase = BATT_UFCS_PDO_SOURCE_LOW;
+		ufcs->due_ms = now;
+		ufcs->deadline_ms = now + ACE6_UFCS_MONITOR_MS;
+	}
 	return 10;
 }
 
@@ -236,6 +248,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	struct ace6_ufcs_session_id live;
 	ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
 	bool exiting = ufcs->phase >= BATT_UFCS_EXIT_STOP_PUMP;
+	bool reading_source = battery_ufcs_reading_source(ufcs->phase);
+	bool source_expired = reading_source && now >= ufcs->deadline_ms;
 	bool abort_probe = false;
 	if (!exiting && !ufcs->foreign_session) {
 		const struct ace6_ufcs_btb_sample btb = ace6_usbtemp_btb_snapshot();
@@ -256,7 +270,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			abort_reason = "initial PDO protection";
 		else if (ufcs->ramp_deadline_ms && now >= ufcs->ramp_deadline_ms)
 			abort_reason = "BYPASS probe deadline";
-		else if (battery.ufcs_bypass_probe && ufcs->phase >= BATT_UFCS_PDO_VERIFY_VBUS &&
+		else if (battery.ufcs_initial_pdo && ufcs->phase > BATT_UFCS_PDO_REQUEST &&
 		    battery_ufcs_confirm_buck(false))
 			abort_reason = "buck input no longer suspended";
 		abort_probe = abort_reason != NULL;
@@ -268,7 +282,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	if (ufcs->input_waiting) {
 		struct ace6_pmic_sample input;
 		int error = ace6_adsp_pmic_result_in_session(&input, &ufcs->request_session);
-		if (error == EAGAIN && now < ufcs->input_deadline_ms) return 10;
+		if (error == EAGAIN && !source_expired && now < ufcs->input_deadline_ms) return 10;
 		ufcs->input_waiting = false;
 		if (error && error != EPROTO && error != ECANCELED) ace6_adsp_pmic_reconnect();
 		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
@@ -314,6 +328,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		ufcs->response_ready = true;
 		if (ufcs->phase == BATT_UFCS_START) ufcs->deadline_ms = now + UFCS_EVENT_MS;
 	}
+	if (reading_source && battery_now_ms() >= ufcs->deadline_ms)
+		return battery_ufcs_end(now, ETIMEDOUT);
 	if (ufcs->response_ready) {
 		ufcs->notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
 		if (!exiting && ufcs->owns_pump && (ufcs->notices & ACE6_UFCS_STOP_PUMP)) {
@@ -344,6 +360,13 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	if (check_sink || ufcs->phase == BATT_UFCS_EXIT) {
 		int error = battery_ufcs_check_input(now, &live, check_sink);
 		if (error == EAGAIN) {
+			/* A port recheck makes both words of the source sample stale.
+			 * Keep the original deadline when restarting on the same sink. */
+			if (reading_source) {
+				ufcs->source_low = 0;
+				ufcs->response_ready = false;
+				ufcs->phase = BATT_UFCS_PDO_SOURCE_LOW;
+			}
 			/* A notice can supersede voltage confirmation.
 			 * Take a new sample after input requalification. */
 			if (ufcs->phase == BATT_UFCS_PROBE_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS)
@@ -544,10 +567,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			break;
 		case BATT_UFCS_PDO_SOURCE_LOW:
 			ufcs->source_low = (uint32_t)sample.value;
-			battery_ufcs_advance(BATT_UFCS_PDO_SOURCE_HIGH, now);
+			ufcs->phase = BATT_UFCS_PDO_SOURCE_HIGH;
 			break;
 		case BATT_UFCS_PDO_SOURCE_HIGH: {
 			struct ace6_ufcs_source_info source = ace6_ufcs_source_info(ufcs->source_low, (uint32_t)sample.value);
+			ufcs->source_low = 0;
 			hakios_tl("ace6-battery: UFCS SOURCE_INFO mV=%u mA=%u connector_C=%d adapter_C=%d\n",
 			    source.mv, source.ma, source.connector_c, source.adapter_c);
 			if (!ace6_wired_5v_rail(source.mv * 1000) || source.ma > ACE6_UFCS_START_MA)
@@ -819,7 +843,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	if (error) return battery_ufcs_end(now, error == EAGAIN ? ETIMEDOUT : error);
 	ufcs->request_session = live;
 	ufcs->waiting = true;
-	if (ufcs->phase != BATT_UFCS_PROBE_VBUS && ufcs->phase != BATT_UFCS_PDO_VERIFY_VBUS)
+	if (ufcs->phase != BATT_UFCS_PROBE_VBUS && ufcs->phase != BATT_UFCS_PDO_VERIFY_VBUS &&
+	    !battery_ufcs_reading_source(ufcs->phase))
 		ufcs->deadline_ms = now + UFCS_REPLY_MS;
 	return 10;
 }
