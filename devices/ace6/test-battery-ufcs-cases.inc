@@ -1282,6 +1282,7 @@ main(void)
     test_ufcs_initial_pdo();
     test_ufcs_bypass_probe();
     test_ufcs_bypass_gauge();
+    test_ufcs_bypass_before_voltage_write();
     test_ufcs_usb_handoff();
     test_ufcs_attachment_refresh();
     test_ufcs_capabilities();

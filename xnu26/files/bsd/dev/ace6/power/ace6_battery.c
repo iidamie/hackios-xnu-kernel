@@ -120,7 +120,7 @@ struct battery_ufcs {
 	uint32_t info_low, source_low, last_pdo_mv;
 	uint64_t due_ms, deadline_ms, pump_retry_ms, input_deadline_ms;
 	uint64_t ramp_deadline_ms, gauge_request, gauge_deadline_ms;
-	uint64_t source_started_ms, source_deadline_ms;
+	uint64_t source_started_ms, source_deadline_ms, pdo_valid_through_ms;
 	int32_t pdo_vbus_uv, last_pdo_vbus_uv;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested, input_waiting, response_ready;

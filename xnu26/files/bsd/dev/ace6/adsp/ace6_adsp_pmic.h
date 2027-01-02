@@ -14,9 +14,9 @@ enum ace6_ufcs_pdo_phase {
 struct ace6_ufcs_pdo_transaction {
 	struct ace6_ufcs_session_id session;
 	struct ace6_ufcs_request request, acknowledged;
-	uint64_t send_deadline;
+	uint64_t send_deadline; /* Absolute monotonic time in microseconds. */
 	enum ace6_ufcs_pdo_phase phase;
-	bool cancelled;
+	bool cancelled, refresh_needed;
 	int result;
 };
 
@@ -54,8 +54,11 @@ bool ace6_adsp_pmic_ufcs_power_ready(const struct ace6_ufcs_session_id *session)
  * last complete SET pair; rail and pump state require independent reads. */
 bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
     const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request);
+/* ESTALE is recoverable only before the first SET. Refresh the measurements
+ * and replan within the original READY deadline. UINT64_MAX permits a first
+ * write that does not depend on a timed measurement. */
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma);
+    uint32_t protection_ma, uint64_t valid_through_ms);
 /* EAGAIN identifies the read needed to confirm the input or sink role. */
 int ace6_adsp_pmic_ufcs_input(const struct ace6_ufcs_session_id *session, bool sink, unsigned *query);
 void ace6_adsp_pmic_reconnect(void);

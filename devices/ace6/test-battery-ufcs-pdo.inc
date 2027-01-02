@@ -59,7 +59,7 @@ static const struct ace6_ufcs_request ufcs_pdo_test_initial = { 5000, 800 };
 static int
 ufcs_pdo_test_poll(struct ace6_ufcs_pdo_transaction *pdo, uint32_t protection_ma)
 {
-	return ace6_adsp_pmic_ufcs_poll_pdo(pdo, pdo->session, protection_ma);
+	return ace6_adsp_pmic_ufcs_poll_pdo(pdo, pdo->session, protection_ma, UINT64_MAX);
 }
 
 static void
@@ -184,6 +184,61 @@ test_ufcs_pdo_loaded(void)
 	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, next));
 	assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, ufcs_pdo_test_initial));
 	puts("UFCS loaded PDO: stock current sequence, readback boundary, rejected requests and protection revocation passed");
+}
+
+static void
+test_ufcs_pdo_sample_deadline(void)
+{
+	enum { AT_BOUNDARY, EXPIRED, NO_READY, FOREIGN, TIMED_OUT };
+	for (unsigned scenario = AT_BOUNDARY; scenario <= TIMED_OUT; scenario++) {
+		ufcs_pdo_test_open();
+		struct ace6_ufcs_session_id session = pmic_ufcs_session;
+		struct ace6_ufcs_pdo_transaction pdo = {
+			.session = session, .phase = UFCS_PDO_FINISHED, .acknowledged = { 5000, 800 },
+		};
+		const struct ace6_ufcs_request proposal = { 7000, 800 }, revised = { 7300, 800 };
+		const struct ace6_ufcs_pdo_transaction last_pair = pdo;
+		assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, proposal));
+		const uint64_t ready_deadline = pdo.send_deadline;
+		if (scenario != NO_READY) ufcs_pdo_notice(0x70);
+		uint64_t valid_through = clock_us / 1000 + 500;
+		clock_us = (valid_through + (scenario != AT_BOUNDARY)) * 1000;
+		int error = ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, valid_through);
+		if (scenario == AT_BOUNDARY) {
+			assert(error == EAGAIN && pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK);
+			ufcs_pdo_check_write(0x37, proposal.mv);
+		} else {
+			assert(error == ESTALE && pdo.phase == UFCS_PDO_WAIT_READY && pdo.refresh_needed && !pmic.pending);
+			assert(pdo.acknowledged.mv == last_pair.acknowledged.mv && pdo.acknowledged.ma == last_pair.acknowledged.ma);
+			assert(ace6_adsp_pmic_ufcs_power_ready(&session) == (scenario != NO_READY));
+			if (scenario == FOREIGN || scenario == TIMED_OUT) {
+				if (scenario == FOREIGN) ufcs_pdo_test_open();
+				else clock_us = ready_deadline;
+				assert(!ace6_adsp_pmic_ufcs_begin_pdo(&pdo, pmic_ufcs_session, &ufcs_pdo_test_caps, revised));
+				assert(ufcs_pdo_test_poll(&pdo, 800) == (scenario == FOREIGN ? ECANCELED : ETIMEDOUT));
+				assert(!pmic.pending);
+				continue;
+			}
+			assert(ace6_adsp_pmic_ufcs_begin_pdo(&pdo, session, &ufcs_pdo_test_caps, revised));
+			assert(!pdo.refresh_needed && pdo.send_deadline == ready_deadline);
+			if (scenario == NO_READY) {
+				assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && !pmic.pending);
+				ufcs_pdo_notice(0x70);
+			}
+			assert(ufcs_pdo_test_poll(&pdo, 800) == EAGAIN && pmic.pending);
+			ufcs_pdo_check_write(0x37, revised.mv);
+		}
+		/* A measurement deadline cannot abandon a pair after its first SET.
+		 * Live protection and cancellation still apply to both writes. */
+		clock_us += 1000;
+		ufcs_pdo_reply(0x37, 0);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0) == EAGAIN && pmic.pending);
+		ufcs_pdo_check_write(0x38, 800);
+		ufcs_pdo_reply(0x38, 0);
+		assert(ace6_adsp_pmic_ufcs_poll_pdo(&pdo, session, 800, 0) == 0 && !pmic.pending);
+		assert(pdo.acknowledged.mv == (scenario == AT_BOUNDARY ? proposal.mv : revised.mv));
+	}
+	puts("UFCS PDO: sampled first-write deadline, replanning and ready latch lifetime passed");
 }
 
 static void

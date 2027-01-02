@@ -259,7 +259,7 @@ test_ufcs_bypass_probe(void)
                 assert(!pending && !set_pending && battery.ufcs.pdo.phase == UFCS_PDO_WAIT_READY);
                 assert(battery_poll() && !pending && !set_pending);
                 if (scenario == NO_READY) {
-                    now = battery.ufcs.pdo.send_deadline;
+                    now = battery.ufcs.pdo.send_deadline / 1000;
                     assert(battery_poll() && !pending && !set_pending);
                     break;
                 }
@@ -361,6 +361,79 @@ test_ufcs_bypass_probe(void)
     }
     assert(!mock_gauge_request);
     puts("UFCS BYPASS probe: fresh ready per pair, settled VBUS, interlocks, and verified 5 V handoff passed");
+}
+
+static void
+test_ufcs_bypass_before_voltage_write(void)
+{
+    enum { OLD_SOURCE, OLD_GAUGE, PORT_REFRESH, TIMEOUT, DETACH, RETURN };
+    for (unsigned scenario = OLD_SOURCE; scenario <= RETURN; scenario++) {
+        now += 1000;
+        ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
+        mock_gauge.cell_max_mv = 3887;
+        ufcs_reply(0);
+        mock_buck_control = ACE6_BUCK_USB_SUSPEND;
+        ufcs_reply(0);
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 5000);
+        ufcs_reply(0);
+        ufcs_reply(0);
+        now = battery.ufcs.due_ms;
+        assert(battery_poll());
+        ufcs_reply_bypass_source(4980);
+        ufcs_reply(4984000);
+        if (scenario == OLD_GAUGE) mock_ufcs_gauge_age_ms = 950;
+        assert(pending && query == ACE6_UFCS_ADSP_MOS);
+        ufcs_reply(0);
+        mock_ufcs_gauge_age_ms = 0;
+        assert(!set_pending && !pending && battery.ufcs.pdo.phase == UFCS_PDO_WAIT_READY);
+        assert(battery.ufcs.pdo.acknowledged.mv == 5000 && !battery.ufcs.last_pdo_mv);
+        const uint64_t ready_deadline = battery.ufcs.pdo.send_deadline;
+        if (scenario == OLD_GAUGE) assert(battery.ufcs.pdo_valid_through_ms == now + 50);
+        ufcs_notices |= ACE6_UFCS_POWER_READY;
+        if (scenario == PORT_REFRESH) {
+            ufcs_refresh = ACE6_UFCS_REFRESH_INPUT;
+            assert(battery_poll() && pending && query == ACE6_USB_IN_STATUS && !set_pending);
+            ufcs_reply(1);
+        } else {
+            now = battery.ufcs.pdo_valid_through_ms + 1;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            assert(battery_poll() && !set_pending && !pending);
+        }
+        assert(battery.ufcs.pdo.refresh_needed && battery.ufcs.pdo.send_deadline == ready_deadline);
+        assert(battery.ufcs.phase == BATT_UFCS_PDO_SOURCE_LOW && !battery.ufcs.source.mv);
+        assert(!battery.ufcs.last_pdo_mv);
+        if (scenario == RETURN) {
+            assert(battery_quiesce());
+        } else {
+            if (!pending) assert(battery_poll());
+            assert(pending && query == ACE6_UFCS_SOURCE_LOW && !set_pending);
+            if (scenario == DETACH) {
+                ufcs_reply(498 << 16);
+                assert(pending && query == ACE6_UFCS_SOURCE_HIGH);
+                ufcs_notices |= ACE6_UFCS_ATTACHMENT_CHANGED;
+                ufcs_reply(80 | (85 << 8));
+            } else if (scenario == TIMEOUT) {
+                now = ready_deadline / 1000;
+                mock_btb.started_ms = mock_btb.sampled_ms = now;
+                ufcs_reply(498 << 16);
+            } else {
+                ufcs_reply_bypass_source(4990);
+                ufcs_reply(4988000);
+                assert(pending && query == ACE6_UFCS_ADSP_MOS);
+                ufcs_reply(0);
+                assert(!set_pending && !pending && battery.ufcs.pdo.send_deadline == ready_deadline);
+                assert(!battery.ufcs.pdo.refresh_needed && battery.ufcs.pdo.acknowledged.mv == 5000);
+                assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 7000);
+                assert(battery.ufcs.last_pdo_mv == 5000 && battery.ufcs.last_pdo_vbus_uv == 4988000);
+                assert(battery_quiesce() && set_pending);
+                ufcs_reply(0);
+            }
+        }
+        assert(!set_pending && !pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+        assert(!mock_gauge_request && !battery.ufcs.pdo_valid_through_ms && !battery.ufcs.source.mv);
+        ufcs_complete_exit(scenario != DETACH);
+    }
+    puts("UFCS BYPASS: pre-SET source and gauge renewal, original deadline, detach and return passed");
 }
 
 static void

@@ -174,6 +174,7 @@ struct ace6_board_thermals ace6_usbtemp_board_snapshot(void) { return (struct ac
 static struct ace6_charge_gauge mock_gauge;
 static uint64_t mock_gauge_request, mock_gauge_epoch;
 static bool mock_gauge_unavailable, mock_gauge_pending;
+static uint64_t mock_ufcs_gauge_age_ms;
 bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
 {
     memset(out, 0, ACE6_CHARGE_CV_RECORD_SIZE);
@@ -203,8 +204,9 @@ void ace6_sn28_ufcs_end_sampling(uint64_t request)
 bool ace6_sn28_ufcs_snapshot(uint64_t request, struct ace6_charge_gauge *out)
 {
     assert(request && request == mock_gauge_request);
-    if (mock_gauge_pending || !ace6_sn28_charge_snapshot(out)) return false;
-    out->sampled_ms = now;
+    if (mock_gauge_pending || mock_ufcs_gauge_age_ms > ACE6_SN28_UFCS_MAX_AGE_MS ||
+        now < mock_ufcs_gauge_age_ms || !ace6_sn28_charge_snapshot(out)) return false;
+    out->sampled_ms = now - mock_ufcs_gauge_age_ms;
     return true;
 }
 static uint64_t mach_absolute_time(void) { return now; }
@@ -364,16 +366,18 @@ bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct
 {
     assert(!pending && !set_pending);
     assert(request.ma == ACE6_UFCS_START_MA);
+    bool refreshing = pdo->phase == UFCS_PDO_WAIT_READY && pdo->refresh_needed;
     if (!ace6_ufcs_same_session(verified, mock_ufcs_session) ||
+        (refreshing && now * 1000 >= pdo->send_deadline) ||
         ace6_ufcs_source_ceiling_ma(caps, request.mv, request.ma) != request.ma) return false;
     *pdo = (struct ace6_ufcs_pdo_transaction){
         .session = verified, .request = request, .acknowledged = pdo->acknowledged, .phase = UFCS_PDO_WAIT_READY,
-        .send_deadline = now + ACE6_UFCS_POWER_READY_MS,
+        .send_deadline = refreshing ? pdo->send_deadline : (now + ACE6_UFCS_POWER_READY_MS) * 1000,
     };
     return true;
 }
 int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma)
+    uint32_t protection_ma, uint64_t valid_through_ms)
 {
     if (!ace6_ufcs_same_transport(verified, mock_ufcs_session)) return ECANCELED;
     if (!protection_ma || !ace6_ufcs_same_session(verified, mock_ufcs_session)) pdo->cancelled = true;
@@ -393,8 +397,14 @@ int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct a
     int error = ace6_adsp_pmic_ufcs_input(&verified, true, NULL);
     if (error) return error;
     bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
-    if (voltage && !mock_ufcs_power_ready)
-        return now < pdo->send_deadline ? EAGAIN : ETIMEDOUT;
+    if (voltage) {
+        if (now * 1000 >= pdo->send_deadline) return ETIMEDOUT;
+        if (pdo->refresh_needed || now > valid_through_ms) {
+            pdo->refresh_needed = true;
+            return ESTALE;
+        }
+        if (!mock_ufcs_power_ready) return EAGAIN;
+    }
     error = ace6_adsp_pmic_set(voltage ? ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA,
         voltage ? pdo->request.mv : pdo->request.ma);
     if (error) return error;

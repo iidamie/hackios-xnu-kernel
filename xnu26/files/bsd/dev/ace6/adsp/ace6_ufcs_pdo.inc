@@ -3,7 +3,7 @@ enum { UFCS_PDO_READY_TIMEOUT_US = ACE6_UFCS_POWER_READY_MS * 1000 };
 
 static bool
 ufcs_pdo_request_ok(const struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id session,
-    const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request)
+    const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request, bool refreshing)
 {
 	if (request.mv < ACE6_UFCS_START_MIN_MV || request.mv > ACE6_UFCS_TARGET_MV ||
 	    request.ma < ACE6_UFCS_CURRENT_MIN_MA ||
@@ -11,7 +11,8 @@ ufcs_pdo_request_ok(const struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufc
 		return false;
 	if (pdo->phase == UFCS_PDO_IDLE)
 		return request.mv == ACE6_UFCS_START_MIN_MV && request.ma == ACE6_UFCS_START_MA;
-	if (pdo->phase != UFCS_PDO_FINISHED || pdo->result || !ace6_ufcs_same_session(pdo->session, session))
+	if ((!refreshing && pdo->phase != UFCS_PDO_FINISHED) || pdo->cancelled || pdo->result ||
+	    !ace6_ufcs_same_session(pdo->session, session))
 		return false;
 	/* PLQ110 reaches its loaded target at 800 mA first. Current work
 	 * then keeps VBUS at the target while it changes the current limit. */
@@ -24,15 +25,18 @@ ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6
     const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request)
 {
 	lck_mtx_lock(&glink_rx_lock);
+	const uint64_t now = now_us();
+	bool refreshing = pdo->phase == UFCS_PDO_WAIT_READY && pdo->refresh_needed;
 	bool started = adsp_hw_up && pmic.wanted && pmic.opened && pmic.remote && !pmic.closing &&
 	    ace6_ufcs_same_session(verified, pmic_ufcs_session) &&
 	    ace6_ufcs_same_session(verified, pmic.verified_session) &&
 	    !(pmic.ufcs_notices & (ACE6_UFCS_SESSION_ABORT | ACE6_UFCS_STOP_PUMP)) &&
-	    ufcs_pdo_request_ok(pdo, verified, caps, request);
+	    (!refreshing || now < pdo->send_deadline) && ufcs_pdo_request_ok(pdo, verified, caps, request, refreshing);
 	if (started) {
 		*pdo = (struct ace6_ufcs_pdo_transaction){
 			.session = verified, .request = request, .acknowledged = pdo->acknowledged,
-			.phase = UFCS_PDO_WAIT_READY, .send_deadline = now_us() + UFCS_PDO_READY_TIMEOUT_US,
+			.phase = UFCS_PDO_WAIT_READY,
+			.send_deadline = refreshing ? pdo->send_deadline : now + UFCS_PDO_READY_TIMEOUT_US,
 		};
 	}
 	lck_mtx_unlock(&glink_rx_lock);
@@ -43,7 +47,7 @@ ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6
  * its original channel, or let the PMIC timeout retire the slot. */
 static int
 ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma)
+    uint32_t protection_ma, uint64_t valid_through_ms)
 {
 	if (!adsp_hw_up || !pmic.wanted || !pmic.opened || !pmic.remote || pmic.closing ||
 	    !ace6_ufcs_same_transport(pdo->session, pmic_ufcs_session))
@@ -74,6 +78,10 @@ ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_ses
 	if (pdo->phase == UFCS_PDO_CONFIRM_CURRENT) return 0;
 
 	bool voltage = pdo->phase == UFCS_PDO_WAIT_READY;
+	if (voltage && (pdo->refresh_needed || now_us() / 1000 > valid_through_ms)) {
+		pdo->refresh_needed = true;
+		return ESTALE;
+	}
 	if (pmic.pending || (voltage && !(pmic.ufcs_notices & ACE6_UFCS_POWER_READY))) return EAGAIN;
 	enum ace6_pmic_control control = voltage ? ACE6_PMIC_UFCS_PDO_MV : ACE6_PMIC_UFCS_PDO_MA;
 	uint8_t wire[ACE6_BATT_BYTES];
@@ -90,14 +98,14 @@ ufcs_pdo_step_locked(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_ses
  * The owner must verify shutdown before handing power back to the buck path. */
 int
 ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct ace6_ufcs_session_id verified,
-    uint32_t protection_ma)
+    uint32_t protection_ma, uint64_t valid_through_ms)
 {
 	if (pdo->phase == UFCS_PDO_IDLE) return EINVAL;
 	if (pdo->phase == UFCS_PDO_FINISHED) return pdo->result;
 	lck_mtx_lock(&glink_rx_lock);
-	int error = ufcs_pdo_step_locked(pdo, verified, protection_ma);
+	int error = ufcs_pdo_step_locked(pdo, verified, protection_ma, valid_through_ms);
 	lck_mtx_unlock(&glink_rx_lock);
-	if (error != EAGAIN) {
+	if (error != EAGAIN && error != ESTALE) {
 		pdo->acknowledged = error ? (struct ace6_ufcs_request){ 0 } : pdo->request;
 		pdo->phase = UFCS_PDO_FINISHED;
 		pdo->result = error;

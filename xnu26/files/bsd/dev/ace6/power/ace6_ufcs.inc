@@ -45,9 +45,12 @@ battery_ufcs_restart_source(void)
 static void
 battery_ufcs_begin_source(uint64_t due)
 {
-	battery.ufcs.source_deadline_ms = due + ACE6_UFCS_MONITOR_MS;
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	ufcs->source_deadline_ms = due + ACE6_UFCS_MONITOR_MS;
+	if (ufcs->pdo.refresh_needed && ufcs->source_deadline_ms > ufcs->pdo.send_deadline / 1000)
+		ufcs->source_deadline_ms = ufcs->pdo.send_deadline / 1000;
 	battery_ufcs_restart_source();
-	battery.ufcs.due_ms = due;
+	ufcs->due_ms = due;
 }
 
 static bool
@@ -90,6 +93,7 @@ battery_ufcs_end(uint64_t now, int error)
 	ufcs->source = (struct ace6_ufcs_source_info){ 0 };
 	ufcs->source_started_ms = 0;
 	ufcs->source_deadline_ms = 0;
+	ufcs->pdo_valid_through_ms = 0;
 	ufcs->response_ready = false;
 	ufcs->input_waiting = false;
 	ufcs->input_deadline_ms = 0;
@@ -249,10 +253,11 @@ battery_ufcs_bypass_step(void)
 		return battery_ufcs_end(now, 0);
 	}
 	if (action != ACE6_UFCS_START_ADJUST) return battery_ufcs_end(now, ERANGE);
-	ufcs->last_pdo_mv = applied_mv;
-	ufcs->last_pdo_vbus_uv = ufcs->pdo_vbus_uv;
 	if (!ace6_adsp_pmic_ufcs_begin_pdo(&ufcs->pdo, ufcs->session, &ufcs->caps, next))
 		return battery_ufcs_end(now, EACCES);
+	const uint64_t source_expiry = ufcs->source_started_ms + ACE6_UFCS_MONITOR_MS;
+	const uint64_t gauge_expiry = gauge.sampled_ms + ACE6_SN28_UFCS_MAX_AGE_MS;
+	ufcs->pdo_valid_through_ms = source_expiry < gauge_expiry ? source_expiry : gauge_expiry;
 	ufcs->gauge_deadline_ms = 0;
 	battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
 	return 10;
@@ -277,13 +282,23 @@ static unsigned
 battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
+	bool waiting_to_send = ufcs->pdo.phase == UFCS_PDO_WAIT_READY;
+	bool ramp = battery.ufcs_bypass_probe && ufcs->pdo.acknowledged.mv;
 	int buck_error = 0;
 	/* A latched cancellation only needs to drain the outstanding ACK. */
 	if (!abort_probe && !ufcs->pdo.cancelled)
-		buck_error = battery_ufcs_confirm_buck(ufcs->pdo.phase == UFCS_PDO_WAIT_READY &&
+		buck_error = battery_ufcs_confirm_buck(waiting_to_send &&
 		    ace6_adsp_pmic_ufcs_power_ready(&ufcs->session));
 	int error = ace6_adsp_pmic_ufcs_poll_pdo(&ufcs->pdo, ufcs->session,
-	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA);
+	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA, ramp ? ufcs->pdo_valid_through_ms : UINT64_MAX);
+	if (error == ESTALE) {
+		battery_ufcs_begin_source(battery_now_ms());
+		return 10;
+	}
+	if (ramp && waiting_to_send && ufcs->pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK) {
+		ufcs->last_pdo_mv = ufcs->pdo.acknowledged.mv;
+		ufcs->last_pdo_vbus_uv = ufcs->pdo_vbus_uv;
+	}
 	if (error == EAGAIN) return 10;
 	if (error == ECANCELED && buck_error) error = buck_error;
 	if (error) return battery_ufcs_end(now, error);
@@ -324,6 +339,8 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			abort_reason = "initial PDO protection";
 		else if (ufcs->ramp_deadline_ms && now >= ufcs->ramp_deadline_ms)
 			abort_reason = "BYPASS probe deadline";
+		else if (ufcs->pdo.refresh_needed && now >= ufcs->pdo.send_deadline / 1000)
+			abort_reason = "PDO readiness deadline during measurement refresh";
 		else if (ufcs->gauge_deadline_ms && now >= ufcs->gauge_deadline_ms)
 			abort_reason = "BYPASS gauge deadline";
 		else if (ufcs->ramp_deadline_ms && !ufcs->gauge_request)
@@ -428,6 +445,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			if (ufcs->phase == BATT_UFCS_PDO_VERIFY_VBUS || ufcs->phase == BATT_UFCS_PDO_VERIFY_MOS) {
 				if (battery.ufcs_bypass_probe) battery_ufcs_begin_source(now);
 				else battery_ufcs_restart_source();
+			}
+			if (battery.ufcs_bypass_probe && ufcs->phase == BATT_UFCS_PDO_REQUEST &&
+			    ufcs->pdo.phase == UFCS_PDO_WAIT_READY && ufcs->pdo.acknowledged.mv) {
+				ufcs->pdo.refresh_needed = true;
+				battery_ufcs_begin_source(now);
 			}
 			return 10;
 		}
