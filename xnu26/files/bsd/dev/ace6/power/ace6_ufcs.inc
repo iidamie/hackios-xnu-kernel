@@ -6,7 +6,7 @@ enum {
 	UFCS_EMARK_EVENT_MS = 600, UFCS_POWER_EVENT_MS = 200,
 	UFCS_PROVIDER_MS = 20000, UFCS_PROVIDER_POLL_MS = 50,
 	UFCS_EXIT_POLLS = 30, UFCS_EXIT_POLL_MS = 20, UFCS_EXIT_SETTLE_MS = 300,
-	UFCS_ADSP_PDO_SETTLE_MS = 100, UFCS_BYPASS_PROBE_MS = 10000,
+	UFCS_ADSP_PDO_SETTLE_MS = 100, UFCS_BYPASS_PROBE_MS = 10000, UFCS_BYPASS_GAUGE_WAIT_MS = 1000,
 };
 
 static void
@@ -45,10 +45,20 @@ battery_ufcs_qualify(const struct ace6_wired_input *input, const struct ace6_wir
 	return true;
 }
 
+static void
+battery_ufcs_release_gauge(void)
+{
+	if (!battery.ufcs.gauge_request) return;
+	ace6_sn28_ufcs_end_sampling(battery.ufcs.gauge_request);
+	battery.ufcs.gauge_request = 0;
+	battery.ufcs.gauge_deadline_ms = 0;
+}
+
 static unsigned
 battery_ufcs_end(uint64_t now, int error)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
+	battery_ufcs_release_gauge();
 	ufcs->source_low = 0;
 	ufcs->response_ready = false;
 	ufcs->input_waiting = false;
@@ -86,11 +96,11 @@ battery_ufcs_end(uint64_t now, int error)
 }
 
 static bool
-battery_ufcs_safe(uint64_t now)
+battery_ufcs_safe(void)
 {
 	struct ace6_charge_gauge gauge;
 	return battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe() &&
-	    ace6_sn28_charge_snapshot(&gauge, now) && gauge.pack_verified;
+	    ace6_sn28_charge_snapshot(&gauge) && gauge.pack_verified;
 }
 
 static int
@@ -98,12 +108,11 @@ battery_ufcs_verify_inputs(void)
 {
 	struct ace6_charge_gauge gauge;
 	const struct ace6_ufcs_btb_sample btb = ace6_usbtemp_btb_snapshot();
-	/* The ADC worker can publish between the start of this poll and
-	 * the snapshot. Evaluate freshness after copying the sample. */
+	/* Evaluate the BTB timestamp after copying the ADC worker's sample. */
 	uint64_t now = battery_now_ms();
 	/* This stage only covers original Oplus adapters. Use the stock SOC
 	 * admission ceiling and a fresh, cool three-channel BTB sample. */
-	if (!ace6_sn28_charge_snapshot(&gauge, now) || !gauge.pack_verified ||
+	if (!ace6_sn28_charge_snapshot(&gauge) || !gauge.pack_verified ||
 	    gauge.soc < 0 || gauge.soc > 90) return EPERM;
 	if (!ace6_ufcs_btb_fresh(&btb, now)) return EAGAIN;
 	return ace6_ufcs_btb_hot(&btb) ? EPERM : 0;
@@ -120,12 +129,12 @@ battery_ufcs_pump_idle(bool *idle)
 }
 
 static bool
-battery_ufcs_attachment_ok(uint64_t now)
+battery_ufcs_attachment_ok(void)
 {
 	struct ace6_ufcs_session_id live;
 	battery.ufcs.notices |= ace6_adsp_pmic_take_ufcs_notices(&live);
 	return battery_check_notice() && ace6_ufcs_same_session(battery.ufcs.session, live) &&
-	    !(battery.ufcs.notices & ACE6_UFCS_SESSION_ABORT) && battery_ufcs_safe(now);
+	    !(battery.ufcs.notices & ACE6_UFCS_SESSION_ABORT) && battery_ufcs_safe();
 }
 
 static void
@@ -139,6 +148,7 @@ static void
 battery_ufcs_stop_owned(uint64_t now, bool final_attempt)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
+	battery_ufcs_release_gauge();
 	if (!ufcs->owns_pump || (!final_attempt && now < ufcs->pump_retry_ms)) return;
 	/* SC8517 is AP-owned hardware on SE8. Stop it even if GLINK is
 	 * unavailable or still holds an unrelated in-flight reply. */
@@ -173,18 +183,33 @@ battery_ufcs_check_input(uint64_t now, const struct ace6_ufcs_session_id *live, 
 }
 
 static unsigned
-battery_ufcs_bypass_step(uint64_t now)
+battery_ufcs_bypass_step(void)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	struct ace6_charge_gauge gauge;
-	if (!ace6_sn28_charge_snapshot(&gauge, now) || !gauge.pack_verified)
-		return battery_ufcs_end(now, EPERM);
+	bool fresh = ace6_sn28_ufcs_snapshot(ufcs->gauge_request, &gauge);
+	uint64_t now = battery_now_ms();
+	if (now >= ufcs->ramp_deadline_ms || (ufcs->gauge_deadline_ms && now >= ufcs->gauge_deadline_ms))
+		return battery_ufcs_end(now, ETIMEDOUT);
+	if (!battery_ufcs_attachment_ok() || (ufcs->notices & ACE6_UFCS_STOP_PUMP) || !ufcs->gauge_request)
+		return battery_ufcs_end(now, ECANCELED);
+	if (!fresh) {
+		if (!ufcs->gauge_deadline_ms) ufcs->gauge_deadline_ms = now + UFCS_BYPASS_GAUGE_WAIT_MS;
+		ufcs->phase = BATT_UFCS_BYPASS_WAIT_GAUGE;
+		return 10;
+	}
+	if (!gauge.pack_verified) return battery_ufcs_end(now, EPERM);
+	if (ufcs->phase == BATT_UFCS_BYPASS_WAIT_GAUGE) {
+		/* Confirmation made before waiting for the gauge is no longer current. */
+		battery_ufcs_advance(BATT_UFCS_PDO_VERIFY_VBUS, now);
+		return 10;
+	}
 	uint32_t target_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);
 	struct ace6_ufcs_request next;
 	enum ace6_ufcs_start_action action = ace6_ufcs_bypass_track(&ufcs->caps,
 	    gauge.cell_max_mv, ufcs->pdo_vbus_uv / 1000, ufcs->pdo.request.mv, ACE6_UFCS_START_MA, &next);
-	hakios_tl("ace6-battery: UFCS BYPASS PDO_mV=%u VBUS_uV=%d target_mV=%u next_mV=%u\n",
-	    ufcs->pdo.request.mv, ufcs->pdo_vbus_uv, target_mv, next.mv);
+	hakios_tl("ace6-battery: UFCS BYPASS PDO_mV=%u VBUS_uV=%d target_mV=%u next_mV=%u gauge_age_ms=%llu\n",
+	    ufcs->pdo.request.mv, ufcs->pdo_vbus_uv, target_mv, next.mv, (unsigned long long)(now - gauge.sampled_ms));
 	if (action == ACE6_UFCS_START_ENABLE_PUMP) {
 		hakios_tl("ace6-battery: UFCS BYPASS voltage verified with MOS off\n");
 		return battery_ufcs_end(now, 0);
@@ -194,6 +219,7 @@ battery_ufcs_bypass_step(uint64_t now)
 	ufcs->last_pdo_vbus_uv = ufcs->pdo_vbus_uv;
 	if (!ace6_adsp_pmic_ufcs_start_pdo(&ufcs->pdo, ufcs->session, &ufcs->caps, next.mv))
 		return battery_ufcs_end(now, EACCES);
+	ufcs->gauge_deadline_ms = 0;
 	battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
 	return 10;
 }
@@ -262,7 +288,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		    (ufcs->notices & ACE6_UFCS_STOP_PUMP)) abort_reason = "firmware pump stop";
 		else if (!connected) abort_reason = "PMIC channel offline";
 		else if (!ace6_ufcs_same_session(ufcs->session, live)) abort_reason = "session changed";
-		else if (!battery_ufcs_safe(now)) abort_reason = "charging protection";
+		else if (!battery_ufcs_safe()) abort_reason = "charging protection";
 		else if (ufcs->notices & ACE6_UFCS_SESSION_ABORT) abort_reason = "firmware notice";
 		else if (ufcs->btb.tripped || (ufcs->owns_pump && !fresh_btb)) abort_reason = "BTB protection";
 		else if (battery.ufcs_initial_pdo && ufcs->phase >= BATT_UFCS_PDO_CHECK_MOISTURE &&
@@ -270,6 +296,10 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			abort_reason = "initial PDO protection";
 		else if (ufcs->ramp_deadline_ms && now >= ufcs->ramp_deadline_ms)
 			abort_reason = "BYPASS probe deadline";
+		else if (ufcs->gauge_deadline_ms && now >= ufcs->gauge_deadline_ms)
+			abort_reason = "BYPASS gauge deadline";
+		else if (ufcs->ramp_deadline_ms && !ufcs->gauge_request)
+			abort_reason = "BYPASS gauge sampling withdrawn";
 		else if (battery.ufcs_initial_pdo && ufcs->phase > BATT_UFCS_PDO_REQUEST &&
 		    battery_ufcs_confirm_buck(false))
 			abort_reason = "buck input no longer suspended";
@@ -428,7 +458,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				battery_ufcs_read_exit_input(now);
 				break;
 			}
-			if (abort_probe || !battery_ufcs_attachment_ok(now))
+			if (abort_probe || !battery_ufcs_attachment_ok())
 				return battery_ufcs_end(now, ECANCELED);
 			if (battery.ufcs_auth) {
 				ufcs->phase = BATT_UFCS_WAIT_BTB;
@@ -532,7 +562,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 				    board.skin, board.cam_flash, board.wlan, board.pa1, board.rear_tof, board.gpio04);
 			else hakios_tl("ace6-battery: UFCS PM8550 IIO sample unavailable\n");
 			struct ace6_charge_gauge gauge;
-			if (ace6_sn28_charge_snapshot(&gauge, now)) {
+			if (ace6_sn28_charge_snapshot(&gauge)) {
 				uint32_t start_mv = ace6_ufcs_bypass_start_mv(gauge.cell_max_mv);
 				uint32_t ceiling_ma = ace6_ufcs_source_ceiling_ma(&ufcs->caps,
 				    ACE6_UFCS_TARGET_MV, ACE6_UFCS_BOARD_MAX_MA);
@@ -598,9 +628,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			bool idle;
 			int error = battery_ufcs_pump_idle(&idle);
 			if (error || !idle || sample.value != 0) return battery_ufcs_end(now, error ? error : EBUSY);
-			if (!battery_ufcs_attachment_ok(battery_now_ms()) || (ufcs->notices & ACE6_UFCS_STOP_PUMP))
+			if (battery.ufcs_bypass_probe) return battery_ufcs_bypass_step();
+			if (!battery_ufcs_attachment_ok() || (ufcs->notices & ACE6_UFCS_STOP_PUMP))
 				return battery_ufcs_end(now, ECANCELED);
-			if (battery.ufcs_bypass_probe) return battery_ufcs_bypass_step(battery_now_ms());
 			hakios_tl("ace6-battery: UFCS initial PDO readback verified with MOS off\n");
 			return battery_ufcs_end(now, 0);
 		}
@@ -653,6 +683,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		uint64_t due = ufcs->phase == BATT_UFCS_WAIT_HANDSHAKE ? ufcs->deadline_ms : now;
 		return battery_ufcs_end(due, ECANCELED);
 	}
+	if (ufcs->phase == BATT_UFCS_BYPASS_WAIT_GAUGE) return battery_ufcs_bypass_step();
 	if (ufcs->phase == BATT_UFCS_WAIT_BTB) {
 		/* Connector validity is published before the separate BTB
 		 * conversions. Missing data at admission is pending, not hot. */
@@ -736,7 +767,11 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 		if (error || !idle) return battery_ufcs_end(now, error ? error : EBUSY);
 		if (!ace6_adsp_pmic_ufcs_start_pdo(&ufcs->pdo, live, &ufcs->caps, ACE6_UFCS_START_MIN_MV))
 			return battery_ufcs_end(now, EACCES);
-		if (battery.ufcs_bypass_probe) ufcs->ramp_deadline_ms = now + UFCS_BYPASS_PROBE_MS;
+		if (battery.ufcs_bypass_probe) {
+			ufcs->gauge_request = ace6_sn28_ufcs_begin_sampling();
+			if (!ufcs->gauge_request) return battery_ufcs_end(now, ENXIO);
+			ufcs->ramp_deadline_ms = now + UFCS_BYPASS_PROBE_MS;
+		}
 		battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
 	}
 	if (ufcs->phase == BATT_UFCS_PDO_REQUEST) return battery_ufcs_poll_pdo(now, false);

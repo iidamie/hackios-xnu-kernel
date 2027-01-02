@@ -54,6 +54,7 @@ struct ace6_battery_usb {
 };
 
 enum { ACE6_CHARGE_CV_RECORD_SIZE = 28 };
+enum { ACE6_SN28_UFCS_MAX_AGE_MS = 1000 };
 
 struct ace6_charge_gauge {
 	uint64_t sampled_ms;
@@ -66,7 +67,10 @@ bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE]);
 
 unsigned ace6_battery_mode(void);
 void ace6_battery_display_power(bool on);
-bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms);
+bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample);
+uint64_t ace6_sn28_ufcs_begin_sampling(void);
+void ace6_sn28_ufcs_end_sampling(uint64_t request);
+bool ace6_sn28_ufcs_snapshot(uint64_t request, struct ace6_charge_gauge *sample);
 struct ace6_battery_usb ace6_battery_usb_snapshot(void);
 uint32_t ace6_battery_usb_generation(void);
 void ace6_sn28_usb_changed(void);

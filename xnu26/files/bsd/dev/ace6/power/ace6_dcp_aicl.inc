@@ -70,7 +70,7 @@ battery_poll_aicl(uint64_t now)
 			 * firmware limit separately before retaining this AICL result. */
 			if (sample.value <= 0 || (uint32_t)sample.value > ace6_dcp_aicl_current(&battery.aicl))
 				return battery_fail_aicl(now, EPROTO);
-			if (!battery_charge_still_safe(battery.aicl_input, battery.aicl_limits, now))
+			if (!battery_charge_still_safe(battery.aicl_input, battery.aicl_limits))
 				return battery_fail_aicl(now, EPERM);
 			battery.aicl_result_ua = ace6_dcp_aicl_current(&battery.aicl);
 			battery.requested_icl_ua = battery.aicl_result_ua;
@@ -91,7 +91,7 @@ battery_poll_aicl(uint64_t now)
 		}
 	}
 	if (!connected || battery.usb_dirty ||
-	    !battery_charge_still_safe(battery.aicl_input, battery.aicl_limits, now))
+	    !battery_charge_still_safe(battery.aicl_input, battery.aicl_limits))
 		return battery_fail_aicl(now, EPERM);
 	if (battery.aicl_phase == BATT_AICL_SETTLE) {
 		if (now < battery.aicl_due_ms) return 25;

@@ -117,7 +117,7 @@ ace6_ufcs_monitor_protection(struct ace6_ufcs_monitor *monitor,
 	    sample->sampled_ms < monitor->armed_ms || sample->sampled_ms < monitor->ibus_sample_ms || now < sample->sampled_ms ||
 	    now - sample->sampled_ms > ACE6_UFCS_MONITOR_MS || !sample->source.mv || !sample->source.ma ||
 	    sample->gauge.sampled_ms < monitor->armed_ms || sample->gauge.sampled_ms < monitor->ibat_check_ms ||
-	    now < sample->gauge.sampled_ms || now - sample->gauge.sampled_ms > ACE6_UFCS_IBAT_CHECK_MS ||
+	    now < sample->gauge.sampled_ms || now - sample->gauge.sampled_ms > ACE6_SN28_UFCS_MAX_AGE_MS ||
 	    sample->gauge.cell_min_mv <= 0 || sample->gauge.cell_min_mv > ACE6_UFCS_TARGET_MV / 2 ||
 	    now - monitor->armed_ms >= ACE6_UFCS_TIMEOUT_MS || !ace6_ufcs_monitor_check_current(monitor, sample))
 		return ace6_ufcs_monitor_stop(monitor);

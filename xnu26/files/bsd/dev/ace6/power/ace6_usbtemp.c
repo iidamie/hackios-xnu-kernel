@@ -371,7 +371,7 @@ usbtemp_sample(thread_call_param_t first __unused, thread_call_param_t tag)
 		result = ACE6_ADC_INVALID;
 	const uint64_t now = usbtemp_now_us();
 	struct ace6_charge_gauge gauge = { 0 };
-	bool gauge_valid = ace6_sn28_charge_snapshot(&gauge, now / 1000);
+	bool gauge_valid = ace6_sn28_charge_snapshot(&gauge);
 
 	bool read_btb = false, read_board = false;
 	const uint64_t board_deadline = started_at + ACE6_USBTEMP_MONITOR_MS * 1000;

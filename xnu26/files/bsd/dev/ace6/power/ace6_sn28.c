@@ -29,45 +29,7 @@ enum { SN28_PACK_DESIGN_UAH = 3900000 };
 
 static _Atomic bool sn28_stop_requested, sn28_live;
 static _Atomic bool sn28_bus_safe = true;
-static LCK_GRP_DECLARE(sn28_sample_group, "ace6-sn28-sample");
-static LCK_MTX_DECLARE(sn28_sample_lock, &sn28_sample_group);
-static struct ace6_charge_gauge sn28_charge_sample;
-static bool sn28_charge_valid;
-
-bool
-ace6_sn28_charge_snapshot(struct ace6_charge_gauge *sample, uint64_t now_ms)
-{
-	lck_mtx_lock(&sn28_sample_lock);
-	uint64_t sampled_ms = sn28_charge_sample.sampled_ms;
-	bool fresh = sn28_charge_valid && now_ms >= sampled_ms && now_ms - sampled_ms < 6000;
-	if (fresh) *sample = sn28_charge_sample;
-	lck_mtx_unlock(&sn28_sample_lock);
-	return fresh;
-}
-
-static void
-sn28_record_charge_sample(const struct xg_pack *sample, uint64_t sampled_at, bool verified)
-{
-	lck_mtx_lock(&sn28_sample_lock);
-	sn28_charge_valid = sample != NULL;
-	if (sample) {
-		uint64_t ns;
-		absolutetime_to_nanoseconds(sampled_at, &ns);
-		sn28_charge_sample = (struct ace6_charge_gauge){
-			.sampled_ms = ns / NSEC_PER_MSEC,
-			.temperature_centi = sample->temperature_centi,
-			.cell_min_mv = sample->cell_mv[0] < sample->cell_mv[1] ?
-			    sample->cell_mv[0] : sample->cell_mv[1],
-			.cell_max_mv = sample->cell_mv[0] > sample->cell_mv[1] ?
-			    sample->cell_mv[0] : sample->cell_mv[1],
-			.soc = sample->soc,
-			.cycles = sample->cycles,
-			.current_ua = sample->current_ua,
-			.pack_verified = verified,
-		};
-	}
-	lck_mtx_unlock(&sn28_sample_lock);
-}
+#include "Ace6Sn28Sampling.inc"
 
 struct sn28_gpio {
 	vm_offset_t mapping;
@@ -229,8 +191,11 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	struct xg_pack last_sample;
 	uint16_t qmax_mah[2] = { 0 };
 	uint64_t details_at = 0, details_period, auth_retry_at = 0;
+	uint64_t normal_period, ufcs_period, publish_at = 0;
 	bool pack_verified = false;
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &details_period);
+	nanoseconds_to_absolutetime(SN28_SAMPLE_PERIOD_MS * (uint64_t)NSEC_PER_MSEC, &normal_period);
+	nanoseconds_to_absolutetime(SN28_UFCS_SAMPLE_PERIOD_MS * (uint64_t)NSEC_PER_MSEC, &ufcs_period);
 	struct ace6_hub_i2c geni = {
 		.gcc = { .name = "gcc" },
 		.i2c = { .se = { .name = "Ace6 QUP hub S1", .i2c_hub = true }, .source_hz = 19200000,
@@ -257,6 +222,8 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 	}
 	while (mapped && !sn28_stop_requested) {
 		struct xg_pack sample;
+		uint64_t sample_epoch = sn28_sample_epoch;
+		bool fast = (sample_epoch & 1) != 0;
 		uint64_t now = mach_absolute_time();
 		bool read_details = (mode == ACE6_BATTERY_SN28_CHARGE_POLICY || qualify) && now >= details_at;
 		bool authenticate = native_policy && !pack_verified && now >= auth_retry_at;
@@ -270,13 +237,13 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 			auth_retry_at = now + details_period;
 			hakios_tl("ace6-sn28: AP pack authentication verified=%u\n", (unsigned)pack_verified);
 		}
-		if (qualify) sn28_record_charge_sample(result ? NULL : &sample, now, pack_verified);
+		if (qualify) sn28_record_charge_sample(result ? NULL : &sample, now, pack_verified, sample_epoch);
 		const struct ace6_battery_usb usb = ace6_battery_usb_snapshot();
 		if (!result) {
 			if (read_details) details_at = now + details_period;
 			last_sample = sample;
 			good++;
-			if (good <= 4 || good % 12 == 0 || last_online != usb.online) {
+			if (good <= 4 || (!fast && good % 12 == 0) || last_online != usb.online) {
 				hakios_tl("ace6-sn28: sample=%u cells_mV=%u/%u pack_mV=%u soc=%u current_uA=%d "
 				    "temp_centi=%d usb_online=%d restored=1 backend=%s remaining_mAh=%u full_mAh=%u cycles=%u\n",
 				    good, sample.cell_mv[0],
@@ -300,17 +267,16 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 		/* PMIC changes can arrive independently of a successful gauge read.
 		 * Keep the last measured capacity for IOKit. Only a fresh gauge read
 		 * above can qualify the sample for the charging policy. */
-		if (good && (!result || usb.generation != published_usb_generation || usb.online != last_online)) {
+		if (good && ((!result && (!fast || now >= publish_at)) ||
+		    usb.generation != published_usb_generation || usb.online != last_online)) {
 			sn28_publish(&last_sample, usb, &details, qmax_mah);
 			published_usb_generation = usb.generation;
 			last_online = usb.online;
+			publish_at = now + normal_period;
 		}
-		assert_wait_timeout((event_t)&sn28_stop_requested, THREAD_UNINT, 5, NSEC_PER_SEC);
-		/* Check after arming the wait so an update concurrent with publication cannot be lost. */
-		if (!sn28_stop_requested && usb.generation == ace6_battery_usb_generation()) thread_block(THREAD_CONTINUE_NULL);
-		else clear_wait(current_thread(), THREAD_AWAKENED);
+		sn28_wait_next(sample_epoch, usb.generation, normal_period, ufcs_period);
 	}
-	if (qualify) sn28_record_charge_sample(NULL, 0, false);
+	if (qualify) sn28_record_charge_sample(NULL, 0, false, 0);
 	if (geni.i2c.se.base) ml_io_unmap(geni.i2c.se.base, GENI_SE_SIZE);
 	if (geni.gcc.base) ml_io_unmap(geni.gcc.base, round_page(ACE6_HUB_GCC_BYTES));
 	if (gpio.mapping) ml_io_unmap(gpio.mapping, bytes);
@@ -321,7 +287,7 @@ sn28_worker(__unused void *arg, __unused wait_result_t wait_result)
 void
 ace6_sn28_usb_changed(void)
 {
-	if (sn28_live && !sn28_stop_requested) thread_wakeup((event_t)&sn28_stop_requested);
+	if (sn28_live && !sn28_stop_requested) thread_wakeup((event_t)&sn28_sample_epoch);
 }
 
 void
@@ -345,6 +311,7 @@ ace6_sn28_stop(void)
 {
 	sn28_stop_requested = true;
 	if (!sn28_live && sn28_bus_safe) return;
+	thread_wakeup((event_t)&sn28_sample_epoch);
 	thread_wakeup((event_t)&sn28_stop_requested);
 	for (unsigned waited = 0; sn28_live && waited < 50; waited++) {
 		delay_for_interval(10, NSEC_PER_MSEC);

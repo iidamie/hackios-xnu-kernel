@@ -284,5 +284,81 @@ test_ufcs_bypass_probe(void)
         ufcs_complete_exit(scenario != NEW_CHANNEL);
         assert(battery.policy_stopped && !battery.ufcs.buck_suspend_queued);
     }
+    assert(!mock_gauge_request);
     puts("UFCS BYPASS probe: fresh ready per pair, settled VBUS, interlocks, and verified 5 V handoff passed");
+}
+
+static void
+test_ufcs_bypass_gauge(void)
+{
+    enum { DELAYED, TIMEOUT, PORT_REFRESH, PORT_TIMEOUT, RETURN, DISCONNECT, UNAVAILABLE, WORKER_STOP };
+    for (unsigned scenario = DELAYED; scenario <= WORKER_STOP; scenario++) {
+        assert(!mock_gauge_request);
+        mock_gauge_unavailable = scenario == UNAVAILABLE;
+        mock_gauge_pending = true;
+        ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_BYPASS_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
+        assert(!mock_gauge_request);
+        ufcs_reply(0);
+        mock_buck_control = ACE6_BUCK_USB_SUSPEND;
+        ufcs_reply(0);
+        if (scenario == UNAVAILABLE) {
+            assert(!mock_gauge_request && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+            ufcs_complete_exit(true);
+            continue;
+        }
+
+        assert(mock_gauge_request && mock_gauge_request == battery.ufcs.gauge_request);
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 5000);
+        ufcs_reply(0);
+        assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MA && set_value == 800);
+        ufcs_reply(0);
+        now = battery.ufcs.due_ms;
+        assert(battery_poll() && pending && query == ACE6_USB_VOLTAGE);
+        ufcs_reply(4984000);
+        assert(pending && query == ACE6_UFCS_ADSP_MOS);
+        ufcs_reply(0);
+        assert(battery.ufcs.phase == BATT_UFCS_BYPASS_WAIT_GAUGE && !pending && !set_pending);
+        assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_BYPASS_WAIT_GAUGE);
+        if (scenario == WORKER_STOP) {
+            battery_stop();
+            assert(!mock_gauge_request && !battery.ufcs.gauge_request && !set_pending);
+            continue;
+        }
+        uint64_t gauge_deadline = battery.ufcs.gauge_deadline_ms;
+        if (scenario == PORT_REFRESH || scenario == PORT_TIMEOUT) {
+            ufcs_refresh |= ACE6_UFCS_REFRESH_INPUT;
+            assert(battery_poll() && pending && query == ACE6_USB_IN_STATUS);
+            ufcs_reply(1);
+            assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_BYPASS_WAIT_GAUGE);
+            assert(battery.ufcs.gauge_deadline_ms == gauge_deadline);
+        }
+        if (scenario == TIMEOUT || scenario == PORT_TIMEOUT) {
+            now = gauge_deadline;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            assert(battery_poll());
+        } else if (scenario == DISCONNECT) {
+            ufcs_notices |= ACE6_UFCS_ATTACHMENT_CHANGED;
+            assert(battery_poll());
+        } else {
+            if (scenario == DELAYED || scenario == PORT_REFRESH) {
+                mock_gauge_pending = false;
+                assert(battery_poll() && battery.ufcs.phase == BATT_UFCS_PDO_VERIFY_VBUS);
+                assert(!pending && !set_pending && battery.ufcs.gauge_deadline_ms == gauge_deadline);
+                assert(battery_poll());
+                assert(pending && query == ACE6_USB_VOLTAGE && !set_pending);
+                ufcs_reply(4984000);
+                assert(pending && query == ACE6_UFCS_ADSP_MOS);
+                ufcs_reply(0);
+                assert(battery.ufcs.phase == BATT_UFCS_PDO_REQUEST && mock_gauge_request);
+                assert(!battery.ufcs.gauge_deadline_ms);
+            }
+            assert(battery_quiesce());
+        }
+        assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_EXIT_CHECK);
+        assert(!mock_gauge_request && !battery.ufcs.gauge_request && !mock_pump_active);
+        assert(!battery.ufcs.gauge_deadline_ms);
+        ufcs_complete_exit(scenario != DISCONNECT);
+    }
+    mock_gauge_pending = mock_gauge_unavailable = false;
+    puts("UFCS BYPASS gauge: session acquisition, input recheck, timeout, disconnect and return release passed");
 }

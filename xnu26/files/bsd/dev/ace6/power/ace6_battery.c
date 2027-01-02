@@ -101,7 +101,7 @@ enum battery_ufcs_phase {
 	BATT_UFCS_READ_ADSP_MOS, BATT_UFCS_PDO_CHECK_MOISTURE, BATT_UFCS_PDO_SUSPEND_BUCK,
 	BATT_UFCS_WAIT_PDO_POWER,
 	BATT_UFCS_PDO_REQUEST, BATT_UFCS_PDO_SOURCE_LOW, BATT_UFCS_PDO_SOURCE_HIGH,
-	BATT_UFCS_PDO_VERIFY_VBUS, BATT_UFCS_PDO_VERIFY_MOS, BATT_UFCS_EXIT_STOP_PUMP,
+	BATT_UFCS_PDO_VERIFY_VBUS, BATT_UFCS_PDO_VERIFY_MOS, BATT_UFCS_BYPASS_WAIT_GAUGE, BATT_UFCS_EXIT_STOP_PUMP,
 	BATT_UFCS_EXIT_CHECK, BATT_UFCS_EXIT, BATT_UFCS_EXIT_MOS, BATT_UFCS_EXIT_PUMP,
 	BATT_UFCS_EXIT_INPUT, BATT_UFCS_EXIT_VBUS,
 };
@@ -118,7 +118,7 @@ struct battery_ufcs {
 	unsigned notices, exit_polls;
 	uint32_t info_low, source_low, last_pdo_mv;
 	uint64_t due_ms, deadline_ms, pump_retry_ms, input_deadline_ms;
-	uint64_t ramp_deadline_ms;
+	uint64_t ramp_deadline_ms, gauge_request, gauge_deadline_ms;
 	int32_t pdo_vbus_uv, last_pdo_vbus_uv;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested, input_waiting, response_ready;
@@ -507,10 +507,10 @@ battery_schedule_sdp_plan(const struct ace6_wired_input *input,
 /* Recheck the live gauge and connector at every asynchronous write boundary.
  * Cached USB identity remains usable only while no GLINK notice intervenes. */
 static bool
-battery_charge_still_safe(struct ace6_wired_input input, struct ace6_wired_limits planned, uint64_t now)
+battery_charge_still_safe(struct ace6_wired_input input, struct ace6_wired_limits planned)
 {
 	struct ace6_charge_gauge gauge;
-	input.gauge_fresh = ace6_sn28_charge_snapshot(&gauge, now);
+	input.gauge_fresh = ace6_sn28_charge_snapshot(&gauge);
 	if (input.gauge_fresh) {
 		input.pack_verified = gauge.pack_verified;
 		input.soc = gauge.soc;
@@ -588,7 +588,7 @@ battery_poll_sdp_set(uint64_t now)
 		if (!battery.policy_stopped) {
 			bool valid = connected && !battery.usb_dirty;
 			if (valid && (battery.set_update || battery.set_step >= ACE6_WIRED_RELEASE_STEP)) {
-				valid = battery_charge_still_safe(battery.set_input, battery.set_limits, now);
+				valid = battery_charge_still_safe(battery.set_input, battery.set_limits);
 			}
 			if (!valid) {
 				/* Drain the pending reply before replacing a stale plan.
@@ -670,7 +670,7 @@ battery_qualify_sdp(uint64_t now, int32_t present)
 	}
 	struct ace6_charge_gauge gauge = { 0 };
 	const bool battery_present = battery.value[ACE6_BATT_PRESENT] == 1;
-	bool fresh = ace6_sn28_charge_snapshot(&gauge, now) && battery_present;
+	bool fresh = ace6_sn28_charge_snapshot(&gauge) && battery_present;
 	if (!fresh) battery.sdp_gear.valid = false;
 	/* SN28 is the native battery temperature provider. Keep the region latch
 	 * separate from the FCC voltage gear, as the OnePlus comm worker does. */

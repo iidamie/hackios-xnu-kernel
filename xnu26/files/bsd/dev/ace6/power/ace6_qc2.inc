@@ -105,9 +105,9 @@ battery_poll_qc2(uint64_t now)
 	if (!connected || battery.usb_dirty) return battery_qc2_end(now, 0);
 	struct ace6_charge_gauge gauge;
 	bool boost_safe = target != ACE6_QC2_HIGH_MV ||
-	    (ace6_sn28_charge_snapshot(&gauge, now) && gauge.cell_max_mv < ACE6_QC2_BOOST_CELL_MV);
+	    (ace6_sn28_charge_snapshot(&gauge) && gauge.cell_max_mv < ACE6_QC2_BOOST_CELL_MV);
 	if (target != ACE6_QC2_LOW_MV && (!boost_safe ||
-	    !battery_charge_still_safe(battery.qc2.input, battery.qc2.limits, now))) {
+	    !battery_charge_still_safe(battery.qc2.input, battery.qc2.limits))) {
 		battery_begin_sdp_stop();
 		return battery_qc2_end(now, EPERM);
 	}

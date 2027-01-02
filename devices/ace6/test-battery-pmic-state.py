@@ -172,6 +172,8 @@ struct ace6_usbtemp_status ace6_usbtemp_snapshot(void) { return connector; }
 struct ace6_ufcs_btb_sample ace6_usbtemp_btb_snapshot(void) { return mock_btb; }
 struct ace6_board_thermals ace6_usbtemp_board_snapshot(void) { return (struct ace6_board_thermals){ 0 }; }
 static struct ace6_charge_gauge mock_gauge;
+static uint64_t mock_gauge_request, mock_gauge_epoch;
+static bool mock_gauge_unavailable, mock_gauge_pending;
 bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
 {
     memset(out, 0, ACE6_CHARGE_CV_RECORD_SIZE);
@@ -181,11 +183,29 @@ bool ace6_ufs_charge_cv_record(uint8_t out[ACE6_CHARGE_CV_RECORD_SIZE])
     ace6_battery_put(out + 24, 120);
     return true;
 }
-bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *out, uint64_t now_ms)
+bool ace6_sn28_charge_snapshot(struct ace6_charge_gauge *out)
 {
-    assert(now_ms == now);
     if (fresh_gauge) *out = mock_gauge;
     return fresh_gauge;
+}
+uint64_t ace6_sn28_ufcs_begin_sampling(void)
+{
+    assert(!mock_gauge_request);
+    if (mock_gauge_unavailable) return 0;
+    mock_gauge_epoch += 2;
+    return mock_gauge_request = mock_gauge_epoch | 1;
+}
+void ace6_sn28_ufcs_end_sampling(uint64_t request)
+{
+    assert(request && request == mock_gauge_request);
+    mock_gauge_request = 0;
+}
+bool ace6_sn28_ufcs_snapshot(uint64_t request, struct ace6_charge_gauge *out)
+{
+    assert(request && request == mock_gauge_request);
+    if (mock_gauge_pending || !ace6_sn28_charge_snapshot(out)) return false;
+    out->sampled_ms = now;
+    return true;
 }
 static uint64_t mach_absolute_time(void) { return now; }
 static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) { *ns = ticks * NSEC_PER_MSEC; }
