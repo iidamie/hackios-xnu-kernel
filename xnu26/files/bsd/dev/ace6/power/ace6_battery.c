@@ -16,6 +16,7 @@
 #include "Ace6ChargeCv.h"
 #include "Ace6ChargeVotes.h"
 #include "Ace6UfcsLimits.h"
+#include "Ace6UfcsTemperature.h"
 #include "ace6_buck.h"
 #include "ace6_usbtemp.h"
 #include "ace6_usbdischg.h"

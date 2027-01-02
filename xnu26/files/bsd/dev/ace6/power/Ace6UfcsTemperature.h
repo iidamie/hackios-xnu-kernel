@@ -4,6 +4,8 @@
 
 #include "Ace6UfcsLimits.h"
 
+enum { ACE6_UFCS_SHELL_ENTRY_DECIC = 320 };
+
 enum ace6_ufcs_shell_state {
 	ACE6_UFCS_SHELL_UNAVAILABLE,
 	ACE6_UFCS_SHELL_READ_FAILED,
@@ -30,7 +32,7 @@ ace6_ufcs_charge_temperature(const struct ace6_ufcs_temperature_inputs *inputs, 
 	int32_t temp = gauge;
 	bool uses_shell = !inputs->wireless_online && !inputs->power_off_charging &&
 	    (inputs->wired_online || inputs->high_reverse_charging) &&
-	    gauge > 320 && gauge < 600 && gauge < inputs->stock_hot_decic &&
+	    gauge > ACE6_UFCS_SHELL_ENTRY_DECIC && gauge < 600 && gauge < inputs->stock_hot_decic &&
 	    gauge <= inputs->dynamic_warm_decic;
 	/* A failed read from an implemented thermal zone follows the stock
 	 * fallback. An unavailable or unverified provider cannot authorize

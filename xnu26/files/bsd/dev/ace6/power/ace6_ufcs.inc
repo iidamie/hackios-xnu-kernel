@@ -260,7 +260,12 @@ battery_ufcs_bypass_step(void)
 	    applied_mv, ufcs->pdo_vbus_uv, target_mv, next.mv, ufcs->source.mv, ufcs->source.ma,
 	    (unsigned long long)(now - ufcs->source_started_ms), (unsigned long long)(now - gauge.sampled_ms));
 	if (action == ACE6_UFCS_START_ENABLE_PUMP) {
-		hakios_tl("ace6-battery: UFCS BYPASS voltage verified with MOS off\n");
+		/* This is a read-only check of the inputs needed at pump entry.
+		 * The board ADC channels cannot stand in for fitted shell_back. */
+		hakios_tl("ace6-battery: UFCS BYPASS voltage verified with MOS off gauge_centi=%d "
+		    "cell_min_mV=%d cell_max_mV=%d temperature_input=%s\n",
+		    gauge.temperature_centi, gauge.cell_min_mv, gauge.cell_max_mv,
+		    gauge.temperature_centi / 10 <= ACE6_UFCS_SHELL_ENTRY_DECIC ? "sn28" : "shell-policy-unverified");
 		return battery_ufcs_end(now, 0);
 	}
 	if (action != ACE6_UFCS_START_ADJUST) return battery_ufcs_end(now, ERANGE);
@@ -300,6 +305,22 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 	if (!abort_probe && !ufcs->pdo.cancelled)
 		buck_error = battery_ufcs_confirm_buck(waiting_to_send &&
 		    ace6_adsp_pmic_ufcs_power_ready(&ufcs->session));
+	if (ramp && !abort_probe && !buck_error && !ufcs->pdo.cancelled) {
+		/* A newer SN28 publication can withdraw the previous plan before
+		 * its timestamp expires. Recompute against the same settled rail.
+		 * After a write, changing the plan requires exit and readback. */
+		struct ace6_charge_gauge gauge;
+		struct ace6_ufcs_request next;
+		bool current = ace6_sn28_ufcs_snapshot(ufcs->gauge_request, &gauge) && gauge.pack_verified &&
+		    gauge.soc >= 0 && gauge.soc <= 90 &&
+		    ace6_ufcs_bypass_track(&ufcs->caps, gauge.cell_max_mv, ufcs->pdo_vbus_uv / 1000,
+		    ufcs->pdo.acknowledged.mv, ACE6_UFCS_START_MA, &next) == ACE6_UFCS_START_ADJUST &&
+		    next.mv == ufcs->pdo.request.mv && next.ma == ufcs->pdo.request.ma;
+		if (!current) {
+			if (waiting_to_send) ufcs->pdo.refresh_needed = true;
+			else abort_probe = true;
+		}
+	}
 	int error = ace6_adsp_pmic_ufcs_poll_pdo(&ufcs->pdo, ufcs->session,
 	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA, ramp ? ufcs->pdo_valid_through_ms : UINT64_MAX,
 	    ramp ? &ufcs->source_epoch : NULL);

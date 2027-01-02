@@ -26,6 +26,7 @@ preamble = r'''
 #include "dev/ace6/power/Ace6ChargeVotes.h"
 #include "dev/ace6/power/Ace6UfcsLimits.h"
 #include "dev/ace6/power/Ace6UfcsProvider.h"
+#include "dev/ace6/power/Ace6UfcsTemperature.h"
 #include "dev/ace6/power/ace6_buck.h"
 #include "dev/ace6/power/Ace6Sn28Auth.h"
 #include "Sm8750SocInfo.h"
