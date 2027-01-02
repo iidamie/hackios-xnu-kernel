@@ -1286,6 +1286,7 @@ main(void)
     test_ufcs_initial_pdo();
     test_ufcs_bypass_probe();
     test_ufcs_loaded_probe();
+    test_ufcs_loaded_current_probe();
     test_ufcs_bypass_gauge();
     test_ufcs_bypass_before_voltage_write();
     test_ufcs_bypass_after_voltage_write();

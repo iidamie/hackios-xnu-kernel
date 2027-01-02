@@ -307,12 +307,23 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	bool waiting_to_send = ufcs->pdo.phase == UFCS_PDO_WAIT_READY;
 	bool ramp = battery.ufcs_bypass_probe && ufcs->pdo.acknowledged.mv;
+	bool loaded = battery.ufcs_current_probe && (ufcs->owns_pump || ufcs->pump_stop_requested);
+	const struct ace6_ufcs_request previous = ufcs->pdo.acknowledged;
+	uint32_t ceiling_ma = ACE6_UFCS_START_MA;
 	int buck_error = 0;
 	/* A latched cancellation only needs to drain the outstanding ACK. */
 	if (!abort_probe && !ufcs->pdo.cancelled)
 		buck_error = battery_ufcs_confirm_buck(waiting_to_send &&
 		    ace6_adsp_pmic_ufcs_power_ready(&ufcs->session));
-	if (ramp && !abort_probe && !buck_error && !ufcs->pdo.cancelled) {
+	if (loaded && !abort_probe && !buck_error && !ufcs->pdo.cancelled) {
+		ceiling_ma = battery_ufcs_revalidate_loaded_pdo();
+		if (!ceiling_ma && waiting_to_send) {
+			ufcs->pdo.refresh_needed = true;
+			battery_ufcs_begin_source(battery_now_ms());
+			return 10;
+		}
+		abort_probe = !ceiling_ma;
+	} else if (ramp && !abort_probe && !buck_error && !ufcs->pdo.cancelled) {
 		/* A newer SN28 publication can withdraw the previous plan before
 		 * its timestamp expires. Recompute against the same settled rail.
 		 * After a write, changing the plan requires exit and readback. */
@@ -328,14 +339,15 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 			else abort_probe = true;
 		}
 	}
+	if (loaded && (abort_probe || buck_error)) battery_ufcs_stop_owned(battery_now_ms(), false);
 	int error = ace6_adsp_pmic_ufcs_poll_pdo(&ufcs->pdo, ufcs->session,
-	    abort_probe || buck_error ? 0 : ACE6_UFCS_START_MA, ramp ? ufcs->pdo_valid_through_ms : UINT64_MAX,
+	    abort_probe || buck_error ? 0 : ceiling_ma, ramp ? ufcs->pdo_valid_through_ms : UINT64_MAX,
 	    ramp ? &ufcs->source_epoch : NULL);
 	if (error == ESTALE) {
 		battery_ufcs_begin_source(battery_now_ms());
 		return 10;
 	}
-	if (ramp && waiting_to_send && ufcs->pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK) {
+	if (ramp && !loaded && waiting_to_send && ufcs->pdo.phase == UFCS_PDO_WAIT_VOLTAGE_ACK) {
 		ufcs->last_pdo_mv = ufcs->pdo.acknowledged.mv;
 		ufcs->last_pdo_vbus_uv = ufcs->pdo_vbus_uv;
 	}
@@ -344,8 +356,10 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 	if (error) return battery_ufcs_end(now, error);
 	hakios_tl("ace6-battery: UFCS PDO voltage and current acknowledged mV=%u mA=%u\n",
 	    ufcs->pdo.acknowledged.mv, ufcs->pdo.acknowledged.ma);
-	uint64_t due = battery_now_ms() + (battery.ufcs_bypass_probe ? UFCS_ADSP_PDO_SETTLE_MS : 0);
-	battery_ufcs_begin_source(due);
+	unsigned settle_ms = battery.ufcs_bypass_probe ? UFCS_ADSP_PDO_SETTLE_MS : 0;
+	if (loaded) settle_ms = previous.mv != ufcs->pdo.acknowledged.mv ?
+	    UFCS_PUMP_START_SETTLE_MS : ACE6_UFCS_CURRENT_STEP_MS;
+	battery_ufcs_begin_source(battery_now_ms() + settle_ms);
 	return 10;
 }
 
@@ -705,7 +719,9 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			    source.mv, source.ma, source.connector_c, source.adapter_c);
 			bool rail_ok = ufcs->pdo.acknowledged.mv == ACE6_UFCS_START_MIN_MV ?
 			    ace6_wired_5v_rail(source.mv * 1000) : source.mv >= 4300 && source.mv <= ACE6_UFCS_TARGET_MV;
-			if (!rail_ok || source.ma > ACE6_UFCS_START_MA)
+			uint32_t applied_ma = ufcs->owns_pump && battery.ufcs_current_probe ?
+			    ufcs->pdo.acknowledged.ma : ACE6_UFCS_START_MA;
+			if (!rail_ok || source.ma > applied_ma)
 				return battery_ufcs_end(now, ERANGE);
 			ufcs->source = source;
 			battery_ufcs_advance(BATT_UFCS_PDO_VERIFY_VBUS, now);

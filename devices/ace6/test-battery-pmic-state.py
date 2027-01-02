@@ -393,7 +393,6 @@ bool ace6_adsp_pmic_ufcs_begin_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct
     const struct ace6_ufcs_caps *caps, struct ace6_ufcs_request request)
 {
     assert(!pending && !set_pending);
-    assert(request.ma == ACE6_UFCS_START_MA);
     bool refreshing = pdo->phase == UFCS_PDO_WAIT_READY && pdo->refresh_needed;
     if (!ace6_ufcs_same_session(verified, mock_ufcs_session) ||
         (refreshing && now * 1000 >= pdo->send_deadline) ||
@@ -408,7 +407,7 @@ int ace6_adsp_pmic_ufcs_poll_pdo(struct ace6_ufcs_pdo_transaction *pdo, struct a
     uint32_t protection_ma, uint64_t valid_through_ms, const struct ace6_ufcs_input_epoch *epoch)
 {
     if (!ace6_ufcs_same_transport(verified, mock_ufcs_session)) return ECANCELED;
-    if (!protection_ma || !ace6_ufcs_same_session(verified, mock_ufcs_session)) pdo->cancelled = true;
+    if (pdo->request.ma > protection_ma || !ace6_ufcs_same_session(verified, mock_ufcs_session)) pdo->cancelled = true;
     if (ace6_ufcs_pdo_ack_pending(pdo)) {
         int error = ace6_adsp_pmic_result_in_session(NULL, &pdo->session);
         if (error) return error;

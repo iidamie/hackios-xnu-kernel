@@ -33,11 +33,21 @@ struct ace6_ufcs_curve_start {
 struct ace6_ufcs_curve {
 	struct ace6_ufcs_session_id session;
 	const struct ace6_ufcs_curve_profile *profile;
-	unsigned gear;
+	unsigned gear, temp_region;
 	uint64_t sample_ms, deadline, over_deadline;
 };
 
 enum { ACE6_UFCS_CURVE_TICK_MS = 4, ACE6_UFCS_CURVE_OVER_TICKS = 625 };
+
+static inline unsigned
+ace6_ufcs_curve_temperature_region(int32_t decic)
+{
+	if (decic < ace6_ufcs_curve_temp_edges[0]) return 0;
+	for (unsigned region = 1; region <= ACE6_UFCS_CURVE_TEMP_RANGES; region++) {
+		if (decic < ace6_ufcs_curve_temp_edges[region]) return region;
+	}
+	return 0;
+}
 
 static inline void
 ace6_ufcs_curve_arm(struct ace6_ufcs_curve *curve, uint64_t tick)
@@ -66,17 +76,12 @@ ace6_ufcs_curve_begin(struct ace6_ufcs_curve *curve, struct ace6_ufcs_session_id
 	unsigned soc_range = 0;
 	while (soc > ace6_ufcs_curve_soc_upper[soc_range]) soc_range++;
 
-	unsigned temp = start->temp_region;
-	if (!temp) {
-		if (start->shell_decic < ace6_ufcs_curve_temp_edges[0]) return false;
-		for (temp = 1; temp <= ACE6_UFCS_CURVE_TEMP_RANGES; temp++) {
-			if (start->shell_decic < ace6_ufcs_curve_temp_edges[temp]) break;
-		}
-		if (temp > ACE6_UFCS_CURVE_TEMP_RANGES) return false;
-	}
+	unsigned temp = start->temp_region ? start->temp_region : ace6_ufcs_curve_temperature_region(start->shell_decic);
+	if (!temp) return false;
 
 	curve->session = session;
 	curve->profile = &ace6_ufcs_oplus_curve[soc_range][temp - 1];
+	curve->temp_region = temp;
 	curve->sample_ms = now_ms;
 	while (curve->gear + 1 < curve->profile->count &&
 	    start->highest_cell_mv >= curve->profile->rows[curve->gear].cell_mv)

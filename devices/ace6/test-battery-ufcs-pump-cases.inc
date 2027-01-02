@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 
 static void
-ufcs_pump_preflight(void)
+ufcs_pump_preflight(unsigned mode)
 {
     const unsigned requests[] = { 5000, 7000, 8000, 8100, 8200 };
     const int32_t rails[] = { 4984000, 6998000, 7993000, 8098000, 8206000 };
-    ufcs_initial_ready(ACE6_BATTERY_SN28_UFCS_PUMP_PROBE, 12000, ACE6_UFCS_VERIFIED, true);
+    ufcs_initial_ready(mode, 12000, ACE6_UFCS_VERIFIED, true);
     assert(battery.ufcs_pump_probe && pending && query == ACE6_USB_MOISTURE);
     mock_gauge.cell_max_mv = 3887;
     mock_gauge.cell_min_mv = 3880;
@@ -65,7 +65,7 @@ test_ufcs_loaded_probe(void)
             ufcs_complete_exit(true);
             continue;
         }
-        ufcs_pump_preflight();
+        ufcs_pump_preflight(ACE6_BATTERY_SN28_UFCS_PUMP_PROBE);
         if (scenario == ENTRY_TEMP) mock_gauge.temperature_centi = 3201;
         if (scenario == ENTRY_REVOKED) mock_revoke_pump_start = true;
         ufcs_reply(0);
@@ -178,4 +178,120 @@ test_ufcs_loaded_probe(void)
         assert(!battery.ufcs.pump_monitor.active && battery.policy_stopped);
     }
     puts("UFCS mode 15: loaded readback, 12 s limit, interlocks, physical shutdown, slot drain and 5 V handoff passed");
+}
+
+static void
+ufcs_pump_loaded_readback(unsigned source_mv, unsigned source_ma, int32_t rail_uv)
+{
+    ufcs_pump_sample_begin();
+    ufcs_pump_reply_source(source_mv, source_ma);
+    assert(pending && query == ACE6_USB_VOLTAGE && !set_pending);
+    ufcs_reply(rail_uv);
+    assert(pending && query == ACE6_UFCS_ADSP_MOS && !set_pending);
+    ufcs_reply(0);
+}
+
+static void
+test_ufcs_loaded_current_probe(void)
+{
+    enum { COMPLETE, REFRESH, NO_READY, STALE_ACK, TEMPERATURE_CHANGE, STOP_IN_FLIGHT,
+        PORT_CHANGE, LOADED_SHORT, OVER_CURRENT, OVERSHOOT, DERATE };
+    for (unsigned scenario = COMPLETE; scenario <= DERATE; scenario++) {
+        ufcs_pump_preflight(ACE6_BATTERY_SN28_UFCS_CURRENT_PROBE);
+        mock_gauge.temperature_centi = scenario == DERATE ? 800 : 2410;
+        mock_gauge.soc = 53;
+        ufcs_reply(0);
+        assert(battery.ufcs_current_probe && mock_pump_active && mock_watchdog_armed);
+        assert(!pending && !set_pending && battery.ufcs.phase == BATT_UFCS_PUMP_SETTLE);
+        ufcs_pump_loaded_readback(8040, 630, 8010000);
+        assert(battery.ufcs.phase == BATT_UFCS_PDO_REQUEST && !pending && !set_pending);
+        assert(battery.ufcs.pdo.acknowledged.mv == 8200 && battery.ufcs.pdo.acknowledged.ma == 800);
+        assert(battery.ufcs.pdo.request.mv == 11000 && battery.ufcs.pdo.request.ma == 800);
+        assert(battery_poll() && !pending && !set_pending);
+
+        if (scenario == REFRESH || scenario == NO_READY) {
+            uint64_t ready_deadline = battery.ufcs.pdo.send_deadline;
+            now = battery.ufcs.pdo_valid_through_ms + 1;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            assert(battery_poll() && battery.ufcs.pdo.refresh_needed && !pending && !set_pending);
+            ufcs_pump_loaded_readback(8040, 630, 8010000);
+            assert(battery.ufcs.pdo.send_deadline == ready_deadline && !battery.ufcs.pdo.refresh_needed);
+        }
+
+        for (unsigned ma = 800; scenario != NO_READY && ma <= 1600; ma += 200) {
+            struct ace6_ufcs_request applied = battery.ufcs.pdo.acknowledged;
+            assert(battery.ufcs.pdo.request.ma == ma && battery.ufcs.pdo.request.mv == 11000);
+            ufcs_notices |= ACE6_UFCS_POWER_READY;
+            assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV && set_value == 11000);
+            assert(battery.ufcs.pdo.acknowledged.ma == applied.ma);
+            if (scenario == STALE_ACK || scenario == TEMPERATURE_CHANGE || scenario == STOP_IN_FLIGHT ||
+                scenario == PORT_CHANGE) {
+                if (scenario == STALE_ACK) now = battery.ufcs.pdo_valid_through_ms + 1;
+                if (scenario == TEMPERATURE_CHANGE) mock_gauge.temperature_centi = 2050;
+                if (scenario == STOP_IN_FLIGHT) ufcs_notices |= ACE6_UFCS_STOP_PUMP;
+                if (scenario == PORT_CHANGE) mock_ufcs_epoch.role++;
+                mock_btb.started_ms = mock_btb.sampled_ms = now;
+                ufcs_reply(0);
+                assert(!pending && !set_pending && !mock_pump_active && !mock_watchdog_armed);
+                break;
+            }
+            ufcs_reply(0);
+            assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MA && set_value == ma);
+            assert(battery.ufcs.pdo.acknowledged.mv == applied.mv && battery.ufcs.pdo.acknowledged.ma == applied.ma);
+            ufcs_reply(0);
+            assert(battery.ufcs.pdo.acknowledged.mv == 11000 && battery.ufcs.pdo.acknowledged.ma == ma);
+            assert(battery.ufcs.due_ms - now == (ma == 800 ? 500 : 200));
+            assert(!pending && !set_pending && battery_poll() && !pending && !set_pending);
+            if (scenario == LOADED_SHORT || scenario == OVER_CURRENT || scenario == OVERSHOOT) {
+                ufcs_pump_sample_begin();
+                ufcs_pump_reply_source(8040, scenario == OVER_CURRENT ? 810 : 640);
+                if (scenario != OVER_CURRENT) ufcs_reply(scenario == LOADED_SHORT ? 5300000 : 11000001);
+                if (scenario == LOADED_SHORT) ufcs_reply(0);
+                break;
+            }
+            /* A loaded 11 V request does not imply an 11 V measurement. */
+            ufcs_pump_loaded_readback(8040 + (ma - 800) / 4, ma - 160, 8020000 + (ma - 800) * 250);
+            assert(mock_pump_active && mock_watchdog_armed && battery.ufcs.owns_pump);
+        }
+        if (scenario == NO_READY) {
+            now = battery.ufcs.pdo.send_deadline / 1000;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            assert(battery_poll() && !pending && !set_pending);
+        }
+        if (scenario == DERATE) {
+            /* Select a stock low-voltage curve row whose next step has a
+             * lower current vote, without changing the hardware ceiling. */
+            const struct ace6_ufcs_curve *curve = &battery.ufcs.pump_curve;
+            assert(curve->profile->rows[0].ibus_ma == 1700 && curve->profile->rows[1].ibus_ma == 1500);
+            mock_gauge.cell_max_mv = 4090;
+            mock_gauge.cell_min_mv = 4080;
+            for (unsigned cycle = 0; cycle < 7 && battery.ufcs.phase != BATT_UFCS_PDO_REQUEST; cycle++)
+                ufcs_pump_loaded_readback(8240, 1440, 8220000);
+            assert(battery.ufcs.phase == BATT_UFCS_PDO_REQUEST && battery.ufcs.pdo.request.ma == 1500);
+            ufcs_notices |= ACE6_UFCS_POWER_READY;
+            assert(battery_poll() && set_pending && set_control == ACE6_PMIC_UFCS_PDO_MV);
+            ufcs_reply(0);
+            assert(set_pending && set_control == ACE6_PMIC_UFCS_PDO_MA && set_value == 1500);
+            ufcs_reply(0);
+            mock_gauge.cell_max_mv = 4075;
+            mock_gauge.cell_min_mv = 4068;
+            ufcs_pump_loaded_readback(8240, 1340, 8220000);
+        }
+        if (scenario == COMPLETE || scenario == REFRESH || scenario == DERATE) {
+            unsigned steady_ma = scenario == DERATE ? 1500 : 1600;
+            assert(battery.ufcs.pump_adjustment_sampled && battery.ufcs.phase == BATT_UFCS_PDO_SOURCE_LOW);
+            const uint64_t deadline = battery.ufcs.pump_monitor.armed_ms + UFCS_PUMP_PROBE_MS;
+            while (battery.ufcs.due_ms < deadline) {
+                ufcs_pump_loaded_readback(8240, steady_ma - 160, 8220000);
+                assert(!set_pending && battery.ufcs.pdo.acknowledged.ma == steady_ma);
+            }
+            now = deadline;
+            mock_btb.started_ms = mock_btb.sampled_ms = now;
+            assert(battery_poll() && !pending && !set_pending);
+        }
+        assert(!mock_pump_active && !mock_watchdog_armed && !battery.ufcs.owns_pump);
+        assert(mock_pump_stop_attempts == 1 && battery.ufcs.buck_suspend_queued);
+        ufcs_complete_exit(true);
+    }
+    puts("UFCS mode 16: loaded 11 V, current steps and derating, readiness, interlocks and verified handoff passed");
 }

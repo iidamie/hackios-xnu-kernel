@@ -2,6 +2,7 @@
 enum {
 	UFCS_PUMP_START_SETTLE_MS = 500, UFCS_PUMP_PROBE_MS = 12000,
 	UFCS_PUMP_PROBE_MAX_CELL_MV = 4570,
+	UFCS_PUMP_CURRENT_PROBE_MAX_MA = 1600, UFCS_PUMP_FULL_COOL_DECIC = 120,
 };
 
 static int battery_ufcs_confirm_buck(bool trace);
@@ -38,6 +39,7 @@ battery_ufcs_pump_entry_allowed(void)
 	if (!battery.ufcs_pump_probe || !ace6_ufcs_same_session(ufcs->verified_session, ufcs->session) || !ufcs->owns_session ||
 	    !ufcs->buck_suspend_queued || ufcs->pump_stop_requested ||
 	    ufcs->pdo.acknowledged.ma != ACE6_UFCS_START_MA ||
+	    (battery.ufcs_current_probe && ufcs->pdo.acknowledged.mv >= ACE6_UFCS_TARGET_MV) ||
 	    !ace6_sn28_ufcs_snapshot(ufcs->gauge_request, &gauge) ||
 	    !battery_ufcs_pump_temperature(&gauge, &decic) ||
 	    !battery_ufcs_pump_gauge_safe(&gauge) ||
@@ -50,6 +52,62 @@ battery_ufcs_pump_entry_allowed(void)
 	return now < ufcs->ramp_deadline_ms && battery_ufcs_source_fresh(ufcs, now) &&
 	    now >= gauge.sampled_ms && now - gauge.sampled_ms <= ACE6_SN28_UFCS_MAX_AGE_MS &&
 	    ace6_ufcs_btb_fresh(&btb, now) && !ace6_ufcs_btb_hot(&btb) && battery_ufcs_source_port_current(ufcs);
+}
+
+static bool
+battery_ufcs_pump_inputs(struct ace6_ufcs_monitor_sample *sample)
+{
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	if (!ace6_sn28_ufcs_snapshot(ufcs->gauge_request, &sample->gauge) ||
+	    sample->gauge.sampled_ms < ufcs->pump_monitor.armed_ms) return false;
+	sample->session = ufcs->session;
+	sample->source = ufcs->source;
+	sample->sampled_ms = ufcs->source_started_ms;
+	sample->temperature_valid = battery_ufcs_pump_temperature(&sample->gauge, &sample->shell_temp_decic);
+	sample->temperature_sampled_ms = sample->gauge.sampled_ms;
+	sample->full_temperature.cool_decic = UFCS_PUMP_FULL_COOL_DECIC;
+	sample->gauge_safe = battery_ufcs_pump_gauge_safe(&sample->gauge);
+	sample->connector_safe = battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe();
+	sample->btb = ace6_usbtemp_btb_snapshot();
+	return true;
+}
+
+static enum ace6_ufcs_monitor_action
+battery_ufcs_loaded_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve *curve,
+    const struct ace6_ufcs_monitor_sample *sample, uint64_t now, struct ace6_ufcs_loaded_plan *plan)
+{
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	/* This profile stays below the stock 4 A impedance qualification.
+	 * A temperature band change requires a new stock admission. */
+	if (curve->temp_region != ace6_ufcs_curve_temperature_region(sample->shell_temp_decic))
+		return ace6_ufcs_monitor_stop(monitor);
+	enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_plan(monitor, curve, &ufcs->caps, sample,
+	    ufcs->pdo.acknowledged, UFCS_PUMP_CURRENT_PROBE_MAX_MA, now, false, false, plan);
+	uint64_t last = monitor->armed_ms + UFCS_PUMP_PROBE_MS - 1;
+	if (plan->valid_through_ms > last) plan->valid_through_ms = last;
+	return action;
+}
+
+/* The recorded MOS and rail sample authorized the plan. Recheck the gauge
+ * and protection votes before each SET without advancing the live counters
+ * while waiting for READY or an ACK. The executor owns the port-epoch check. */
+static uint32_t
+battery_ufcs_revalidate_loaded_pdo(void)
+{
+	struct battery_ufcs *ufcs = &battery.ufcs;
+	struct ace6_ufcs_monitor monitor = ufcs->pump_monitor;
+	struct ace6_ufcs_curve curve = ufcs->pump_curve;
+	if (!monitor.sampled) return 0;
+	/* sampled was set after both MOS observations passed. */
+	struct ace6_ufcs_monitor_sample sample = { .adsp_mos_off = true, .physical_mos_on = true };
+	struct ace6_ufcs_loaded_plan plan = { 0 };
+	if (!battery_ufcs_pump_inputs(&sample)) return 0;
+	uint64_t now = battery_now_ms();
+	if (battery_ufcs_loaded_plan(&monitor, &curve, &sample, now, &plan) != ACE6_UFCS_MONITOR_ADJUST ||
+	    plan.request.mv != ufcs->pdo.request.mv || plan.request.ma != ufcs->pdo.request.ma ||
+	    now > plan.valid_through_ms) return 0;
+	ufcs->pdo_valid_through_ms = plan.valid_through_ms;
+	return plan.protection_ma;
 }
 
 static unsigned
@@ -88,13 +146,17 @@ battery_ufcs_pump_stop_reason(uint64_t now)
 	if (!monitor->active || !ace6_sn28_ufcs_snapshot(ufcs->gauge_request, &gauge) ||
 	    !battery_ufcs_pump_gauge_safe(&gauge) || !battery_ufcs_pump_temperature(&gauge, &decic))
 		return "loaded gauge protection";
+	if (ufcs->pump_curve.profile && ufcs->pump_curve.temp_region != ace6_ufcs_curve_temperature_region(decic))
+		return "loaded temperature region changed";
 	if (battery_ufcs_confirm_buck(false)) return "loaded buck input no longer suspended";
 	if (ufcs->source_deadline_ms && now >= ufcs->source_deadline_ms)
 		return "loaded telemetry deadline";
 	if (monitor->sampled && now >= monitor->ibus_sample_ms + 2 * ACE6_UFCS_MONITOR_MS)
 		return "stale loaded telemetry";
+	if (ufcs->pdo.refresh_needed && now >= ufcs->pdo.send_deadline / 1000)
+		return "loaded PDO readiness deadline";
 	if (now - monitor->armed_ms < UFCS_PUMP_PROBE_MS) return NULL;
-	if (monitor->sampled)
+	if (monitor->sampled && (!battery.ufcs_current_probe || ufcs->pump_adjustment_sampled))
 		hakios_tl("ace6-battery: UFCS bounded pump qualification complete\n");
 	return "pump qualification deadline";
 }
@@ -103,18 +165,11 @@ static unsigned
 battery_ufcs_sample_pump(void)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
-	struct ace6_ufcs_monitor_sample sample = {
-		.session = ufcs->session, .sampled_ms = ufcs->source_started_ms, .source = ufcs->source,
-		.adsp_mos_off = true,
-	};
+	struct ace6_ufcs_monitor_sample sample = { .adsp_mos_off = true };
 	int error = ace6_sc8517_read_bypass(&sample.physical_mos_on);
 	if (error) return battery_ufcs_end(battery_now_ms(), error);
-	if (!ace6_sn28_ufcs_snapshot(ufcs->gauge_request, &sample.gauge) ||
-	    sample.gauge.sampled_ms < ufcs->pump_monitor.armed_ms)
+	if (!battery_ufcs_pump_inputs(&sample))
 		return battery_ufcs_end(battery_now_ms(), ESTALE);
-	sample.temperature_valid = battery_ufcs_pump_temperature(&sample.gauge, &sample.shell_temp_decic);
-	sample.temperature_sampled_ms = sample.gauge.sampled_ms;
-	sample.gauge_safe = battery_ufcs_pump_gauge_safe(&sample.gauge);
 	/* CP VIN is the PMIC wired VBUS reading. Once loaded, stock's MOS
 	 * impedance uses adapter voltage/current and the minimum cell, not
 	 * a comparison of independently sampled PMIC VIN and summed cells.
@@ -126,20 +181,54 @@ battery_ufcs_sample_pump(void)
 		    sample.gauge.cell_min_mv, sample.gauge.cell_max_mv);
 		return battery_ufcs_end(battery_now_ms(), ERANGE);
 	}
-	sample.connector_safe = battery_connector_safe(ace6_usbtemp_snapshot()) && battery_discharge_safe();
-	sample.btb = ace6_usbtemp_btb_snapshot();
 	if (!battery_ufcs_attachment_ok() || (ufcs->notices & ACE6_UFCS_STOP_PUMP) ||
 	    !battery_ufcs_source_port_current(ufcs) || battery_ufcs_confirm_buck(false))
 		return battery_ufcs_end(battery_now_ms(), ECANCELED);
 	uint64_t now = battery_now_ms();
+	if (now >= ufcs->source_deadline_ms) return battery_ufcs_end(now, ETIMEDOUT);
 	uint32_t ceiling;
-	if (now >= ufcs->source_deadline_ms ||
-	    ace6_ufcs_monitor_protection(&ufcs->pump_monitor, &sample, now, &ceiling) != ACE6_UFCS_MONITOR_LIMIT ||
-	    ceiling < ACE6_UFCS_START_MA) return battery_ufcs_end(now, EPERM);
+	struct ace6_ufcs_loaded_plan plan = { 0 };
+	enum ace6_ufcs_monitor_action action;
+	if (battery.ufcs_current_probe) {
+		if (!ufcs->pump_curve.profile) {
+			/* SN28 SOC is the value published as CurrentCapacity on Ace 6. */
+			const struct ace6_ufcs_curve_start start = { .ui_soc = sample.gauge.soc, .allowed_soc = -1,
+				.shell_decic = sample.shell_temp_decic, .highest_cell_mv = sample.gauge.cell_max_mv,
+				.shell_valid = sample.temperature_valid };
+			if (!ace6_ufcs_curve_begin(&ufcs->pump_curve, ufcs->session, &start, sample.gauge.sampled_ms))
+				return battery_ufcs_end(now, EPERM);
+		}
+		action = battery_ufcs_loaded_plan(&ufcs->pump_monitor, &ufcs->pump_curve, &sample, now, &plan);
+		ceiling = plan.protection_ma;
+		if (action != ACE6_UFCS_MONITOR_LIMIT && action != ACE6_UFCS_MONITOR_ADJUST)
+			return battery_ufcs_end(now, EPERM);
+		if (ufcs->pdo.acknowledged.mv == ACE6_UFCS_TARGET_MV && ufcs->pdo.acknowledged.ma != ACE6_UFCS_START_MA)
+			ufcs->pump_adjustment_sampled = true;
+	} else {
+		action = ace6_ufcs_monitor_protection(&ufcs->pump_monitor, &sample, now, &ceiling);
+		if (action != ACE6_UFCS_MONITOR_LIMIT || ceiling < ACE6_UFCS_START_MA)
+			return battery_ufcs_end(now, EPERM);
+	}
 	hakios_tl("ace6-battery: UFCS SC8517 working VBUS_uV=%d source_mV=%u source_mA=%u "
-	    "pack_uA=%d gauge_centi=%d cell_min_mV=%d cell_max_mV=%d limit_mA=%u\n",
+	    "pack_uA=%d gauge_centi=%d cell_min_mV=%d cell_max_mV=%d limit_mA=%u PDO_mV=%u PDO_mA=%u\n",
 	    ufcs->pdo_vbus_uv, sample.source.mv, sample.source.ma, sample.gauge.current_ua,
-	    sample.gauge.temperature_centi, sample.gauge.cell_min_mv, sample.gauge.cell_max_mv, ceiling);
+	    sample.gauge.temperature_centi, sample.gauge.cell_min_mv, sample.gauge.cell_max_mv, ceiling,
+	    ufcs->pdo.acknowledged.mv, ufcs->pdo.acknowledged.ma);
+	if (action == ACE6_UFCS_MONITOR_ADJUST) {
+		if (now > plan.valid_through_ms ||
+		    !ace6_adsp_pmic_ufcs_begin_pdo(&ufcs->pdo, ufcs->session, &ufcs->caps, plan.request))
+			return battery_ufcs_end(now, EACCES);
+		ufcs->pdo_valid_through_ms = plan.valid_through_ms;
+		ufcs->source_deadline_ms = 0;
+		battery_ufcs_advance(BATT_UFCS_PDO_REQUEST, now);
+		return 10;
+	}
+	/* A refresh may withdraw a plan before the first SET. Preserve the
+	 * last acknowledged pair and resume monitoring without a new request. */
+	if (ufcs->pdo.refresh_needed) {
+		ufcs->pdo.refresh_needed = false;
+		ufcs->pdo.phase = UFCS_PDO_FINISHED;
+	}
 	battery_ufcs_begin_source(ufcs->source_started_ms + ACE6_UFCS_MONITOR_MS);
 	return 10;
 }

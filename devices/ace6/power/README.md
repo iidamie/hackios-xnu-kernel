@@ -334,11 +334,19 @@ failure of any existing interlock. DCP resumes only after firmware exit,
 both MOS checks and independent VBUS readback. This profile qualifies the
 voltage ramp up to the pump-entry window.
 
+`--battery-ufcs-pump-probe` selects mode 15. It confirms SC8517 BYPASS work
+under the 800 mA startup request for up to 12 seconds and verifies shutdown
+before DCP takes over. `--battery-ufcs-current-probe` selects mode 16. It uses
+the same 12-second window to qualify the subsequent 11 V / 800 mA request and
+adjusts current within the stock curve and protection votes, capped at 1.6 A.
+Both profiles require the device-local UFCS provider and a valid current
+session. Mode 16 requires on-device validation.
+
 On PLQ110 the physical SC8517 is the main pump and the ADSP MOS child
 exports MOS temperature. The device tree omits ADSP work-start and
 watchdog-reset operations for that child. Host coverage includes physical
 watchdog configuration readback and the stock shell-temperature current
-vote. The probe sends no pump controls.
+vote. Modes 11–14 keep the physical pump off.
 
 The UFCS probe profiles also read the separate battery connector, USB connector, and MOS
 thermistors through the existing SDAM0 worker. Connector overheat confirmation
