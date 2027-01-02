@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 enum {
 	UFCS_PUMP_START_SETTLE_MS = 500, UFCS_PUMP_PROBE_MS = 12000,
-	UFCS_PUMP_PROBE_MAX_CELL_MV = 4570,
-	/* FCL can start within 60 mV of the 4570 mV cool/normal SW threshold.
-	 * This qualification stops before that region until the FCL vote is wired. */
-	UFCS_IMPEDANCE_MAX_CELL_MV = UFCS_PUMP_PROBE_MAX_CELL_MV - 60,
 	UFCS_PUMP_CURRENT_PROBE_MAX_MA = 1600, UFCS_PUMP_FULL_COOL_DECIC = 120,
 };
 
@@ -27,10 +23,10 @@ battery_ufcs_pump_temperature(const struct ace6_charge_gauge *gauge, int32_t *de
 static bool
 battery_ufcs_pump_gauge_safe(const struct ace6_charge_gauge *gauge)
 {
-	int32_t max_cell_mv = battery.ufcs_impedance_probe ? UFCS_IMPEDANCE_MAX_CELL_MV : UFCS_PUMP_PROBE_MAX_CELL_MV - 1;
+	/* Full-range operation still requires the wired FFC handoff. */
 	return gauge->pack_verified && gauge->soc >= 0 && gauge->soc <= 90 &&
 	    gauge->cell_min_mv > 0 && gauge->cell_min_mv <= gauge->cell_max_mv &&
-	    gauge->cell_max_mv <= max_cell_mv;
+	    gauge->cell_max_mv < ACE6_UFCS_COOL_NORMAL_SW_FULL_MV;
 }
 
 static bool
@@ -84,11 +80,18 @@ battery_ufcs_loaded_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_cur
 	/* A temperature band change requires a new stock admission. */
 	if (curve->temp_region != ace6_ufcs_curve_temperature_region(sample->shell_temp_decic))
 		return ace6_ufcs_monitor_stop(monitor);
-	const bool impedance = battery.ufcs_impedance_probe && !ufcs->impedance_complete;
+	const bool impedance = battery.ufcs_impedance_probe && !ufcs->impedance_complete && !ufcs->impedance_interrupted;
 	const uint32_t qualification_ma = battery.ufcs_impedance_probe ?
 	    ACE6_UFCS_IMPEDANCE_CHECK_MA : UFCS_PUMP_CURRENT_PROBE_MAX_MA;
 	enum ace6_ufcs_monitor_action action = ace6_ufcs_monitor_plan(monitor, curve, &ufcs->caps, sample,
-	    ufcs->pdo.acknowledged, qualification_ma, now, impedance, false, plan);
+	    ufcs->pdo.acknowledged, qualification_ma, now, impedance, battery.ufcs_impedance_probe, plan);
+	/* Only an FCL vote may interrupt an active 4 A hold with a new PDO.
+	 * An independent protection limit terminates the physical probe. */
+	if (impedance && ufcs->pdo.acknowledged.ma == ACE6_UFCS_IMPEDANCE_CHECK_MA &&
+	    (plan->non_fcl_ma < ACE6_UFCS_IMPEDANCE_CHECK_MA ||
+	    (action == ACE6_UFCS_MONITOR_ADJUST &&
+	    (!monitor->fcl.limit_ma || plan->request.ma >= ACE6_UFCS_IMPEDANCE_CHECK_MA))))
+		return ace6_ufcs_monitor_stop(monitor);
 	uint64_t last = monitor->armed_ms + UFCS_PUMP_PROBE_MS - 1;
 	if (plan->valid_through_ms > last) plan->valid_through_ms = last;
 	return action;
@@ -97,23 +100,27 @@ battery_ufcs_loaded_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_cur
 /* The recorded MOS and rail sample authorized the plan. Recheck the gauge
  * and protection votes before each SET without advancing the live counters
  * while waiting for READY or an ACK. The executor owns the port-epoch check. */
-static uint32_t
-battery_ufcs_revalidate_loaded_pdo(void)
+static int
+battery_ufcs_revalidate_loaded_pdo(uint32_t *ceiling_ma)
 {
 	struct battery_ufcs *ufcs = &battery.ufcs;
 	struct ace6_ufcs_monitor monitor = ufcs->pump_monitor;
 	struct ace6_ufcs_curve curve = ufcs->pump_curve;
-	if (!monitor.sampled) return 0;
+	if (!monitor.sampled) return EPERM;
 	/* sampled was set after both MOS observations passed. */
 	struct ace6_ufcs_monitor_sample sample = { .adsp_mos_off = true, .physical_mos_on = true };
 	struct ace6_ufcs_loaded_plan plan = { 0 };
-	if (!battery_ufcs_pump_inputs(&sample)) return 0;
+	if (!battery_ufcs_pump_inputs(&sample)) return EPERM;
 	uint64_t now = battery_now_ms();
-	if (battery_ufcs_loaded_plan(&monitor, &curve, &sample, now, &plan) != ACE6_UFCS_MONITOR_ADJUST ||
+	if (now > ufcs->pdo_valid_through_ms) return ESTALE;
+	enum ace6_ufcs_monitor_action action = battery_ufcs_loaded_plan(&monitor, &curve, &sample, now, &plan);
+	if (action == ACE6_UFCS_MONITOR_STOP || action == ACE6_UFCS_MONITOR_IDLE) return EPERM;
+	if (action != ACE6_UFCS_MONITOR_ADJUST ||
 	    plan.request.mv != ufcs->pdo.request.mv || plan.request.ma != ufcs->pdo.request.ma ||
-	    now > plan.valid_through_ms) return 0;
+	    now > plan.valid_through_ms) return ESTALE;
 	ufcs->pdo_valid_through_ms = plan.valid_through_ms;
-	return plan.protection_ma;
+	*ceiling_ma = plan.protection_ma;
+	return 0;
 }
 
 static unsigned
@@ -196,9 +203,10 @@ battery_ufcs_sample_pump(void)
 	uint32_t ceiling;
 	struct ace6_ufcs_loaded_plan plan = { 0 };
 	enum ace6_ufcs_monitor_action action;
-	bool impedance_hold = battery.ufcs_impedance_probe && !ufcs->impedance_complete &&
+	bool impedance_hold = battery.ufcs_impedance_probe && !ufcs->impedance_complete && !ufcs->impedance_interrupted &&
 	    ufcs->pdo.acknowledged.ma == ACE6_UFCS_IMPEDANCE_CHECK_MA;
 	uint64_t impedance_previous = ufcs->pump_monitor.source_ms;
+	uint32_t previous_fcl_ma = ufcs->pump_monitor.fcl.limit_ma;
 	ufcs->pump_monitor.fast_impedance = impedance_hold;
 	if (battery.ufcs_current_probe) {
 		if (!ufcs->pump_curve.profile) {
@@ -225,18 +233,20 @@ battery_ufcs_sample_pump(void)
 	    ufcs->pdo_vbus_uv, sample.source.mv, sample.source.ma, sample.gauge.current_ua,
 	    sample.gauge.temperature_centi, sample.gauge.cell_min_mv, sample.gauge.cell_max_mv, ceiling,
 	    ufcs->pdo.acknowledged.mv, ufcs->pdo.acknowledged.ma);
-	if (impedance_hold) {
-		/* A lower protection ceiling ends this qualification immediately.
-		 * The physical pump is stopped and the ordinary exit restores the ADSP period. */
-		if (ceiling < ACE6_UFCS_IMPEDANCE_CHECK_MA || action != ACE6_UFCS_MONITOR_LIMIT)
-			return battery_ufcs_end(now, EPERM);
-		if (ufcs->pump_monitor.source_ms != impedance_previous) {
-			ufcs->impedance_samples++;
-			if (ufcs->impedance_samples == 1 ||
-			    ufcs->impedance_samples == ACE6_UFCS_IMPEDANCE_CHECK_SAMPLES) {
-				battery_ufcs_advance(BATT_UFCS_PUMP_SM_PERIOD, now);
-				return 10;
-			}
+	if (ufcs->pump_monitor.fcl.limit_ma != previous_fcl_ma)
+		hakios_tl("ace6-battery: UFCS FCL vote limit_mA=%u cell_max_mV=%d pack_uA=%d\n",
+		    ufcs->pump_monitor.fcl.limit_ma, sample.gauge.cell_max_mv, sample.gauge.current_ua);
+	if (ufcs->impedance_interrupted) {
+		battery_ufcs_advance(BATT_UFCS_PUMP_SM_PERIOD, now);
+		return 10;
+	}
+	if (impedance_hold && action == ACE6_UFCS_MONITOR_LIMIT &&
+	    ufcs->pump_monitor.source_ms != impedance_previous) {
+		ufcs->impedance_samples++;
+		if (ufcs->impedance_samples == 1 ||
+		    ufcs->impedance_samples == ACE6_UFCS_IMPEDANCE_CHECK_SAMPLES) {
+			battery_ufcs_advance(BATT_UFCS_PUMP_SM_PERIOD, now);
+			return 10;
 		}
 	}
 	if (action == ACE6_UFCS_MONITOR_ADJUST) {

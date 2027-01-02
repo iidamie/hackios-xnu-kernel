@@ -11,6 +11,8 @@ struct ace6_ufcs_full_temperature {
 	bool warm;
 };
 
+enum { ACE6_UFCS_COOL_NORMAL_SW_FULL_MV = 4570, ACE6_UFCS_NORMAL_HW_FULL_MV = 4580 };
+
 enum ace6_ufcs_full_vote {
 	ACE6_UFCS_FULL_DISABLE = 1,
 	ACE6_UFCS_FULL_COOL_RECHECK = 2,
@@ -88,9 +90,9 @@ ace6_ufcs_full_check(struct ace6_ufcs_full *full, struct ace6_ufcs_full_temperat
 	    gauge->sampled_ms - full->gauge_ms < ACE6_UFCS_MONITOR_MS)) return false;
 	bool normal = shell_decic >= temp.cool_decic && shell_decic < 510;
 	int32_t mv = gauge->cell_max_mv;
-	full->cool = ace6_ufcs_full_count(full->cool, shell_decic < temp.cool_decic && mv > 4570);
-	full->normal_sw = ace6_ufcs_full_count(full->normal_sw, normal && last_gear && mv > 4570);
-	full->normal_hw = ace6_ufcs_full_count(full->normal_hw, normal && mv > 4580);
+	full->cool = ace6_ufcs_full_count(full->cool, shell_decic < temp.cool_decic && mv > ACE6_UFCS_COOL_NORMAL_SW_FULL_MV);
+	full->normal_sw = ace6_ufcs_full_count(full->normal_sw, normal && last_gear && mv > ACE6_UFCS_COOL_NORMAL_SW_FULL_MV);
+	full->normal_hw = ace6_ufcs_full_count(full->normal_hw, normal && mv > ACE6_UFCS_NORMAL_HW_FULL_MV);
 	full->warm = ace6_ufcs_full_count(full->warm, temp.warm && mv > 4130);
 	bool low = ace6_ufcs_full_low_current(full, shell_decic, gauge);
 	full->low_current = ace6_ufcs_full_count(full->low_current, low);

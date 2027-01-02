@@ -131,7 +131,7 @@ struct battery_ufcs {
 	int32_t pdo_vbus_uv, last_pdo_vbus_uv;
 	bool attempted, waiting, owns_session, exit_sent, foreign_session, exit_input_present;
 	bool owns_pump, pump_stop_requested, input_waiting, response_ready;
-	bool pump_adjustment_sampled, impedance_complete, sm_period_owned;
+	bool pump_adjustment_sampled, impedance_complete, impedance_interrupted, sm_period_owned;
 	bool verified_adapter, buck_suspend_queued;
 };
 

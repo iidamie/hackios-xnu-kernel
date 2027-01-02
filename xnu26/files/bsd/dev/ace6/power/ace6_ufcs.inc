@@ -316,13 +316,13 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 		buck_error = battery_ufcs_confirm_buck(waiting_to_send &&
 		    ace6_adsp_pmic_ufcs_power_ready(&ufcs->session));
 	if (loaded && !abort_probe && !buck_error && !ufcs->pdo.cancelled) {
-		ceiling_ma = battery_ufcs_revalidate_loaded_pdo();
-		if (!ceiling_ma && waiting_to_send) {
+		int error = battery_ufcs_revalidate_loaded_pdo(&ceiling_ma);
+		if (error == ESTALE && waiting_to_send) {
 			ufcs->pdo.refresh_needed = true;
 			battery_ufcs_begin_source(battery_now_ms());
 			return 10;
 		}
-		abort_probe = !ceiling_ma;
+		abort_probe = error != 0;
 	} else if (ramp && !abort_probe && !buck_error && !ufcs->pdo.cancelled) {
 		/* A newer SN28 publication can withdraw the previous plan before
 		 * its timestamp expires. Recompute against the same settled rail.
@@ -354,6 +354,12 @@ battery_ufcs_poll_pdo(uint64_t now, bool abort_probe)
 	if (error == EAGAIN) return 10;
 	if (error == ECANCELED && buck_error) error = buck_error;
 	if (error) return battery_ufcs_end(now, error);
+	/* Changes to the 4 A hold belong to the fully acknowledged pair.
+	 * An expired READY or a failed half-write must leave ownership of
+	 * the fast ADSP period with the ordinary shutdown path. */
+	if (loaded && ufcs->sm_period_owned && previous.ma == ACE6_UFCS_IMPEDANCE_CHECK_MA &&
+	    ufcs->pdo.acknowledged.ma < ACE6_UFCS_IMPEDANCE_CHECK_MA)
+		ufcs->impedance_interrupted = true;
 	hakios_tl("ace6-battery: UFCS PDO voltage and current acknowledged mV=%u mA=%u\n",
 	    ufcs->pdo.acknowledged.mv, ufcs->pdo.acknowledged.ma);
 	unsigned settle_ms = battery.ufcs_bypass_probe ? UFCS_ADSP_PDO_SETTLE_MS : 0;
@@ -773,12 +779,17 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 			return battery_ufcs_end(now, 0);
 		}
 		case BATT_UFCS_PUMP_SM_PERIOD:
-			if (ufcs->impedance_samples == ACE6_UFCS_IMPEDANCE_CHECK_SAMPLES) {
+			if (ufcs->impedance_interrupted || ufcs->impedance_samples == ACE6_UFCS_IMPEDANCE_CHECK_SAMPLES) {
 				ufcs->sm_period_owned = false;
-				ufcs->impedance_complete = true;
+				ufcs->impedance_complete = !ufcs->impedance_interrupted;
 				ufcs->pump_monitor.fast_impedance = false;
-				hakios_tl("ace6-battery: UFCS 4 A impedance qualification samples=%u limit_mA=%u; ADSP period restored\n",
+				hakios_tl("ace6-battery: UFCS 4 A impedance %s samples=%u limit_mA=%u; ADSP period restored\n",
+				    ufcs->impedance_complete ? "qualification" : "interrupted by FCL",
 				    ufcs->impedance_samples, ufcs->pump_monitor.impedance_ma);
+				if (ufcs->impedance_interrupted) {
+					ufcs->impedance_samples = 0;
+					ufcs->impedance_interrupted = false;
+				}
 				battery_ufcs_begin_source(now + ACE6_UFCS_MONITOR_MS);
 			} else {
 				hakios_tl("ace6-battery: UFCS ADSP state machine period 100 ms acknowledged\n");
@@ -1042,7 +1053,7 @@ battery_poll_ufcs(uint64_t now, bool stopping)
 	case BATT_UFCS_PUMP_SM_PERIOD: {
 		if (battery_ufcs_confirm_buck(false) || !battery_ufcs_source_port_current(ufcs))
 			return battery_ufcs_end(now, ECANCELED);
-		uint32_t period = ufcs->impedance_samples == 1 ? ACE6_UFCS_SM_FAST_MS : ACE6_UFCS_SM_DEFAULT_MS;
+		uint32_t period = ufcs->sm_period_owned ? ACE6_UFCS_SM_DEFAULT_MS : ACE6_UFCS_SM_FAST_MS;
 		error = ace6_adsp_pmic_set_in_session(ACE6_PMIC_UFCS_SM_PERIOD, period, &live);
 		/* The firmware may apply a request whose response is lost. */
 		if (!error && period == ACE6_UFCS_SM_FAST_MS) ufcs->sm_period_owned = true;

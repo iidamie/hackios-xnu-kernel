@@ -7,7 +7,7 @@
 #include "Ace6UfcsBtb.h"
 #include "Ace6UfcsControl.h"
 #include "Ace6UfcsCurve.h"
-#include "Ace6UfcsFull.h"
+#include "Ace6UfcsFcl.h"
 #include "Ace6UfcsTemperature.h"
 
 /* PLQ110 /oplus,ufcs_charge limits for OnePlus adapters in non-PLC BYPASS. */
@@ -43,6 +43,7 @@ struct ace6_ufcs_monitor {
 	struct ace6_ufcs_impedance impedance;
 	struct ace6_ufcs_temperature temperature;
 	struct ace6_ufcs_full full;
+	struct ace6_ufcs_fcl fcl;
 	struct ace6_ufcs_btb_window btb;
 	uint64_t armed_ms, source_ms, ibus_sample_ms, gauge_ms, ibat_check_ms, temperature_ms;
 	uint32_t impedance_ma, temperature_ma;
@@ -198,7 +199,7 @@ ace6_ufcs_monitor_finish_stop(struct ace6_ufcs_monitor *monitor, bool adsp_off, 
 struct ace6_ufcs_loaded_plan {
 	struct ace6_ufcs_request request;
 	uint64_t valid_through_ms;
-	uint32_t protection_ma;
+	uint32_t protection_ma, non_fcl_ma;
 };
 
 /* Consume one coherent BYPASS sample. The curve and all safety votes must
@@ -208,7 +209,7 @@ static inline enum ace6_ufcs_monitor_action
 ace6_ufcs_monitor_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve *curve,
     const struct ace6_ufcs_caps *caps, const struct ace6_ufcs_monitor_sample *sample,
     struct ace6_ufcs_request applied, uint32_t wired_ceiling_ma, uint64_t now,
-    bool preliminary_impedance, bool fcl_active, struct ace6_ufcs_loaded_plan *plan)
+    bool preliminary_impedance, bool fcl_enabled, struct ace6_ufcs_loaded_plan *plan)
 {
 	*plan = (struct ace6_ufcs_loaded_plan){ 0 };
 	uint32_t protection_ma;
@@ -230,6 +231,15 @@ ace6_ufcs_monitor_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve
 	    &sample->gauge, vote->last_gear)) return ace6_ufcs_monitor_stop(monitor);
 	if (wired_ceiling_ma < protection_ma) protection_ma = wired_ceiling_ma;
 	protection_ma = ace6_ufcs_source_ceiling_ma(caps, vote->vbus_mv, protection_ma);
+	const uint32_t non_fcl_ma = protection_ma;
+	uint32_t fcl_ma = 0;
+	if (fcl_enabled) {
+		uint32_t target_ma = vote->ibus_ma < protection_ma ? vote->ibus_ma : protection_ma;
+		if (monitor->fcl.limit_ma && monitor->fcl.limit_ma < target_ma) target_ma = monitor->fcl.limit_ma;
+		fcl_ma = ace6_ufcs_fcl_update(&monitor->fcl, &sample->gauge, applied.ma, target_ma);
+		if (fcl_ma && fcl_ma < protection_ma)
+			protection_ma = ace6_ufcs_source_ceiling_ma(caps, vote->vbus_mv, fcl_ma);
+	}
 	if (protection_ma < ACE6_UFCS_CURRENT_MIN_MA) return ace6_ufcs_monitor_stop(monitor);
 
 	struct ace6_ufcs_request request;
@@ -244,7 +254,7 @@ ace6_ufcs_monitor_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve
 		action = ACE6_UFCS_MONITOR_ADJUST;
 	} else {
 		enum ace6_ufcs_current_action current = ace6_ufcs_oplus_current_request(caps, applied, vote->ibus_ma,
-		    protection_ma, preliminary_impedance, fcl_active, &request);
+		    protection_ma, preliminary_impedance, fcl_ma != 0, &request);
 		if (current == ACE6_UFCS_CURRENT_STOP) return ace6_ufcs_monitor_stop(monitor);
 		action = current == ACE6_UFCS_CURRENT_ADJUST ? ACE6_UFCS_MONITOR_ADJUST : ACE6_UFCS_MONITOR_LIMIT;
 	}
@@ -260,7 +270,7 @@ ace6_ufcs_monitor_plan(struct ace6_ufcs_monitor *monitor, struct ace6_ufcs_curve
 		if (expiry[i] < valid_through_ms) valid_through_ms = expiry[i];
 	}
 	*plan = (struct ace6_ufcs_loaded_plan){ .request = request, .protection_ma = protection_ma,
-		.valid_through_ms = valid_through_ms };
+		.non_fcl_ma = non_fcl_ma, .valid_through_ms = valid_through_ms };
 	return action;
 }
 
